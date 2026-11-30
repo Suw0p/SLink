@@ -150,6 +150,7 @@ struct MainWindow::Impl {
     int title_bar_height{};
     SIZE pending_layout_size{};
     bool layout_timer_pending{};
+    bool minimized{};
     bool motion_enabled{ClientAnimationsEnabled()};
     bool nav_motion_active{};
     bool sidebar_motion_active{};
@@ -231,9 +232,28 @@ struct MainWindow::Impl {
             return 0;
         case WM_CREATE:
             return self->CreateChildren() ? 0 : -1;
-        case WM_SIZE:
-            self->ScheduleLayout(LOWORD(lparam), HIWORD(lparam));
+        case WM_SIZE: {
+            if (wparam == SIZE_MINIMIZED) {
+                self->minimized = true;
+                // 最小化不是内容布局：保留最后有效尺寸，并撤销尚未提交的缩放计时器。
+                // 否则零尺寸或图标尺寸会破坏绘制资源/终端网格，恢复后又没有子窗口重绘。
+                self->CancelScheduledLayout();
+                return 0;
+            }
+            const bool restoring = std::exchange(self->minimized, false);
+            if (restoring) {
+                // 恢复不走普通缩放的延迟提交。页面 SetBounds 使用 SWP_NOREDRAW，
+                // 即使恢复前后尺寸相同，也必须显式使可见子控件失效，而不是只画顶栏。
+                self->CommitLayoutNow();
+                if (self->active_page == MainPage::Editor)
+                    self->editor->RefreshLayout();
+                RedrawWindow(
+                    window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+            } else {
+                self->ScheduleLayout(LOWORD(lparam), HIWORD(lparam));
+            }
             return 0;
+        }
         case WM_TIMER:
             if (wparam == kLayoutTimerId) {
                 self->CommitScheduledLayout();
@@ -1122,6 +1142,8 @@ struct MainWindow::Impl {
     }
 
     void ScheduleLayout(const int width, const int height) {
+        if (minimized || IsIconic(hwnd) || width <= 0 || height <= 0)
+            return;
         pending_layout_size = {width, height};
         if (layout_timer_pending) {
             return;
@@ -1136,18 +1158,25 @@ struct MainWindow::Impl {
     }
 
     void CommitScheduledLayout() {
-        KillTimer(hwnd, kLayoutTimerId);
-        layout_timer_pending = false;
+        if (!layout_timer_pending)
+            return; // KillTimer 前已排队的旧 WM_TIMER 不能覆盖恢复时的新布局。
+        CancelScheduledLayout();
+        if (minimized || IsIconic(hwnd))
+            return;
         surface.Resize(pending_layout_size.cx, pending_layout_size.cy);
         Layout(pending_layout_size.cx, pending_layout_size.cy);
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
+    void CancelScheduledLayout() {
+        KillTimer(hwnd, kLayoutTimerId);
+        layout_timer_pending = false;
+    }
+
     void CommitLayoutNow() {
-        if (layout_timer_pending) {
-            KillTimer(hwnd, kLayoutTimerId);
-            layout_timer_pending = false;
-        }
+        CancelScheduledLayout();
+        if (minimized || IsIconic(hwnd))
+            return;
         RECT rect{};
         GetClientRect(hwnd, &rect);
         pending_layout_size = {rect.right, rect.bottom};
