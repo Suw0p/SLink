@@ -1,6 +1,7 @@
 // 应用组合根：初始化便携路径、数据库、凭据库、UI、SSH/SFTP 控制器和传输调度器，
 // 并集中定义启动失败及退出时的资源销毁顺序。
 #include "app/application.hpp"
+#include "app/account_passwords.hpp"
 
 #include "app/editor_controller.hpp"
 #include "app/file_session_controller.hpp"
@@ -2442,6 +2443,12 @@ int Application::Run(HINSTANCE instance, int show_command) {
     });
     impl_->main_window->SetServerManagerCallback([application_state] {
         application_state->OpenServerManager();
+    });
+    impl_->main_window->SetAccountPasswordsCallback([application_state] {
+        if (application_state->repository && application_state->vault)
+            ShowAccountPasswordsDialog(application_state->main_window->hwnd(),
+                                       *application_state->repository,
+                                       *application_state->vault);
     });
 
     // 阶段 8：创建文件级传输调度器并恢复父任务。

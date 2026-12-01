@@ -148,6 +148,12 @@ C++20、Win32、Direct2D 和 DirectWrite 开发，不依赖 Qt、Electron、WebV
 自动解锁加密的 `vault.db`。`vault.key` 与 `vault.db` 必须一起保留；任何能够完整
 读取便携目录的人也具备解密已保存凭据的条件，因此应像保护私钥一样保护该目录。
 
+设置页的“账户密码”可以查看及复制已保存的登录密码，列表默认掩码，切换账户或
+离开窗口后隐藏已显示的密码。不提供明文文件导出，也不显示私钥及私钥口令。
+密码复制会排除 Windows 剪贴板历史和云同步，并在约 30 秒后尝试清理；若之后已复制
+其他内容则不清理。第三方剪贴板软件或外部内存转储不在此保护范围内。
+账户密码窗口打开期间，SLink 暂停生成自身的崩溃转储。
+
 ## 便携数据与隔离
 
 SLink 使用 `GetModuleFileNameW()` 获取 EXE 所在目录，不依赖启动时的当前工作目录。
@@ -223,7 +229,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 `out/build` 保存 CMake 缓存和调试符号；可交付的三个文件位于 `out/bin`。
 `-Clean` 只清理 `out/build`，不会删除 `out/bin` 中的便携数据与凭据。
-Windows 文件属性中的版本与设置页右上角的 `V1.1.9` 均来自 CMake 项目版本。
+Windows 文件属性中的版本与设置页右上角的 `V1.1.10` 均来自 CMake 项目版本。
 
 ## 第三方组件
 

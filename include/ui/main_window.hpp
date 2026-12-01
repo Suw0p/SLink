@@ -56,6 +56,7 @@ public:
     MainPage active_page() const noexcept;
     void ShowPage(MainPage page);
     void SetServerManagerCallback(std::function<void()> callback);
+    void SetAccountPasswordsCallback(std::function<void()> callback);
     // UI 线程异步关闭检查；completed(false) 保留窗口，true 才结束消息循环。
     void SetCloseRequestCallback(std::function<void(std::function<void(bool)>)> callback);
     void SetServerSidebarItems(std::vector<ServerSidebarGroup> groups,

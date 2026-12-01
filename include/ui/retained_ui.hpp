@@ -72,6 +72,8 @@ enum class UiIcon {
     restore,
     replace_one,
     replace_all,
+    eye,
+    eye_off,
 };
 
 enum class UiTextAlign {

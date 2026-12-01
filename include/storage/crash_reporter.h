@@ -9,6 +9,18 @@
 
 namespace SLink::storage {
 
+// 密码查看或复制期间宁可不生成应用自己的转储，避免线程栈/寄存器副本泄密。
+// 同一线程创建、销毁，可嵌套；只影响 SLink 的 CrashReporter，不宣称能阻止管理员或
+// 外部调试器抓取内存。
+class SensitiveOperationScope final {
+public:
+    SensitiveOperationScope() noexcept;
+    ~SensitiveOperationScope();
+    SensitiveOperationScope(const SensitiveOperationScope&) = delete;
+    SensitiveOperationScope& operator=(const SensitiveOperationScope&) = delete;
+    [[nodiscard]] static bool Active() noexcept;
+};
+
 struct CrashTimestamp {
     std::uint16_t year{};
     std::uint16_t month{};

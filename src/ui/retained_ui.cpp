@@ -550,6 +550,16 @@ void UiSurface::DrawIcon(const UiIcon icon, const D2D1_RECT_F bounds, ID2D1Brush
     };
 
     switch (icon) {
+    case UiIcon::eye:
+    case UiIcon::eye_off:
+        target_->DrawEllipse(
+            D2D1::Ellipse(D2D1::Point2F(cx, cy), Width(bounds) * 0.43F, Height(bounds) * 0.28F),
+            brush,
+            stroke);
+        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.1F, 2.1F), brush);
+        if (icon == UiIcon::eye_off)
+            line(left + 1.0F, bottom - 1.0F, right - 1.0F, top + 1.0F);
+        break;
     case UiIcon::replace_one:
     case UiIcon::replace_all: {
         // “源文字 → 目标文字”与叠页区分单次/全部替换。使用归一化矢量，

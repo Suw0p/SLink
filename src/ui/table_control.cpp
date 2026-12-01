@@ -916,6 +916,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return reinterpret_cast<LRESULT>(state->font);
     case WM_ERASEBKGND:
         return 1;
+    case WM_PRINTCLIENT: {
+        // 复用相同绘制路径，支持不显示窗口的界面回归检查。
+        RECT client{};
+        GetClientRect(window, &client);
+        Draw(*state, reinterpret_cast<HDC>(wparam), client, client);
+        return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(window, &paint);

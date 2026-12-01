@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(SLink
-    VERSION 1.1.9
+    VERSION 1.1.10
     DESCRIPTION "SLink"
     LANGUAGES C CXX RC)
 
@@ -233,6 +233,7 @@ target_link_libraries(swb_editor
 add_executable(SLink WIN32
     src/app/main.cpp
     src/app/application.cpp
+    src/app/account_passwords.cpp
     src/app/remote_initial_directory.cpp
     src/app/editor_controller.cpp
     src/app/editor_work_scheduler.cpp

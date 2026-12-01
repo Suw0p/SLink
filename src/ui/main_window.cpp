@@ -31,6 +31,7 @@ namespace {
 constexpr wchar_t kMainWindowClass[] = L"SLink.MainWindow";
 constexpr int kNavigationFirstId = 1100;
 constexpr int kManageServersId = 1200;
+constexpr int kAccountPasswordsId = 1208;
 constexpr int kToggleServersId = 1201;
 constexpr int kDarkThemeId = 1202;
 constexpr int kLightThemeId = 1203;
@@ -143,6 +144,7 @@ struct MainWindow::Impl {
     std::mutex ui_task_mutex;
     std::deque<std::function<void()>> ui_tasks;
     std::function<void()> server_manager_callback;
+    std::function<void()> account_passwords_callback;
     std::function<void(std::function<void(bool)>)> close_request_callback;
     bool close_pending{};
     std::function<bool(theme::Mode)> theme_changed_callback;
@@ -1046,6 +1048,10 @@ struct MainWindow::Impl {
             }
             return;
         }
+        if (id == kAccountPasswordsId && account_passwords_callback) {
+            account_passwords_callback();
+            return;
+        }
         if (id == kDarkThemeId || id == kLightThemeId) {
             const theme::Mode next = id == kLightThemeId ? theme::Mode::Light : theme::Mode::Dark;
             if (next == selected_theme) {
@@ -1462,7 +1468,7 @@ struct MainWindow::Impl {
         const float body_top = top + 64.0F * scale;
         const float body_bottom = std::max(body_top + 1.0F, height - 22.0F * scale);
         const bool stacked_action = column_width < 300.0F * scale;
-        const float content_height = stacked_action ? 388.0F : 336.0F;
+        const float content_height = stacked_action ? 516.0F : 434.0F;
         settings_scroll_max_dip = static_cast<int>(
             std::ceil(std::max(0.0F, content_height - (body_bottom - body_top) / scale)));
         settings_scroll_dip = std::clamp(settings_scroll_dip, 0, settings_scroll_max_dip);
@@ -1536,6 +1542,28 @@ struct MainWindow::Impl {
              .bounds = detail::UiRect(
                  button_left, y(button_top), button_left + 116.0F * scale, y(button_top + 34)),
              .text = L"打开管理",
+             .alignment = detail::UiTextAlign::center,
+             .outlined = true});
+        const float account_top = stacked_action ? 398.0F : 348.0F;
+        add({.role = detail::UiRole::separator,
+             .bounds = detail::UiRect(left + 10.0F * scale,
+                                      y(account_top - 10.0F),
+                                      right - 10.0F * scale,
+                                      y(account_top - 10.0F) + scale)});
+        add({.role = detail::UiRole::label,
+             .bounds = detail::UiRect(left, y(account_top + 4), text_right, y(account_top + 28)),
+             .text = L"账户密码"});
+        add({.role = detail::UiRole::muted,
+             .bounds = detail::UiRect(left, y(account_top + 30), text_right, y(account_top + 54)),
+             .text = L"查看与复制已保存的登录密码"});
+        const float account_button_top = account_top + (stacked_action ? 68.0F : 12.0F);
+        add({.id = kAccountPasswordsId,
+             .role = detail::UiRole::ghost_button,
+             .bounds = detail::UiRect(button_left,
+                                      y(account_button_top),
+                                      button_left + 116.0F * scale,
+                                      y(account_button_top + 34)),
+             .text = L"查看账户",
              .alignment = detail::UiTextAlign::center,
              .outlined = true});
         if (settings_scroll_max_dip > 0) {
@@ -1750,6 +1778,10 @@ void MainWindow::ShowPage(MainPage page) {
 
 void MainWindow::SetServerManagerCallback(std::function<void()> callback) {
     impl_->server_manager_callback = std::move(callback);
+}
+
+void MainWindow::SetAccountPasswordsCallback(std::function<void()> callback) {
+    impl_->account_passwords_callback = std::move(callback);
 }
 
 void MainWindow::SetCloseRequestCallback(std::function<void(std::function<void(bool)>)> callback) {

@@ -25,6 +25,9 @@ constexpr std::size_t kMaximumCrashDirectoryCharacters = 32767;
 constexpr unsigned int kMaximumCreateAttempts = 16;
 
 std::mutex g_install_mutex;
+std::atomic<unsigned> g_sensitive_operations{0};
+SRWLOCK g_sensitive_dump_lock = SRWLOCK_INIT;
+thread_local unsigned g_sensitive_depth = 0;
 std::array<wchar_t, kMaximumCrashDirectoryCharacters + 1> g_crash_directory{};
 std::array<wchar_t, kMaximumCrashDirectoryCharacters + 96> g_dump_path{};
 std::size_t g_crash_directory_length = 0;
@@ -129,10 +132,19 @@ bool BuildDumpPathInPlace(const CrashTimestamp& timestamp,
 }
 
 LONG WINAPI WriteUnhandledExceptionDump(EXCEPTION_POINTERS* exception_pointers) noexcept {
-    if (!g_installed.load(std::memory_order_acquire) ||
+    if (SensitiveOperationScope::Active() || !g_installed.load(std::memory_order_acquire) ||
         g_handling_exception.exchange(true, std::memory_order_acq_rel)) {
         return EXCEPTION_EXECUTE_HANDLER;
     }
+    // 原子计数用于快速跳过；try-lock 关闭检查后另一线程开始解密的竞态窗口。
+    // 绝不等待可能正是崩溃线程持有的锁；转储进行中，新敏感操作在构造边界等待。
+    if (!TryAcquireSRWLockExclusive(&g_sensitive_dump_lock))
+        return EXCEPTION_EXECUTE_HANDLER;
+    struct DumpLock {
+        ~DumpLock() {
+            ReleaseSRWLockExclusive(&g_sensitive_dump_lock);
+        }
+    } dump_lock;
 
     const DWORD process_id = GetCurrentProcessId();
     HANDLE dump_file = INVALID_HANDLE_VALUE;
@@ -191,6 +203,20 @@ LONG WINAPI WriteUnhandledExceptionDump(EXCEPTION_POINTERS* exception_pointers) 
 }
 
 } // namespace
+
+SensitiveOperationScope::SensitiveOperationScope() noexcept {
+    if (g_sensitive_depth++ == 0)
+        AcquireSRWLockShared(&g_sensitive_dump_lock);
+    g_sensitive_operations.fetch_add(1, std::memory_order_seq_cst);
+}
+SensitiveOperationScope::~SensitiveOperationScope() {
+    g_sensitive_operations.fetch_sub(1, std::memory_order_seq_cst);
+    if (--g_sensitive_depth == 0)
+        ReleaseSRWLockShared(&g_sensitive_dump_lock);
+}
+bool SensitiveOperationScope::Active() noexcept {
+    return g_sensitive_operations.load(std::memory_order_seq_cst) != 0;
+}
 
 StorageStatus CrashReporter::Install(const AppPaths& paths) {
     const auto& crash_directory = paths.crash_dir();
