@@ -46,6 +46,8 @@ public:
     void AddHorizontalPane();
     void CloseActivePane();
     void FocusPane(std::size_t index);
+    // 按滚轮消息的屏幕坐标定位当前可见窗格，不改变键盘焦点、标签或 SSH 会话。
+    bool HandleMouseWheel(WPARAM keys_and_delta, LPARAM screen_point);
     std::size_t active_pane_index() const noexcept;
     std::size_t pane_count() const noexcept;
     TerminalControl* pane_at(std::size_t index) noexcept;

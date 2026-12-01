@@ -605,7 +605,7 @@ struct TerminalBuffer::Impl {
             mouse = enabled ? MouseMode::AnyEvent : MouseMode::None;
         } else if (mode == 1006) {
             sgr_mouse = enabled;
-        } else if (mode == 1049) {
+        } else if (mode == 47 || mode == 1047 || mode == 1049) {
             SetAlternateScreen(enabled);
         } else if (mode == 2004) {
             bracketed_paste = enabled;

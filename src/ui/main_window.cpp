@@ -240,6 +240,10 @@ struct MainWindow::Impl {
                 self->CancelScheduledLayout();
                 return 0;
             }
+            // MAXHIDE/MAXSHOW 是其他窗口最大化/还原时的广播，不是本窗口恢复。
+            // 仅自身的有效尺寸通知、且确实不再最小化时，才能消费恢复标记。
+            if ((wparam != SIZE_RESTORED && wparam != SIZE_MAXIMIZED) || IsIconic(window))
+                return 0;
             const bool restoring = std::exchange(self->minimized, false);
             if (restoring) {
                 // 恢复不走普通缩放的延迟提交。页面 SetBounds 使用 SWP_NOREDRAW，
@@ -1693,6 +1697,16 @@ int MainWindow::RunMessageLoop() {
     // 导航，最后才 Translate/Dispatch。这样快捷键不会额外产生 WM_CHAR 发送到终端。
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (impl_->active_page == MainPage::Terminal && message.message == WM_MOUSEWHEEL &&
+            GetAncestor(message.hwnd, GA_ROOT) == impl_->hwnd) {
+            // 系统可能把滚轮发给键盘焦点窗口，而非鼠标下的另一个分屏。先统一命中
+            // 当前可见终端，避免回滚错误窗格或把鼠标协议发往错误的远程连接。
+            if (impl_->terminal->HandleMouseWheel(message.wParam, message.lParam))
+                continue;
+            const auto page = impl_->terminal->hwnd();
+            if (message.hwnd == page || IsChild(page, message.hwnd))
+                continue; // 鼠标已移出终端正文时，不再让焦点终端误处理该滚轮。
+        }
         const bool split_shortcut =
             impl_->active_page == MainPage::Terminal && message.message == WM_KEYDOWN &&
             (GetKeyState(VK_CONTROL) & 0x8000) != 0 && (GetKeyState(VK_SHIFT) & 0x8000) != 0;

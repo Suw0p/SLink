@@ -348,6 +348,10 @@ struct TerminalPage::Impl {
         }
 
         switch (message) {
+        case WM_MOUSEWHEEL:
+            if (self->RouteMouseWheel(wparam, lparam))
+                return 0;
+            break;
         case WM_TIMER:
             if (wparam == kTabMotionTimerId) {
                 self->TickTabMotion();
@@ -1349,6 +1353,28 @@ struct TerminalPage::Impl {
         return panes.empty() ? 0 : std::min(active_pane, panes.size() - 1);
     }
 
+    bool RouteMouseWheel(WPARAM keys_and_delta, LPARAM screen_point) {
+        if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) ||
+            IsIconic(GetAncestor(hwnd, GA_ROOT)))
+            return false;
+        const POINT point{GET_X_LPARAM(screen_point), GET_Y_LPARAM(screen_point)};
+        const auto count = split_active ? 2U : 1U;
+        for (unsigned group = 0; group < count; ++group) {
+            const auto index = split_active ? ActiveTabInGroup(group) : ActivePane();
+            if (index >= panes.size())
+                continue;
+            const auto target = panes[index]->hwnd();
+            RECT bounds{};
+            // 不能遍历所有标签的旧矩形：隐藏标签可能仍保留与当前标签相同的边界。
+            if ((GetWindowLongPtrW(target, GWL_STYLE) & WS_VISIBLE) &&
+                GetWindowRect(target, &bounds) && PtInRect(&bounds, point)) {
+                SendMessageW(target, WM_MOUSEWHEEL, keys_and_delta, screen_point);
+                return true;
+            }
+        }
+        return false;
+    }
+
     void Focus(std::size_t index) {
         if (index >= panes.size()) {
             return;
@@ -2123,6 +2149,10 @@ void TerminalPage::CloseActivePane() {
 
 void TerminalPage::FocusPane(std::size_t index) {
     impl_->Focus(index);
+}
+
+bool TerminalPage::HandleMouseWheel(WPARAM keys_and_delta, LPARAM screen_point) {
+    return impl_->RouteMouseWheel(keys_and_delta, screen_point);
 }
 
 std::size_t TerminalPage::active_pane_index() const noexcept {

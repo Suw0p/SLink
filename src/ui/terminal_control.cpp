@@ -619,7 +619,8 @@ struct TerminalControl::Impl {
         case WM_MOUSEWHEEL: {
             POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             ScreenToClient(window, &point);
-            self->OnMouseWheel(GET_WHEEL_DELTA_WPARAM(wparam), point.x, point.y);
+            self->OnMouseWheel(
+                GET_WHEEL_DELTA_WPARAM(wparam), point.x, point.y, GET_KEYSTATE_WPARAM(wparam));
         }
             return 0;
         case WM_LBUTTONDOWN:
@@ -1587,8 +1588,12 @@ struct TerminalControl::Impl {
         return true;
     }
 
-    void OnMouseWheel(short delta, int x, int y) {
-        if (RemoteMouseEnabled()) {
+    void OnMouseWheel(short delta, int x, int y, UINT keys) {
+        if (delta == 0)
+            return;
+        // 使用事件发生时的修饰键快照；分屏转发后不能用稍后的全局 Shift 状态改派输入。
+        if (view_offset == 0 && State().mouse_mode() != terminal::MouseMode::None &&
+            (keys & MK_SHIFT) == 0) {
             const int steps = std::max(1, abs(delta) / WHEEL_DELTA);
             for (int index = 0; index < steps; ++index) {
                 EmitMouse(delta > 0 ? 64 : 65, x, y, false);

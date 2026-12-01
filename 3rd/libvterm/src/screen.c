@@ -475,11 +475,8 @@ static int settermprop(VTermProp prop, VTermValue *val, void *user)
       return 0;
 
     screen->buffer = val->boolean ? screen->buffers[BUFIDX_ALTSCREEN] : screen->buffers[BUFIDX_PRIMARY];
-    /* only send a damage event on disable; because during enable there's an
-     * erase that sends a damage anyway
-     */
-    if(!val->boolean)
-      damagescreen(screen);
+    /* SLink: legacy 47 preserves the alternate buffer, so enable may not erase. */
+    damagescreen(screen);
     break;
   case VTERM_PROP_REVERSE:
     screen->global_reverse = val->boolean;

@@ -823,7 +823,17 @@ static void set_dec_mode(VTermState *state, int num, int val)
     state->mouse_protocol = val ? MOUSE_RXVT : MOUSE_X10;
     break;
 
+  case 47:
+    /* SLink: legacy applications may leave a 1047/1049 screen using ?47l. */
+    settermprop_bool(state, VTERM_PROP_ALTSCREEN, val);
+    break;
+
   case 1047:
+    /* 1047 clears the alternate screen on exit; 47 preserves its contents. */
+    if(!val && state->mode.alt_screen) {
+      VTermRect rect = { 0, state->rows, 0, state->cols };
+      erase(state, rect, 0);
+    }
     settermprop_bool(state, VTERM_PROP_ALTSCREEN, val);
     break;
 
@@ -832,8 +842,15 @@ static void set_dec_mode(VTermState *state, int num, int val)
     break;
 
   case 1049:
+    if(val)
+      savecursor(state, 1);
     settermprop_bool(state, VTERM_PROP_ALTSCREEN, val);
-    savecursor(state, val);
+    if(val) {
+      VTermRect rect = { 0, state->rows, 0, state->cols };
+      erase(state, rect, 0);
+    }
+    else
+      savecursor(state, 0);
     break;
 
   case 2004:
@@ -907,6 +924,7 @@ static void request_dec_mode(VTermState *state, int num)
       reply = state->mouse_protocol == MOUSE_RXVT;
       break;
 
+    case 47:
     case 1047:
       reply = state->mode.alt_screen;
       break;
@@ -2212,15 +2230,7 @@ int vterm_state_set_termprop(VTermState *state, VTermProp prop, VTermValue *val)
   case VTERM_PROP_ALTSCREEN:
     state->mode.alt_screen = val->boolean;
     state->lineinfo = state->lineinfos[state->mode.alt_screen ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY];
-    if(state->mode.alt_screen) {
-      VTermRect rect = {
-        .start_row = 0,
-        .start_col = 0,
-        .end_row = state->rows,
-        .end_col = state->cols,
-      };
-      erase(state, rect, 0);
-    }
+    /* SLink: clearing belongs to DECSET 1049 / DECRST 1047, not legacy 47. */
     return 1;
   case VTERM_PROP_MOUSE:
     state->mouse_flags = 0;
