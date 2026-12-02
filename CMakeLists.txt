@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(SLink
-    VERSION 1.2.0
+    VERSION 1.2.1
     DESCRIPTION "SLink"
     LANGUAGES C CXX RC)
 
@@ -169,6 +169,7 @@ target_link_libraries(swb_transfer
 
 add_library(swb_terminal STATIC
     src/terminal/client_command_tracker.cpp
+    src/terminal/working_directory.cpp
     src/terminal/terminal_buffer.cpp
     src/terminal/terminal_input.cpp
     src/terminal/terminal_input_queue.cpp
@@ -211,6 +212,7 @@ target_link_libraries(swb_ui
     PRIVATE swb_storage comctl32 d2d1 dwrite dwmapi uxtheme shlwapi imm32 shell32 ole32)
 
 add_library(swb_ssh STATIC
+    src/app/completion_validation_service.cpp
     src/ssh/network_reactor.cpp
     src/ssh/reactor_endpoint.cpp
     src/ssh/session.cpp)
@@ -408,6 +410,29 @@ if(SLINK_BUILD_TESTS)
     set_tests_properties(ui_task_queue_tests PROPERTIES TIMEOUT 30)
     add_executable(terminal_command_history_tests tests/terminal/command_history_tests.cpp)
     add_executable(client_command_tracker_tests tests/terminal/client_command_tracker_tests.cpp)
+    add_executable(working_directory_tests tests/terminal/working_directory_tests.cpp)
+    target_link_libraries(working_directory_tests PRIVATE swb_options swb_terminal)
+    swb_enable_test_assertions(working_directory_tests)
+    add_test(NAME working_directory_tests COMMAND working_directory_tests)
+    set_tests_properties(working_directory_tests PROPERTIES TIMEOUT 30)
+    add_executable(completion_validation_service_tests
+        tests/app/completion_validation_service_tests.cpp)
+    target_include_directories(completion_validation_service_tests PRIVATE include)
+    target_link_libraries(completion_validation_service_tests PRIVATE
+        swb_options swb_ssh swb_storage ws2_32 bcrypt)
+    swb_enable_test_assertions(completion_validation_service_tests)
+    add_test(NAME completion_validation_service_tests COMMAND completion_validation_service_tests)
+    set_tests_properties(completion_validation_service_tests PROPERTIES TIMEOUT 45)
+    add_executable(completion_native_metadata_tests
+        tests/app/completion_native_metadata_tests.cpp)
+    target_include_directories(completion_native_metadata_tests PRIVATE include
+        "${SLINK_LIBSSH2_INCLUDE_DIR}" "${SWB_3RD_INCLUDE}")
+    target_compile_definitions(completion_native_metadata_tests PRIVATE LIBSSH2_STATIC)
+    target_link_libraries(completion_native_metadata_tests PRIVATE
+        swb_options swb_ssh swb_storage ws2_32 bcrypt crypt32)
+    swb_enable_test_assertions(completion_native_metadata_tests)
+    add_test(NAME completion_native_metadata_tests COMMAND completion_native_metadata_tests)
+    set_tests_properties(completion_native_metadata_tests PROPERTIES TIMEOUT 45)
     add_executable(client_completion_no_remote_tests tests/terminal/client_completion_no_remote_tests.cpp)
     target_link_libraries(client_completion_no_remote_tests PRIVATE swb_options)
     swb_enable_test_assertions(client_completion_no_remote_tests)

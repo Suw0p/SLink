@@ -12,6 +12,30 @@ namespace SLink::terminal {
 namespace {
 constexpr std::size_t kMaximumPathBytes = 4096;
 
+void WipeText(std::string& text) noexcept {
+    volatile char* data = text.empty() ? nullptr : text.data();
+    for (std::size_t i = 0; i < text.size(); ++i)
+        data[i] = 0;
+    text.clear();
+}
+
+struct TextWiper {
+    std::string& text;
+    ~TextWiper() {
+        WipeText(text);
+    }
+};
+
+struct SuggestionsWiper {
+    std::vector<std::string>& commands;
+    bool released{};
+    ~SuggestionsWiper() {
+        if (!released)
+            for (auto& command : commands)
+                WipeText(command);
+    }
+};
+
 bool ValidText(std::string_view text) noexcept {
     for (std::size_t i = 0; i < text.size();) {
         const auto first = static_cast<unsigned char>(text[i++]);
@@ -101,6 +125,178 @@ std::string EscapeName(std::string_view name) {
                            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.'))
             result += '\\';
         result += static_cast<char>(ch);
+    }
+    return result;
+}
+
+struct LiteralWord {
+    std::string text;
+    char open_quote{};
+    bool expand_home{};
+
+    LiteralWord() = default;
+    LiteralWord(const LiteralWord&) = delete;
+    LiteralWord& operator=(const LiteralWord&) = delete;
+    LiteralWord(LiteralWord&& other) noexcept {
+        *this = std::move(other);
+    }
+    LiteralWord& operator=(LiteralWord&& other) noexcept {
+        if (this == &other)
+            return *this;
+        WipeText(text);
+        const auto original_size = other.text.size();
+        text = std::move(other.text);
+        // SSO move 可使源 size==0，却仍留有命令片段。容量足够时重开原逻辑范围，
+        // resize 只填零且不分配；长串转移了堆所有权，目标析构负责擦除其缓冲区。
+        if (other.text.size() < original_size && other.text.capacity() >= original_size)
+            other.text.resize(original_size, '\0');
+        WipeText(other.text);
+        open_quote = std::exchange(other.open_quote, '\0');
+        expand_home = std::exchange(other.expand_home, false);
+        return *this;
+    }
+    ~LiteralWord() {
+        WipeText(text);
+    }
+};
+
+// 这里只理解字面单词，不执行 Shell 展开。保留未闭合引号，方便逐字符输入时补后缀；
+// 未引用操作符、变量、通配符和命令替换均拒绝，不从复杂命令中提取“看起来像”的路径。
+std::optional<std::vector<LiteralWord>> LiteralWords(std::string_view input) {
+    std::vector<LiteralWord> words;
+    words.reserve(2); // 本调用只需命令首词与末参数，绝不保留中间密码等参数副本。
+    LiteralWord word;
+    bool started{};
+    bool escaped{};
+    for (const char ch : input) {
+        if (!started && word.text.capacity() < input.size())
+            word.text.reserve(input.size()); // 一次预留，避免明文逐字符扩容遗留副本。
+        if (escaped) {
+            if (word.open_quote == '"' && ch != '$' && ch != '`' && ch != '"' && ch != '\\')
+                word.text += '\\';
+            word.text += ch;
+            escaped = false;
+            continue;
+        }
+        if (word.open_quote == '\'') {
+            if (ch == '\'')
+                word.open_quote = 0;
+            else
+                word.text += ch;
+            continue;
+        }
+        if (ch == '\\') {
+            if (word.text.find('/') == word.text.npos)
+                word.expand_home = false;
+            started = true;
+            escaped = true;
+            continue;
+        }
+        if (word.open_quote == '"') {
+            if (ch == '"')
+                word.open_quote = 0;
+            else if (ch == '$' || ch == '`' || ch == '!')
+                return std::nullopt;
+            else
+                word.text += ch;
+            continue;
+        }
+        if (ch == '\'' || ch == '"') {
+            if (word.text.find('/') == word.text.npos)
+                word.expand_home = false;
+            started = true;
+            word.open_quote = ch;
+        } else if (ch == ' ') {
+            if (started) {
+                if (words.size() < 2)
+                    words.push_back(std::move(word));
+                else
+                    words.back() = std::move(word);
+                word = {};
+                started = false;
+            }
+        } else {
+            if (std::string_view("`$;&|<>(){}[]*?!#").find(ch) != std::string_view::npos)
+                return std::nullopt;
+            if (!started && ch == '~')
+                word.expand_home = true;
+            started = true;
+            word.text += ch;
+        }
+    }
+    if (escaped)
+        return std::nullopt;
+    if (started || (!input.empty() && input.back() == ' ')) {
+        if (words.size() < 2)
+            words.push_back(std::move(word));
+        else
+            words.back() = std::move(word);
+    }
+    if (words.empty() || words.front().text.empty())
+        return std::nullopt;
+    return words;
+}
+
+std::string EscapeLiteralSuffix(std::string_view suffix, char quote) {
+    std::string result;
+    for (const unsigned char ch : suffix) {
+        if (quote == '\'') {
+            if (ch == '\'')
+                result += "'\\''";
+            else
+                result += static_cast<char>(ch);
+        } else if (quote == '"') {
+            if (ch == '!')
+                result += "\"\\!\""; // 历史展开在双引号中也可能启用，转到未引用段转义。
+            else {
+                if (ch == '$' || ch == '`' || ch == '"' || ch == '\\')
+                    result += '\\';
+                result += static_cast<char>(ch);
+            }
+        } else {
+            if (ch < 0x80 &&
+                !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' || ch == '/'))
+                result += '\\';
+            result += static_cast<char>(ch);
+        }
+    }
+    if (quote)
+        result += quote;
+    return result;
+}
+
+// 仅用于挑选缓存候选。真正的 '..' 必须交给远端 realpath/stat，不能在此宣称等价。
+std::optional<std::string> LookupDirectory(std::string_view base, std::string_view relative) {
+    auto normalized_base = DirectoryPath(base);
+    if (!normalized_base)
+        return std::nullopt;
+    std::string lookup = std::move(*normalized_base);
+    if (lookup.back() != '/')
+        lookup += '/';
+    lookup += relative;
+    if (lookup.size() > kMaximumPathBytes || !ValidText(lookup) ||
+        lookup.find_first_of("\\:") != lookup.npos)
+        return std::nullopt;
+    std::vector<std::string_view> components;
+    for (std::size_t begin = 1; begin < lookup.size();) {
+        const auto slash = lookup.find('/', begin);
+        const auto part = std::string_view(lookup).substr(
+            begin, slash == lookup.npos ? lookup.npos : slash - begin);
+        if (part == "..") {
+            if (!components.empty())
+                components.pop_back();
+        } else if (!part.empty() && part != ".")
+            components.push_back(part);
+        if (slash == lookup.npos)
+            break;
+        begin = slash + 1;
+    }
+    std::string result = "/";
+    for (const auto component : components) {
+        if (result.size() > 1)
+            result += '/';
+        result += component;
     }
     return result;
 }
@@ -356,23 +552,123 @@ std::vector<std::string> CachedPathCompletion::Suggest(const HistoryContext& ide
             snapshot = found->second;
         }
         std::vector<std::string> result;
+        SuggestionsWiper wipe_results{result};
         limit = (std::min)(limit, std::size_t{5});
         result.reserve(limit);
         for (const auto& name : snapshot->names) {
             if ((directories_only && !name.directory) || !name.text.starts_with(name_prefix) ||
                 (name.text.starts_with('.') && !name_prefix.starts_with('.')))
                 continue;
-            auto command = std::string(prefix.substr(0, begin));
+            auto escaped_name = EscapeName(name.text);
+            TextWiper wipe_name{escaped_name};
+            const auto command_size =
+                begin + directory_prefix.size() + escaped_name.size() + (name.directory ? 1 : 0);
+            if (command_size > CommandHistoryService::kMaximumCommandBytes)
+                continue;
+            std::string command;
+            TextWiper wipe_command{command};
+            command.reserve(command_size);
+            command.append(prefix.substr(0, begin));
             command += directory_prefix;
-            command += EscapeName(name.text);
+            command += escaped_name;
             if (name.directory)
                 command += '/';
             if (command.size() > prefix.size() && command.starts_with(prefix) &&
                 command.size() <= CommandHistoryService::kMaximumCommandBytes)
-                result.push_back(std::move(command));
+                result.push_back(command);
             if (result.size() == limit)
                 break;
         }
+        wipe_results.released = true;
+        return result;
+    } catch (...) {
+        return {};
+    }
+}
+
+std::vector<std::string> CachedPathCompletion::Suggest(const HistoryContext& identity,
+                                                       std::string_view prefix,
+                                                       std::string_view absolute_cwd,
+                                                       std::size_t limit) const noexcept {
+    try {
+        if (!limit || !ValidIdentity(identity) || prefix.empty() || prefix.front() == ' ' ||
+            prefix.size() > CommandHistoryService::kMaximumCommandBytes || !ValidText(prefix))
+            return {};
+        const auto words = LiteralWords(prefix);
+        if (!words)
+            return {};
+        const auto& word = words->back();
+        const auto& token = word.text;
+        const bool program = words->size() == 1;
+        const bool directories_only = words->front().text == "cd" ||
+                                      words->front().text == "pushd" ||
+                                      words->front().text == "rmdir";
+        const bool home_path = token.starts_with("~/") && word.expand_home;
+        const bool absolute = token.starts_with('/');
+        if (program && !absolute && !home_path && !token.starts_with("./") &&
+            !token.starts_with("../"))
+            return {};
+        if (token.starts_with('~') && !home_path)
+            return {};
+        const auto slash = token.rfind('/');
+        const auto directory_prefix =
+            slash == token.npos ? std::string_view{} : std::string_view(token).substr(0, slash + 1);
+        const auto name_prefix =
+            std::string_view(token).substr(slash == token.npos ? 0 : slash + 1);
+        std::shared_ptr<const Impl::Snapshot> snapshot;
+        {
+            const auto key = IdentityKey(identity);
+            const auto now = impl_->clock();
+            std::scoped_lock lock(impl_->mutex);
+            impl_->Prune(now);
+            const auto session = impl_->sessions.find(key);
+            if (session == impl_->sessions.end())
+                return {};
+            std::optional<std::string> directory;
+            if (absolute)
+                directory = DirectoryPath(directory_prefix);
+            else if (home_path)
+                directory = LookupDirectory(session->second.home, directory_prefix.substr(2));
+            else
+                directory = LookupDirectory(absolute_cwd, directory_prefix);
+            if (!directory)
+                return {};
+            const auto found = session->second.directories.find(*directory);
+            if (found == session->second.directories.end())
+                return {};
+            snapshot = found->second;
+        }
+        std::vector<std::string> result;
+        SuggestionsWiper wipe_results{result};
+        limit = (std::min)(limit, std::size_t{5});
+        result.reserve(limit);
+        for (const auto& name : snapshot->names) {
+            if ((directories_only && !name.directory) || (program && name.directory) ||
+                (!program && (token.starts_with('-') ||
+                              (directory_prefix.empty() && name.text.starts_with('-')))) ||
+                !name.text.starts_with(name_prefix) ||
+                (name.text.starts_with('.') && !name_prefix.starts_with('.')))
+                continue;
+            std::string suffix = name.text.substr(name_prefix.size());
+            TextWiper wipe_suffix{suffix};
+            if (name.directory)
+                suffix += '/';
+            auto escaped_suffix = EscapeLiteralSuffix(suffix, word.open_quote);
+            TextWiper wipe_escaped{escaped_suffix};
+            if (prefix.size() + escaped_suffix.size() > CommandHistoryService::kMaximumCommandBytes)
+                continue;
+            std::string command;
+            TextWiper wipe_command{command};
+            command.reserve(prefix.size() + escaped_suffix.size());
+            command.append(prefix);
+            command += escaped_suffix;
+            if (command.size() > prefix.size() &&
+                command.size() <= CommandHistoryService::kMaximumCommandBytes)
+                result.push_back(command);
+            if (result.size() == limit)
+                break;
+        }
+        wipe_results.released = true;
         return result;
     } catch (...) {
         return {};

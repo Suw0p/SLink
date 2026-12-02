@@ -3,6 +3,7 @@
 #include "app/application.hpp"
 #include "app/account_passwords.hpp"
 #include "app/command_history_dialog.hpp"
+#include "app/completion_validation_service.hpp"
 
 #include "app/editor_controller.hpp"
 #include "app/file_session_controller.hpp"
@@ -598,6 +599,7 @@ struct Application::Impl {
         std::make_shared<std::atomic_bool>(false);
     std::shared_ptr<terminal::CommandHistoryService> command_history;
     std::shared_ptr<terminal::CachedPathCompletion> cached_paths;
+    std::shared_ptr<CompletionValidationService> completion_validation;
     terminal::CommandHistoryPreferences command_history_preferences;
     std::unique_ptr<TerminalSessionController> terminal_sessions;
     std::unique_ptr<PortForwardController> port_forwards;
@@ -960,7 +962,8 @@ struct Application::Impl {
             };
     }
 
-    Result<TerminalAuthentication> AuthenticationFor(const storage::ServerProfile& profile) {
+    Result<TerminalAuthentication> AuthenticationFor(const storage::ServerProfile& profile,
+                                                     bool allow_interaction = true) {
         // 把 credential_ref 解析为一次性终端认证对象。Vault 解密结果移动进 SecureBuffer，
         // 格式错误或用户取消都在进入 Reactor 前返回。
         TerminalAuthentication result;
@@ -970,6 +973,8 @@ struct Application::Impl {
             result.mode = TerminalAuthentication::Mode::open_ssh_agent;
             return std::move(result);
         case storage::AuthenticationKind::KeyboardInteractive:
+            if (!allow_interaction)
+                return Status{ErrorCode::unsupported, L"后台补全不执行交互认证。"};
             result.mode = TerminalAuthentication::Mode::keyboard_interactive;
             result.keyboard_respond = KeyboardResponder(profile);
             return std::move(result);
@@ -1018,6 +1023,9 @@ struct Application::Impl {
                           L"服务器管理”中保存私钥。"};
         }
 
+        if (!allow_interaction)
+            return Status{ErrorCode::authentication_failed, L"后台补全没有可用的已保存凭据。"};
+
         auto password = SecurePrompt::Show(
             main_window->hwnd(),
             L"连接 " + Utf8ToWide(profile.name),
@@ -1051,8 +1059,9 @@ struct Application::Impl {
         return std::move(result);
     }
 
-    Result<FileSessionAuthentication> FileAuthenticationFor(const storage::ServerProfile& profile) {
-        auto terminal = AuthenticationFor(profile);
+    Result<FileSessionAuthentication> FileAuthenticationFor(const storage::ServerProfile& profile,
+                                                            bool allow_interaction = true) {
+        auto terminal = AuthenticationFor(profile, allow_interaction);
         if (!terminal) {
             return terminal.status();
         }
@@ -1750,6 +1759,10 @@ struct Application::Impl {
         }
         // 缓存撤销独立于当前页面和consumer登记，禁止旧配置的迟到连接/枚举重新填充。
         for (const auto& server_id : changed_servers) {
+            if (completion_validation)
+                completion_validation->InvalidateServer(server_id);
+            if (terminal_sessions)
+                terminal_sessions->InvalidateCompletionValidation(server_id);
             if (cached_paths)
                 cached_paths->InvalidateServer(server_id);
             if (file_sessions)
@@ -2104,6 +2117,11 @@ struct Application::Impl {
             terminal_sessions->Shutdown();
             terminal_sessions.reset();
         }
+        // 校验连接独立于终端和文件页；等待其工厂退出后才能锁定凭据库。
+        if (completion_validation) {
+            completion_validation->Shutdown();
+            completion_validation.reset();
+        }
         // 历史队列可能正在加密/批量提交或轮换专用密钥，必须在 Vault 加锁和
         // Dispatcher 释放前 join。Shutdown 会冲刷最终批次，不遗留后台线程。
         if (command_history) {
@@ -2398,6 +2416,31 @@ int Application::Run(HINSTANCE instance, int show_command) {
         });
     impl_->terminal_sessions->SetCommandHistoryService(impl_->command_history);
     impl_->terminal_sessions->SetCachedPathCompletion(impl_->cached_paths);
+    impl_->completion_validation = std::make_shared<CompletionValidationService>(
+        impl_->ui_dispatcher,
+        [application_state](const CompletionValidationIdentity& identity,
+                            const CompletionValidationCancellation& cancellation)
+            -> Result<std::unique_ptr<ICompletionMetadataConnection>> {
+            if (application_state->authentication_stopping->load(std::memory_order_acquire) ||
+                (cancellation && cancellation->load(std::memory_order_acquire)))
+                return Status{ErrorCode::cancelled, L"后台补全校验已取消。"};
+            {
+                std::scoped_lock lock(application_state->server_profiles_mutex);
+                const auto current = application_state->server_profiles.find(identity.profile.id);
+                if (current == application_state->server_profiles.end() ||
+                    !storage::SameConnectionParameters(current->second, identity.profile))
+                    return Status{ErrorCode::invalid_argument, L"后台补全配置快照已失效。"};
+            }
+            // false 禁止缺少密码、私钥口令和 MFA 时弹窗；不复用终端的瞬时明文。
+            auto authentication = application_state->FileAuthenticationFor(identity.profile, false);
+            if (!authentication)
+                return authentication.status();
+            return OpenCompletionMetadataConnection(identity,
+                                                    std::move(authentication).value(),
+                                                    application_state->paths->known_hosts(),
+                                                    cancellation);
+        });
+    impl_->terminal_sessions->SetCompletionValidationService(impl_->completion_validation);
     impl_->port_forwards = std::make_unique<PortForwardController>(impl_->ui_dispatcher);
 
     // 阶段 6：绑定端口转发和管理员防火墙辅助进程。

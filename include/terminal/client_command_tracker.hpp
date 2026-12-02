@@ -1,6 +1,7 @@
 #pragma once
 
 #include "terminal/terminal_buffer.hpp"
+#include "terminal/working_directory.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -82,6 +83,12 @@ public:
     // This is an observed submission, not proof of execution/success/HISTCONTROL.
     // No password/token argument filtering is performed on ordinary commands.
     [[nodiscard]] std::optional<std::string> TakeSubmittedLine();
+    // 命令与提交前目录一起交付，不能在新提示符出现后用执行后的目录回填。
+    [[nodiscard]] std::optional<SubmittedClientCommand> TakeSubmittedCommand();
+    [[nodiscard]] const WorkingDirectorySnapshot& working_directory() const noexcept;
+    void SetVerifiedHomeDirectory(std::string_view home);
+    // 关闭补全期间不观察输出，重新启用前必须作废旧目录，但保留现有身份锁。
+    void InvalidateWorkingDirectory() noexcept;
 
     // Pause this physical input line and discard undelivered records. A mere
     // redraw of the same empty prompt cannot resume unsupported editing.

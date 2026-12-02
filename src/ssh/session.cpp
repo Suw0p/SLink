@@ -490,8 +490,8 @@ public:
         }
         if (!session)
             return Status::ok();
-        destroy_status = {ErrorCode::protocol_error,
-                          L"SSH native finalization failed; Session is permanently fenced."};
+        // 固定失败状态在构造 native 会话前已分配；物理回收边界不得先分配诊断字符串，
+        // 否则 bad_alloc 会留下 destroy_attempted=true 却从未释放的 native Session。
         const int result = slink_ssh_session_destroy(session);
         if (result != 0) {
             OutputDebugStringW(
@@ -979,7 +979,8 @@ public:
     bool authenticated{};
     bool disconnected{};
     bool destroy_attempted{};
-    Status destroy_status;
+    Status destroy_status{ErrorCode::protocol_error,
+                          L"SSH native finalization failed; Session is permanently fenced."};
     int keepalive_pending{-1};
     const KeyboardInteractiveAuth* active_keyboard{};
     Status keyboard_error;
@@ -1084,6 +1085,13 @@ Result<std::shared_ptr<SshSession>> SshSession::adopt_connected_socket(std::uint
                                                                        bool take_ownership,
                                                                        SessionConfig config,
                                                                        SocketWaitCallback wait) {
+    struct AdoptedSocket {
+        SOCKET value{INVALID_SOCKET};
+        ~AdoptedSocket() {
+            if (value != INVALID_SOCKET)
+                closesocket(value);
+        }
+    } socket_guard{take_ownership ? static_cast<SOCKET>(native_socket) : INVALID_SOCKET};
     if (libssh2_runtime().result() != 0) {
         return Status{ErrorCode::protocol_error, L"libssh2 initialization failed."};
     }
@@ -1092,13 +1100,13 @@ Result<std::shared_ptr<SshSession>> SshSession::adopt_connected_socket(std::uint
     }
     u_long nonblocking = 1;
     if (ioctlsocket(static_cast<SOCKET>(native_socket), FIONBIO, &nonblocking) != 0) {
-        if (take_ownership)
-            closesocket(static_cast<SOCKET>(native_socket));
         return Status{ErrorCode::network_error,
                       L"Cannot put the connected socket into non-blocking mode."};
     }
     auto impl = std::make_unique<Impl>(
         static_cast<SOCKET>(native_socket), take_ownership, std::move(config), std::move(wait));
+    // Impl 完整构造后才转移；分配或固定诊断初始化抛出时，入口 guard 仍会回收 owned socket。
+    socket_guard.value = INVALID_SOCKET;
     if (impl->session == nullptr) {
         return Status{ErrorCode::protocol_error, L"Cannot allocate libssh2 session."};
     }
@@ -2337,13 +2345,16 @@ public:
     }
 
     [[noreturn]] void throw_error(std::string_view operation, int code) const {
+        // abandon 之后原始 SFTP 分配可能已随父 Session 释放，不得为了读取错误码触碰
+        // 该旧指针。错误类型仍保留 native code，协议状态只在存活的所属线程读取。
+        const auto protocol_code = connected() ? libssh2_sftp_last_error(sftp_) : 0UL;
         const auto message = libssh_error_message(session_->impl_->session, operation, code);
         std::string narrow;
         narrow.reserve(message.size());
         for (const auto value : message) {
             narrow.push_back(value <= 0xff ? static_cast<char>(value) : '?');
         }
-        throw std::runtime_error(narrow);
+        throw transfer::SftpOperationError(std::move(narrow), code, protocol_code);
     }
 
 private:

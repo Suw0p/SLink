@@ -57,6 +57,14 @@ public:
     [[nodiscard]] std::vector<std::string> Suggest(const HistoryContext& identity,
                                                    std::string_view prefix,
                                                    std::size_t limit = 5) const noexcept;
+    // 仅在调用方提供终端自己的完整绝对 cwd 时生成相对路径候选；不读取文件页 cwd。
+    // 支持简单字面引号/转义，程序首词路径只返回普通文件，cd 只返回目录。
+    // '.'/'..' 只用于寻找可能的缓存，不能证明符号链接下的实际目标；调用方必须再以
+    // 原始相对拼写做远端校验，不得把此处的词法查找路径当成真实路径。
+    [[nodiscard]] std::vector<std::string> Suggest(const HistoryContext& identity,
+                                                   std::string_view prefix,
+                                                   std::string_view absolute_cwd,
+                                                   std::size_t limit = 5) const noexcept;
     [[nodiscard]] CachedPathCompletionStats stats() const noexcept;
     // 候选展示和接受时都应比较代次，避免浏览连接关闭/过期后接受旧路径建议。
     [[nodiscard]] std::uint64_t revision() const noexcept;

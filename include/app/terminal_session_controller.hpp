@@ -22,6 +22,8 @@ class CachedPathCompletion;
 
 namespace SLink::app {
 
+class CompletionValidationService;
+
 struct TerminalAuthentication {
     enum class Mode {
         password,
@@ -68,6 +70,8 @@ public:
     void SetStateCallback(StateCallback callback);
     void SetCommandHistoryService(std::shared_ptr<terminal::CommandHistoryService> history);
     void SetCachedPathCompletion(std::shared_ptr<terminal::CachedPathCompletion> cache);
+    void SetCompletionValidationService(std::shared_ptr<CompletionValidationService> service);
+    void InvalidateCompletionValidation(std::string_view server_id);
     void InvalidateCommandSuggestions(bool invalidate_capture = false);
     void RevokeCommandHistory(std::string_view server_id);
 

@@ -36,10 +36,13 @@ struct TerminalCompletionSnapshot {
     std::uint64_t input_revision{}, output_generation{}, model_generation{}, tracker_revision{};
     TerminalTransportSnapshot transport;
     terminal::CursorPosition cursor;
+    terminal::WorkingDirectorySnapshot directory;
     std::size_t rows{}, columns{};
     ~TerminalCompletionSnapshot() {
         if (!prefix.empty())
             SecureZeroMemory(prefix.data(), prefix.size() * sizeof(wchar_t));
+        if (!directory.path.empty())
+            SecureZeroMemory(directory.path.data(), directory.path.size());
     }
 };
 
@@ -116,13 +119,17 @@ public:
     void SetResizeCallback(ResizeCallback callback);
     void SetOsc52PromptCallback(Osc52PromptCallback callback);
 
-    // 以下补全接口只在 UI 线程使用。查询回调仅在活动画布空闲 120ms 后触发；控制器
+    // 以下补全接口只在 UI 线程使用。查询回调仅在活动画布空闲 150ms 后触发；控制器
     // 仍须确认 Shell 正处于主提示符。建议只是覆盖层，绝不写入模型、回滚或剪贴板。
     void SetCompletionQueryCallback(std::function<void(std::uint64_t)> callback);
     [[nodiscard]] std::uint64_t completion_revision() const noexcept;
     [[nodiscard]] bool completion_query_allowed() const noexcept;
     void RequestCompletionQuery();
     void EnableClientCompletion(bool enabled, std::function<void(std::string)> submitted = {});
+    void EnableClientCompletionWithContext(
+        bool enabled, std::function<void(terminal::SubmittedClientCommand)> submitted);
+    void SetCompletionVerifiedHomeDirectory(std::string_view home);
+    [[nodiscard]] terminal::WorkingDirectorySnapshot completion_working_directory() const;
     // 仅连接/重连建立新身份时调用；编码、清空历史和开关只失效当前行。
     void ResetClientCompletionSession();
     [[nodiscard]] std::optional<TerminalCompletionSnapshot> CaptureClientCompletion();

@@ -189,6 +189,7 @@ bool Identity(std::u32string_view value) noexcept {
 struct Prompt {
     std::u32string identity;
     std::u32string text;
+    std::u32string directory;
 };
 
 std::optional<Prompt> ParsePrompt(const TerminalLine& line) {
@@ -232,8 +233,10 @@ std::optional<Prompt> ParsePrompt(const TerminalLine& line) {
     for (std::size_t i = path_begin; i < end - (text.front() == U'[' ? 3 : 2); ++i)
         if (text[i] == U'[' || text[i] == U']' || text[i] == U'@' || text[i] == U'\t')
             return {};
+    const auto path_end = end - (text.front() == U'[' ? 3 : 2);
     return Prompt{std::u32string(text.substr(identity_begin, identity_end - identity_begin)),
-                  std::u32string(text.substr(0, end))};
+                  std::u32string(text.substr(0, end)),
+                  std::u32string(text.substr(path_begin, path_end - path_begin))};
 }
 
 bool IsSensitivePrompt(const TerminalLine& line) {
@@ -299,7 +302,9 @@ struct ClientCommandTracker::Impl {
     bool boundary_seen{};
     bool submitted_echo{};
     std::uint64_t preceding_line{};
-    std::deque<std::string> records;
+    std::deque<SubmittedClientCommand> records;
+    WorkingDirectoryTracker directory;
+    WorkingDirectorySnapshot submitted_directory;
 
     ~Impl() {
         Clear();
@@ -317,11 +322,13 @@ struct ClientCommandTracker::Impl {
         Wipe(prompt);
         Wipe(text);
         ClearRecords();
+        directory.Reset();
+        Wipe(submitted_directory.path);
     }
 
     void ClearRecords() noexcept {
         for (auto& record : records)
-            Wipe(record);
+            Wipe(record.command);
         records.clear();
     }
 
@@ -337,6 +344,11 @@ struct ClientCommandTracker::Impl {
         ClearRecords();
         cursor = 0;
         submitted_echo = false;
+        Wipe(submitted_directory.path);
+        if (reason == ClientCompletionReason::IdentityChanged ||
+            reason == ClientCompletionReason::UnsupportedEditing ||
+            reason == ClientCompletionReason::ResourceFailure)
+            directory.Invalidate();
         ++revision;
     }
 
@@ -352,9 +364,16 @@ struct ClientCommandTracker::Impl {
         text.resize(previous_size - count);
     }
 
-    void Begin(Prompt candidate, std::size_t new_row, std::span<const TerminalLine> screen) {
+    void Begin(Prompt candidate,
+               std::size_t new_row,
+               std::span<const TerminalLine> screen,
+               std::optional<std::string_view> submitted_command = {}) {
         if (identity.empty())
             identity = std::move(candidate.identity);
+        auto path = ToUtf8(candidate.directory);
+        directory.ObservePrompt(path, submitted_command);
+        Wipe(path);
+        Wipe(candidate.directory);
         Wipe(prompt);
         prompt = std::move(candidate.text);
         Wipe(text);
@@ -395,6 +414,14 @@ void ClientCommandTracker::OnInput(ClientCommandInputKind kind, std::wstring_vie
     if (current.state != Impl::State::Editing || current.identity_changed)
         return;
     if (kind == ClientCommandInputKind::Submit) {
+        try {
+            current.submitted_directory = current.directory.snapshot();
+        } catch (...) {
+            // 回车已经成功入队，目录快照分配失败不能让旧输入重新变得可补全。
+            current.Suspend(ClientCompletionReason::ResourceFailure);
+            throw;
+        }
+        current.directory.NotifySubmission();
         current.submitted_echo = current.confirmed;
         current.state = Impl::State::Submitted;
         current.boundary_seen = false;
@@ -557,12 +584,19 @@ void ClientCommandTracker::Observe(std::span<const TerminalLine> screen,
             if (current.submitted_echo && !current.text.empty()) {
                 constexpr std::size_t kMaximumPendingRecords = 8;
                 if (current.records.size() == kMaximumPendingRecords) {
-                    Wipe(current.records.front());
+                    Wipe(current.records.front().command);
                     current.records.pop_front();
                 }
-                current.records.push_back(ToUtf8(current.text));
+                current.records.push_back(
+                    SubmittedClientCommand{ToUtf8(current.text), current.submitted_directory});
+                current.Begin(
+                    std::move(*prompt), cursor.row, screen, current.records.back().command);
+            } else {
+                if (!current.text.empty())
+                    current.directory.Invalidate();
+                current.Begin(std::move(*prompt), cursor.row, screen);
             }
-            current.Begin(std::move(*prompt), cursor.row, screen);
+            Wipe(current.submitted_directory.path);
         }
         return;
     }
@@ -689,14 +723,36 @@ std::string_view ClientCompletionReasonName(ClientCompletionReason reason) noexc
 }
 
 std::optional<std::string> ClientCommandTracker::TakeSubmittedLine() {
+    auto submitted = TakeSubmittedCommand();
+    if (!submitted)
+        return {};
+    return submitted->command;
+}
+
+std::optional<SubmittedClientCommand> ClientCommandTracker::TakeSubmittedCommand() {
     if (impl_->records.empty())
         return {};
     // Moving an SSO string leaves plaintext in its zero-length deque slot.
     // Copy first (with the strong exception guarantee), then wipe the source.
     auto result = impl_->records.front();
-    Wipe(impl_->records.front());
+    Wipe(impl_->records.front().command);
+    Wipe(impl_->records.front().directory.path);
     impl_->records.pop_front();
     return result;
+}
+
+const WorkingDirectorySnapshot& ClientCommandTracker::working_directory() const noexcept {
+    return impl_->directory.snapshot();
+}
+
+void ClientCommandTracker::SetVerifiedHomeDirectory(std::string_view home) {
+    if (!impl_->identity_changed)
+        impl_->directory.SetVerifiedHomeDirectory(home);
+}
+
+void ClientCommandTracker::InvalidateWorkingDirectory() noexcept {
+    impl_->directory.Reset();
+    Wipe(impl_->submitted_directory.path);
 }
 
 void ClientCommandTracker::Suspend(ClientCompletionReason reason) noexcept {

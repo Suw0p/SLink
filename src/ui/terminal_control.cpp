@@ -45,7 +45,7 @@ constexpr wchar_t kTerminalControlClass[] = L"SLink.TerminalControl";
 constexpr UINT kFeedMessage = WM_APP + 0x351;
 constexpr UINT_PTR kResizeCommitTimerId = 1;
 constexpr UINT_PTR kCompletionTimerId = 2;
-constexpr UINT kCompletionDelayMs = 120;
+constexpr UINT kCompletionDelayMs = 150;
 constexpr UINT kResizeCommitDelayMs = 120;
 constexpr std::size_t kMaximumPendingFeedBytes = 2U * 1024U * 1024U;
 template <class Character> struct TemporaryTextWiper {
@@ -295,6 +295,7 @@ struct TerminalControl::Impl {
     bool client_completion_enabled{};
     bool client_requires_remote_line{};
     std::function<void(std::string)> submitted_command;
+    std::function<void(terminal::SubmittedClientCommand)> submitted_command_context;
     std::uint64_t output_generation{}, model_generation{};
     unsigned completion_utf8_remaining{};
     InputEnqueueCallback input_callback;
@@ -1601,9 +1602,12 @@ struct TerminalControl::Impl {
                                             model.cursor(),
                                             State().alternate_screen_active(),
                                             State().mouse_mode() != terminal::MouseMode::None);
-                    if (auto submitted = command_tracker.TakeSubmittedLine();
-                        submitted && submitted_command)
-                        submitted_command(std::move(*submitted));
+                    if (auto submitted = command_tracker.TakeSubmittedCommand(); submitted) {
+                        if (submitted_command_context)
+                            submitted_command_context(std::move(*submitted));
+                        else if (submitted_command)
+                            submitted_command(std::move(submitted->command));
+                    }
                 } catch (...) {
                     command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
                     client_requires_remote_line = true;
@@ -2515,6 +2519,9 @@ void TerminalControl::EnableClientCompletion(bool enabled,
     impl_->command_tracker.Suspend();
     impl_->client_completion_enabled = enabled;
     impl_->submitted_command = enabled ? std::move(submitted) : std::function<void(std::string)>{};
+    impl_->submitted_command_context = {};
+    if (!enabled)
+        impl_->command_tracker.InvalidateWorkingDirectory();
     if (enabled) {
         impl_->ProcessPendingFeeds();
         impl_->model.synchronize_cursor_row();
@@ -2529,6 +2536,29 @@ void TerminalControl::EnableClientCompletion(bool enabled,
                 impl_->command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
             }
     }
+}
+
+void TerminalControl::EnableClientCompletionWithContext(
+    bool enabled, std::function<void(terminal::SubmittedClientCommand)> submitted) {
+    EnableClientCompletion(enabled);
+    if (enabled)
+        impl_->submitted_command_context = std::move(submitted);
+}
+
+void TerminalControl::SetCompletionVerifiedHomeDirectory(std::string_view home) {
+    const auto before = impl_->command_tracker.working_directory().revision;
+    if (home.empty())
+        impl_->command_tracker.InvalidateWorkingDirectory();
+    else
+        impl_->command_tracker.SetVerifiedHomeDirectory(home);
+    if (impl_->command_tracker.working_directory().revision != before) {
+        impl_->ClearCompletion();
+        impl_->ScheduleCompletion();
+    }
+}
+
+terminal::WorkingDirectorySnapshot TerminalControl::completion_working_directory() const {
+    return impl_->command_tracker.working_directory();
 }
 
 void TerminalControl::ResetClientCompletionSession() {
@@ -2560,6 +2590,7 @@ std::optional<TerminalCompletionSnapshot> TerminalControl::CaptureClientCompleti
     result.transport = {impl_->transport_encoding.load(std::memory_order_acquire),
                         impl_->transport_generation};
     result.cursor = impl_->model.cursor();
+    result.directory = impl_->command_tracker.working_directory();
     result.rows = impl_->RowCount();
     result.columns = impl_->ColumnCount();
     return result;
@@ -2578,6 +2609,7 @@ bool TerminalControl::TryAcceptClientCompletion(
             current->output_generation != expected.output_generation ||
             current->model_generation != expected.model_generation ||
             current->tracker_revision != expected.tracker_revision ||
+            current->directory != expected.directory ||
             current->transport.generation != expected.transport.generation ||
             current->transport.encoding != expected.transport.encoding ||
             current->cursor.row != expected.cursor.row ||
