@@ -2,6 +2,7 @@
 // 并集中定义启动失败及退出时的资源销毁顺序。
 #include "app/application.hpp"
 #include "app/account_passwords.hpp"
+#include "app/command_history_dialog.hpp"
 
 #include "app/editor_controller.hpp"
 #include "app/file_session_controller.hpp"
@@ -18,6 +19,8 @@
 #include "storage/rotating_log.h"
 #include "storage/state_store.h"
 #include "storage/vault.h"
+#include "terminal/cached_path_completion.hpp"
+#include "terminal/command_history.hpp"
 #include "transfer/file_uri.hpp"
 #include "transfer/local_endpoint.hpp"
 #include "transfer/transfer.hpp"
@@ -33,6 +36,7 @@
 #include "ui/win32_ui_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <commctrl.h>
@@ -592,6 +596,9 @@ struct Application::Impl {
     std::shared_ptr<ssh::IUiDispatcher> ui_dispatcher;
     std::shared_ptr<std::atomic_bool> authentication_stopping =
         std::make_shared<std::atomic_bool>(false);
+    std::shared_ptr<terminal::CommandHistoryService> command_history;
+    std::shared_ptr<terminal::CachedPathCompletion> cached_paths;
+    terminal::CommandHistoryPreferences command_history_preferences;
     std::unique_ptr<TerminalSessionController> terminal_sessions;
     std::unique_ptr<PortForwardController> port_forwards;
     std::unique_ptr<FirewallHelperClient> firewall_helper;
@@ -1202,7 +1209,8 @@ struct Application::Impl {
                     return;
                 }
                 const auto current = server_profiles.find(profile.id);
-                if (current == server_profiles.end() || current->second != profile) {
+                if (current == server_profiles.end() ||
+                    !storage::SameConnectionParameters(current->second, profile)) {
                     if (file_sessions) {
                         file_sessions->Close(profile.id);
                     }
@@ -1721,15 +1729,31 @@ struct Application::Impl {
         std::vector<std::string> changed_servers;
         for (const auto& [id, old_profile] : server_profiles) {
             const auto replacement_profile = replacement.find(id);
+            if (replacement_profile == replacement.end() && command_history) {
+                const bool accepted = command_history->RemoveServer(id, [this](auto status) {
+                    if (!status && log)
+                        (void)log->Write(
+                            storage::LogLevel::Warning,
+                            "Terminal history server cleanup deferred; retry remains scheduled");
+                });
+                if (!accepted && log)
+                    (void)log->Write(
+                        storage::LogLevel::Warning,
+                        "Terminal history cleanup queue unavailable; startup prune will retry");
+                if (terminal_sessions)
+                    terminal_sessions->RevokeCommandHistory(id);
+            }
             if (replacement_profile == replacement.end() ||
-                replacement_profile->second.host != old_profile.host ||
-                replacement_profile->second.port != old_profile.port ||
-                replacement_profile->second.username != old_profile.username ||
-                replacement_profile->second.initial_directory != old_profile.initial_directory ||
-                replacement_profile->second.authentication != old_profile.authentication ||
-                replacement_profile->second.credential_ref != old_profile.credential_ref) {
+                !storage::SameConnectionParameters(old_profile, replacement_profile->second)) {
                 changed_servers.push_back(id);
             }
+        }
+        // 缓存撤销独立于当前页面和consumer登记，禁止旧配置的迟到连接/枚举重新填充。
+        for (const auto& server_id : changed_servers) {
+            if (cached_paths)
+                cached_paths->InvalidateServer(server_id);
+            if (file_sessions)
+                file_sessions->InvalidateCompletionCache(server_id);
         }
         if (main_window && file_sessions) {
             for (const auto& server_id : changed_servers) {
@@ -2080,6 +2104,12 @@ struct Application::Impl {
             terminal_sessions->Shutdown();
             terminal_sessions.reset();
         }
+        // 历史队列可能正在加密/批量提交或轮换专用密钥，必须在 Vault 加锁和
+        // Dispatcher 释放前 join。Shutdown 会冲刷最终批次，不遗留后台线程。
+        if (command_history) {
+            command_history->Shutdown();
+            command_history.reset();
+        }
         ui_dispatcher.reset();
         // 最后清零 Vault 密钥并刷新数据库/日志。持久化对象晚于所有业务线程关闭，
         // 避免退出尾部回调写入已经关闭的后端。
@@ -2244,13 +2274,105 @@ int Application::Run(HINSTANCE instance, int show_command) {
         });
     impl_->ui_dispatcher =
         std::make_shared<ssh::FunctionUiDispatcher>([main_window](std::function<void()> callback) {
-            main_window->PostUiTask(std::move(callback));
+            if (!main_window->PostUiTask(std::move(callback)))
+                OutputDebugStringW(L"SLink: UI task notification was not accepted.\n");
         });
+    // 历史是独立可降级能力，打不开时不能中断普通 SSH 或反复弹窗。只输出固定
+    // 诊断，不把命令、目录和任何认证材料拼进日志。
+    for (const auto& [key, destination] : std::array{
+             std::pair{"terminal_history_suggestions", &impl_->command_history_preferences.enabled},
+             std::pair{"terminal_history_persistence",
+                       &impl_->command_history_preferences.persist}}) {
+        const auto saved = impl_->repository->GetSetting(key);
+        if (!saved) {
+            *destination = false; // 读错不能被当作“缺少键”，避免把用户关闭的采集静默打开。
+            if (impl_->log)
+                (void)impl_->log->Write(storage::LogLevel::Warning,
+                                        "Terminal history setting unavailable; disabled safely");
+        } else if (saved.value()) {
+            *destination = *saved.value() != "false";
+        }
+    }
+    if (impl_->vault &&
+        impl_->paths->ContainsInternalPath(impl_->paths->terminal_history_database())) {
+        auto history = terminal::CommandHistoryService::Open(
+            impl_->paths->terminal_history_database(),
+            *impl_->vault,
+            [application_state](std::string key, std::span<const std::byte> secret) {
+                // Vault 的 Put 内部串行；回调只用于历史密钥创建/轮换，绝不逐命令写库。
+                // 退出会先 join history，故不会访问已锁定/销毁的 Vault。
+                return application_state->vault->Put(std::move(key), secret);
+            });
+        if (history) {
+            impl_->command_history = std::move(history).value();
+            impl_->command_history->SetPreferences(impl_->command_history_preferences);
+            std::vector<std::string> configured_servers;
+            configured_servers.reserve(impl_->server_profiles.size());
+            for (const auto& [id, profile] : impl_->server_profiles) {
+                (void)profile;
+                configured_servers.push_back(id);
+            }
+            const bool accepted = impl_->command_history->PruneServers(
+                std::move(configured_servers), [application_state](auto status) {
+                    if (!status && application_state->log)
+                        (void)application_state->log->Write(
+                            storage::LogLevel::Warning,
+                            "Terminal history orphan cleanup deferred; retry remains scheduled");
+                });
+            if (!accepted && impl_->log)
+                (void)impl_->log->Write(
+                    storage::LogLevel::Warning,
+                    "Terminal history orphan cleanup queue unavailable; next startup will retry");
+        } else if (impl_->log) {
+            (void)impl_->log->Write(
+                storage::LogLevel::Warning,
+                "Terminal command history unavailable; terminal remains enabled");
+        }
+    }
+    impl_->main_window->SetCommandHistoryPreferences(
+        impl_->command_history_preferences.enabled,
+        impl_->command_history_preferences.persist,
+        [application_state](bool enabled, bool persist) {
+            const auto previous = application_state->command_history_preferences;
+            if (enabled != previous.enabled &&
+                !application_state->repository->SetSetting("terminal_history_suggestions",
+                                                           enabled ? "true" : "false"))
+                return false;
+            if (persist != previous.persist &&
+                !application_state->repository->SetSetting("terminal_history_persistence",
+                                                           persist ? "true" : "false")) {
+                if (enabled != previous.enabled)
+                    (void)application_state->repository->SetSetting(
+                        "terminal_history_suggestions", previous.enabled ? "true" : "false");
+                return false;
+            }
+            application_state->command_history_preferences = {enabled, persist};
+            if (application_state->command_history)
+                application_state->command_history->SetPreferences({enabled, persist});
+            if (application_state->terminal_sessions)
+                application_state->terminal_sessions->InvalidateCommandSuggestions();
+            return true;
+        });
+    impl_->main_window->SetCommandHistoryManagerCallback([application_state] {
+        std::vector<CommandHistoryServerName> servers;
+        for (const auto* profile : application_state->SortedProfiles())
+            servers.push_back({profile->id, Utf8ToWide(profile->name)});
+        ShowCommandHistoryDialog(
+            application_state->main_window->hwnd(),
+            application_state->command_history,
+            application_state->ui_dispatcher,
+            std::move(servers),
+            [application_state] {
+                if (application_state->terminal_sessions)
+                    application_state->terminal_sessions->InvalidateCommandSuggestions(true);
+            });
+    });
     // 阶段 5：按依赖顺序创建网络控制器。
     // 文件浏览控制器提供共享浏览/编辑会话；传输池通过工厂创建独立连接；终端每窗格
     // 独占 Reactor。这里不主动连接服务器，只注册后续用户操作需要的能力。
-    impl_->file_sessions =
-        std::make_unique<FileSessionController>(impl_->ui_dispatcher, impl_->paths->known_hosts());
+    impl_->cached_paths = std::make_shared<terminal::CachedPathCompletion>();
+    impl_->file_sessions = std::make_unique<FileSessionController>(
+        impl_->ui_dispatcher, impl_->paths->known_hosts(), impl_->cached_paths);
     impl_->transfer_sessions =
         std::make_unique<TransferSessionPool>([application_state](std::string_view server_id) {
             return application_state->OpenTransferConnection(server_id);
@@ -2274,6 +2396,8 @@ int Application::Run(HINSTANCE instance, int show_command) {
                                                                                  std::move(state));
             }
         });
+    impl_->terminal_sessions->SetCommandHistoryService(impl_->command_history);
+    impl_->terminal_sessions->SetCachedPathCompletion(impl_->cached_paths);
     impl_->port_forwards = std::make_unique<PortForwardController>(impl_->ui_dispatcher);
 
     // 阶段 6：绑定端口转发和管理员防火墙辅助进程。
@@ -2469,6 +2593,13 @@ int Application::Run(HINSTANCE instance, int show_command) {
                 return std::shared_ptr<transfer::IFileEndpoint>{};
             }
             return application_state->transfer_sessions->Acquire(uri, std::move(cancellation));
+        },
+        transfer::TransferManager::kDefaultConcurrency,
+        transfer::TransferManager::kAdaptiveBufferBytes,
+        [application_state](const transfer::FileUri& uri) {
+            // 暂存清理只借已有浏览/编辑端点；取消任务不能为删临时文件重新认证或建连。
+            auto endpoint = application_state->EndpointFor(uri);
+            return endpoint && endpoint->available() ? endpoint : nullptr;
         });
     impl_->transfer_persistence =
         std::make_unique<TransferPersistenceCoordinator>(*impl_->repository);

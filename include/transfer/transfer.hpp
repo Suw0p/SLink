@@ -90,6 +90,9 @@ struct TransferJobSnapshot {
 };
 
 using EndpointResolver = std::function<std::shared_ptr<IFileEndpoint>(const FileUri& uri)>;
+// 取消后的暂存文件只做最佳努力清理。该工厂只能借用已存在端点，不得建连或认证；
+// 返回空时保留暂存文件，不回落到可能创建连接的普通 resolver。
+using CleanupEndpointResolver = EndpointResolver;
 using CancellableEndpointResolver = std::function<std::shared_ptr<IFileEndpoint>(
     const FileUri& uri, std::shared_ptr<const std::atomic_bool> cancellation)>;
 using TransferObserver = std::function<void(TransferJob snapshot)>;
@@ -127,10 +130,12 @@ public:
 
     explicit TransferManager(EndpointResolver resolver,
                              std::size_t concurrency = kDefaultConcurrency,
-                             std::size_t buffer_bytes = kAdaptiveBufferBytes);
+                             std::size_t buffer_bytes = kAdaptiveBufferBytes,
+                             CleanupEndpointResolver cleanup_resolver = {});
     explicit TransferManager(CancellableEndpointResolver resolver,
                              std::size_t concurrency = kDefaultConcurrency,
-                             std::size_t buffer_bytes = kAdaptiveBufferBytes);
+                             std::size_t buffer_bytes = kAdaptiveBufferBytes,
+                             CleanupEndpointResolver cleanup_resolver = {});
     ~TransferManager();
 
     TransferManager(const TransferManager&) = delete;

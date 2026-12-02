@@ -332,6 +332,14 @@ void NetworkReactor::shutdown() {
     impl_->shutdown();
 }
 
+std::function<void()> NetworkReactor::make_waker() const {
+    const std::weak_ptr<Impl> weak = impl_;
+    return [weak] {
+        if (const auto self = weak.lock())
+            self->wake();
+    };
+}
+
 bool NetworkReactor::is_reactor_thread() const noexcept {
     return std::this_thread::get_id() == impl_->worker_id;
 }

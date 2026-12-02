@@ -40,6 +40,15 @@ struct ServerProfile {
     auto operator<=>(const ServerProfile&) const = default;
 };
 
+// 展示名/分组不影响已打开的连接；初始目录仍保留原有文件会话重建语义。
+[[nodiscard]] inline bool SameConnectionParameters(const ServerProfile& left,
+                                                   const ServerProfile& right) noexcept {
+    return left.id == right.id && left.host == right.host && left.port == right.port &&
+           left.username == right.username && left.initial_directory == right.initial_directory &&
+           left.authentication == right.authentication &&
+           left.credential_ref == right.credential_ref;
+}
+
 struct EditorRecoveryState {
     std::string document_id;
     std::string remote_uri;

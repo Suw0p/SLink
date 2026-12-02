@@ -5,6 +5,7 @@
 #include "ssh/reactor_endpoint.hpp"
 #include "storage/application_repository.h"
 #include "storage/secure_buffer.h"
+#include "terminal/cached_path_completion.hpp"
 #include "transfer/file_uri.hpp"
 
 #include <cstddef>
@@ -92,7 +93,8 @@ public:
     using ListCompletion = std::function<void(FileDirectoryListResult)>;
 
     FileSessionController(std::shared_ptr<ssh::IUiDispatcher> ui_dispatcher,
-                          std::filesystem::path known_hosts);
+                          std::filesystem::path known_hosts,
+                          std::shared_ptr<terminal::CachedPathCompletion> path_completion = {});
     ~FileSessionController();
 
     FileSessionController(const FileSessionController&) = delete;
@@ -113,6 +115,10 @@ public:
     // consumer 计数递减：死连接的所有借用者都必须在下次操作前重新 AsyncOpen。
     // 调用方只应在已经收到 I/O/网络/协议失败后使用，不能用于普通的面板关闭。
     void Invalidate(std::string_view server_id);
+
+    // 配置变更时只撤销当前浏览连接的补全缓存权限，不取消既有 SFTP 操作。
+    // pending-open/迟到枚举也不能重新填充；只有之后新建的会话记录可再次缓存。
+    void InvalidateCompletionCache(std::string_view server_id) noexcept;
 
     [[nodiscard]] std::shared_ptr<ssh::ReactorEndpoint>
     EndpointFor(const transfer::FileUri& uri) const;
@@ -135,6 +141,7 @@ public:
     void Shutdown() noexcept;
 
 private:
+    friend struct FileSessionControllerTestAccess;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -129,6 +129,9 @@ public:
     [[nodiscard]] bool application_cursor_keys_enabled() const noexcept;
     [[nodiscard]] MouseMode mouse_mode() const noexcept;
     [[nodiscard]] bool sgr_mouse_encoding_enabled() const noexcept;
+    // 有界解析器仍在等待 ANSI/字符串控制结束或 UTF-8 字符余字节时返回 true。
+    // 不读取或消耗 libvterm 的 damage，state-only 模式同样可用。
+    [[nodiscard]] bool control_sequence_incomplete() const noexcept;
 
 private:
     struct Impl;

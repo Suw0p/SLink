@@ -5,6 +5,12 @@
 #include "app/local_terminal_session.hpp"
 #include "core/perf_trace.hpp"
 #include "ssh/session.hpp"
+#include "ssh/terminal_ssh_backend.hpp"
+#include "storage/crash_reporter.h"
+#include "terminal/cached_path_completion.hpp"
+#include "terminal/command_catalog.hpp"
+#include "terminal/command_history.hpp"
+#include "terminal/terminal_input_queue.hpp"
 #include "ui/terminal_control.hpp"
 
 #include <algorithm>
@@ -14,7 +20,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -31,6 +37,69 @@ constexpr std::size_t kMinimumPtyRows = 2;
 constexpr std::size_t kMinimumPtyColumns = 8;
 constexpr auto kKeepaliveInterval = std::chrono::seconds(60);
 constexpr std::size_t kMaximumQueuedInput = 1U * 1024U * 1024U;
+
+// 对实际传给 SSH 的 string 擦除，不依赖另一个已被复制的中间字符串。
+struct SecretTextGuard {
+    std::string& text;
+    ~SecretTextGuard() {
+        if (!text.empty())
+            SecureZeroMemory(text.data(), text.size());
+    }
+};
+
+struct HistoryCandidateSuffix {
+    storage::SensitiveDataLease sensitive;
+    std::wstring text;
+    explicit HistoryCandidateSuffix(std::wstring_view value) : text(value) {}
+    ~HistoryCandidateSuffix() {
+        if (!text.empty())
+            SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+    }
+};
+
+struct HistorySuggestionReply {
+    storage::SensitiveDataLease sensitive;
+    storage::StorageResult<std::vector<terminal::CommandHistoryItem>> result;
+    explicit HistorySuggestionReply(
+        storage::StorageResult<std::vector<terminal::CommandHistoryItem>> value)
+        : result(std::move(value)) {}
+    ~HistorySuggestionReply() {
+        if (result) {
+            for (auto& item : result.value()) {
+                SecureZeroMemory(item.command.data(), item.command.size());
+                SecureZeroMemory(item.cwd.data(), item.cwd.size());
+            }
+        }
+    }
+};
+
+struct HistoryResultGuard {
+    storage::StorageResult<std::vector<terminal::CommandHistoryItem>>& result;
+    ~HistoryResultGuard() {
+        if (result)
+            for (auto& item : result.value()) {
+                SecureZeroMemory(item.command.data(), item.command.size());
+                SecureZeroMemory(item.cwd.data(), item.cwd.size());
+            }
+    }
+};
+
+struct SecretWideTextGuard {
+    std::wstring& text;
+    ~SecretWideTextGuard() {
+        if (!text.empty())
+            SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+    }
+};
+
+struct CommandCandidatesGuard {
+    std::vector<std::string>& commands;
+    ~CommandCandidatesGuard() {
+        for (auto& command : commands)
+            if (!command.empty())
+                SecureZeroMemory(command.data(), command.size());
+    }
+};
 
 enum class PaneConnectionState {
     Connecting,
@@ -107,22 +176,22 @@ struct HostKeyDecision {
 struct PaneSession {
     PaneSession(ui::TerminalControl* value, storage::ServerProfile server_profile)
         : terminal(value), profile(std::move(server_profile)) {}
-    ~PaneSession() {
-        for (auto& bytes : input) {
-            if (!bytes.empty()) {
-                SecureZeroMemory(bytes.data(), bytes.size());
-            }
-        }
-    }
 
     ui::TerminalControl* terminal{};
     storage::ServerProfile profile;
     std::atomic<PaneConnectionState> state{PaneConnectionState::Connecting};
     std::atomic_bool close_requested{};
     std::uint64_t generation{};
+    // 数组下标、窗口地址和连接代次都可能重用；每个标签另有不可复用的弱生命周期。
+    std::shared_ptr<int> lifetime{std::make_shared<int>(0)};
+    terminal::HistoryContext history_context;
+    bool history_revoked{};
+    bool history_query_pending{};
+    std::weak_ptr<int> history_query_lifetime;
+    std::uint64_t history_query_serial{};
     std::mutex command_mutex;
-    std::deque<std::string> input;
-    std::size_t queued_input_bytes{};
+    std::shared_ptr<terminal::TerminalInputQueue> input{
+        std::make_shared<terminal::TerminalInputQueue>(kMaximumQueuedInput)};
     std::optional<std::pair<std::uint32_t, std::uint32_t>> resize;
     std::unique_ptr<ssh::NetworkReactor> reactor;
     ssh::ReactorTaskHandle task;
@@ -137,6 +206,8 @@ bool IsNonRetryable(const Status& status) {
 Status CancelledStatus() {
     return {ErrorCode::cancelled, L"SSH terminal connection was cancelled."};
 }
+
+using HistoryReadyCallback = std::function<void(terminal::HistoryContext)>;
 
 Result<std::shared_ptr<ssh::SshSession>>
 ConnectSession(const ssh::SessionConfig& config,
@@ -214,17 +285,20 @@ ConnectSession(const ssh::SessionConfig& config,
                      Status{ErrorCode::network_error, L"在连接超时前无法连接 SSH 服务器。"});
 }
 
-Status RunTerminalSession(PaneSession& pane,
-                          ssh::NetworkReactor& reactor,
-                          const ssh::CancellationToken& cancellation,
-                          const storage::ServerProfile& profile,
-                          const std::filesystem::path& known_hosts,
-                          const std::shared_ptr<ssh::IUiDispatcher>& ui_dispatcher,
-                          const TerminalSessionController::HostKeyApproval& host_key_approval,
-                          TerminalAuthentication authentication,
-                          HWND owner,
-                          bool reconnecting,
-                          std::function<void(ui::ViewPhase)> notify_state) {
+Status RunTerminalSession(
+    PaneSession& pane,
+    ssh::NetworkReactor& reactor,
+    const ssh::CancellationToken& cancellation,
+    const storage::ServerProfile& profile,
+    const std::filesystem::path& known_hosts,
+    const std::shared_ptr<ssh::IUiDispatcher>& ui_dispatcher,
+    const TerminalSessionController::HostKeyApproval& host_key_approval,
+    TerminalAuthentication authentication,
+    HWND owner,
+    bool reconnecting,
+    std::function<void(ui::ViewPhase)> notify_state,
+    HistoryReadyCallback history_ready,
+    std::function<Result<std::shared_ptr<ssh::SshSession>>()> connect_override = {}) {
     // 阶段 1：建立 TCP 并推进非阻塞 SSH 握手。会话一经创建即绑定当前任务的取消等待器，
     // 后续所有 libssh2 EAGAIN 都由同一 Reactor 统一等待。
     FeedStatus(pane.terminal,
@@ -234,7 +308,9 @@ Status RunTerminalSession(PaneSession& pane,
     ssh::SessionConfig config;
     config.host = profile.host;
     config.port = profile.port;
-    auto connected = ConnectSession(config, reactor, cancellation);
+    // 私有测试接缝只替换TCP创建；生产始终走真实连接，后续鉴权/普通Shell/泵一致。
+    auto connected =
+        connect_override ? connect_override() : ConnectSession(config, reactor, cancellation);
     if (!connected) {
         FeedStatus(pane.terminal, connected.status().message(), true);
         return connected.status();
@@ -247,23 +323,39 @@ Status RunTerminalSession(PaneSession& pane,
         return status;
     }
 
+    // 非阻塞 libssh2 不会替调用方累计 banner/KEX 总超时。每次就绪或收到部分数据
+    // 都沿用同一截止时间，防止只接通 TCP 的服务永久占用终端与网络线程。
+    const auto handshake_deadline = std::chrono::steady_clock::now() + session->config().io_timeout;
     while (!session->handshake_complete()) {
         if (cancellation.is_cancelled()) {
-            (void)session->disconnect();
+            (void)session->abandon();
             session.reset();
             return CancelledStatus();
+        }
+        if (std::chrono::steady_clock::now() >= handshake_deadline) {
+            const Status timeout{ErrorCode::network_error,
+                                 L"SSH 握手超时，未能在截止时间内完成连接。"};
+            FeedStatus(pane.terminal, timeout.message(), true);
+            // 截止后直接关闭传输，不再为尚未完成握手的连接等待一次协议disconnect。
+            (void)session->abandon();
+            session.reset();
+            return timeout;
         }
         auto progress = session->advance_handshake();
         if (!progress) {
             FeedStatus(pane.terminal, progress.status().message(), true);
-            (void)session->disconnect();
+            (void)session->abandon();
             session.reset();
             return progress.status();
         }
         if (progress.value().state == ssh::AsyncState::would_block) {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                handshake_deadline - std::chrono::steady_clock::now());
+            if (remaining <= std::chrono::milliseconds::zero())
+                continue;
             (void)reactor.wait_socket(session->native_socket(),
                                       progress.value().wait_for,
-                                      std::chrono::milliseconds(100),
+                                      (std::min)(std::chrono::milliseconds(100), remaining),
                                       cancellation);
         }
     }
@@ -326,35 +418,31 @@ Status RunTerminalSession(PaneSession& pane,
         }
     }
 
-    // 阶段 3：按配置执行单一认证方式。为适配 libssh2 暂时构造的 std::string 在调用后
-    // 显式清零，随后无条件清空所有 SecureBuffer 和 keyboard-interactive 回调。
+    // 阶段 3：按配置执行单一认证方式。直接填充传给 SSH 的认证对象，避免临时
+    // 聚合体再次复制明文；守卫在正常返回或异常展开时都先擦除该对象的秘密字段。
     Status authentication_status;
     switch (authentication.mode) {
     case TerminalAuthentication::Mode::password: {
         const auto secret_bytes = authentication.secret.bytes();
-        std::string password(reinterpret_cast<const char*>(secret_bytes.data()),
-                             secret_bytes.size());
-        authentication_status =
-            session->authenticate(ssh::PasswordAuth{authentication.username, password});
-        if (!password.empty()) {
-            SecureZeroMemory(password.data(), password.size());
-        }
+        ssh::PasswordAuth request;
+        SecretTextGuard guard{request.password};
+        request.username = authentication.username;
+        request.password.assign(reinterpret_cast<const char*>(secret_bytes.data()),
+                                secret_bytes.size());
+        authentication_status = session->authenticate(request);
         break;
     }
     case TerminalAuthentication::Mode::private_key: {
         const auto key_bytes = authentication.private_key.bytes();
         const auto passphrase_bytes = authentication.private_key_passphrase.bytes();
-        std::string private_key(reinterpret_cast<const char*>(key_bytes.data()), key_bytes.size());
-        std::string passphrase(reinterpret_cast<const char*>(passphrase_bytes.data()),
-                               passphrase_bytes.size());
-        authentication_status = session->authenticate(
-            ssh::PrivateKeyAuth{authentication.username, {}, private_key, passphrase});
-        if (!private_key.empty()) {
-            SecureZeroMemory(private_key.data(), private_key.size());
-        }
-        if (!passphrase.empty()) {
-            SecureZeroMemory(passphrase.data(), passphrase.size());
-        }
+        ssh::PrivateKeyAuth request;
+        SecretTextGuard key_guard{request.private_key}, passphrase_guard{request.passphrase};
+        request.username = authentication.username;
+        request.private_key.assign(reinterpret_cast<const char*>(key_bytes.data()),
+                                   key_bytes.size());
+        request.passphrase.assign(reinterpret_cast<const char*>(passphrase_bytes.data()),
+                                  passphrase_bytes.size());
+        authentication_status = session->authenticate(request);
         break;
     }
     case TerminalAuthentication::Mode::open_ssh_agent:
@@ -385,7 +473,15 @@ Status RunTerminalSession(PaneSession& pane,
         return status;
     }
 
-    // 阶段 4：认证成功后启用 60 秒协议保活，并用 UI 已上报的最新尺寸创建 PTY。
+    // 历史身份只取已认证账户及已校验主机密钥，不执行远端Shell/目录探测。
+    const terminal::HistoryContext history_context{
+        profile.id,
+        profile.host + ":" + std::to_string(profile.port) + "/" + inspected.value().algorithm +
+            "/" + inspected.value().sha256_fingerprint,
+        authentication.username,
+        "client-posix"};
+
+    // 阶段 4：用 UI 已上报的最新尺寸创建 PTY。
     // 最小行列限制可避免窗口布局瞬间变窄时把 shell 提示符重排成逐字符输出。
     std::uint32_t initial_rows = 24;
     std::uint32_t initial_columns = 80;
@@ -405,34 +501,48 @@ Status RunTerminalSession(PaneSession& pane,
     if (!opened) {
         FeedStatus(pane.terminal, opened.status().message(), true);
         (void)session->disconnect();
-        session.reset();
         return opened.status();
     }
     auto channel = std::move(opened).value();
+    auto created_backend = ssh::TerminalSshBackend::Create(session);
+    if (!created_backend) {
+        FeedStatus(pane.terminal, created_backend.status().message(), true);
+        channel.reset();
+        (void)session->abandon();
+        return created_backend.status();
+    }
+    auto backend = std::move(created_backend).value();
+    if (auto status = backend->AttachPty(1, channel); !status) {
+        FeedStatus(pane.terminal, status.message(), true);
+        channel.reset();
+        (void)backend->Abandon();
+        return status;
+    }
+    // 普通输入、辅助流、resize 和保活共用唯一发送门；UI 不操作 native。
+    ssh::TerminalPtyPump io(std::move(backend), session->config().io_timeout);
     pane.state.store(PaneConnectionState::Connected, std::memory_order_release);
     notify_state(ui::ViewPhase::Ready);
     FeedStatus(pane.terminal, reconnecting ? L"重新连接成功。" : L"连接成功。");
+    if (history_ready)
+        history_ready(history_context);
 
     std::string pending_write;
+    struct PendingInputGuard {
+        std::string& bytes;
+        ~PendingInputGuard() {
+            if (!bytes.empty())
+                SecureZeroMemory(bytes.data(), bytes.size());
+        }
+    } pending_input_guard{pending_write};
     std::size_t write_offset = 0;
-    std::array<std::byte, 64 * 1024> read_buffer{};
-    auto next_keepalive = std::chrono::steady_clock::now() + kKeepaliveInterval;
 
     Status final_status = Status::ok();
     while (!cancellation.is_cancelled() && !pane.close_requested.load(std::memory_order_acquire) &&
-           !channel->eof()) {
-        ssh::WaitDirection write_wait = ssh::WaitDirection::none;
+           !io.eof()) {
         std::optional<std::pair<std::uint32_t, std::uint32_t>> resize;
-        if (pending_write.empty()) {
-            std::scoped_lock lock(pane.command_mutex);
-            if (!pane.input.empty()) {
-                pending_write = std::move(pane.input.front());
-                pane.input.pop_front();
-                pane.queued_input_bytes -= pending_write.size();
-                write_offset = 0;
-            }
-            resize = std::exchange(pane.resize, std::nullopt);
-        } else {
+        if (pending_write.empty() && !io.write_pending() && pane.input->Pop(pending_write))
+            write_offset = 0;
+        {
             std::scoped_lock lock(pane.command_mutex);
             resize = std::exchange(pane.resize, std::nullopt);
         }
@@ -442,86 +552,73 @@ Status RunTerminalSession(PaneSession& pane,
                 std::max<std::uint32_t>(resize->first, static_cast<std::uint32_t>(kMinimumPtyRows));
             resize->second = std::max<std::uint32_t>(
                 resize->second, static_cast<std::uint32_t>(kMinimumPtyColumns));
-            if (auto status = channel->resize_pty(resize->second, resize->first); !status) {
+            if (auto status = io.Resize(resize->second, resize->first); !status) {
                 final_status = status;
                 break;
             }
         }
 
-        if (!pending_write.empty()) {
-            const auto remaining = std::span<const std::byte>(
-                reinterpret_cast<const std::byte*>(pending_write.data() + write_offset),
-                pending_write.size() - write_offset);
-            auto written = channel->write(remaining);
-            if (!written) {
-                final_status = written.status();
+        if (!pending_write.empty() && !io.write_pending()) {
+            const auto count = (std::min)(ssh::TerminalPtyPump::kMaximumWrite,
+                                          pending_write.size() - write_offset);
+            if (auto status = io.Write(std::string_view(pending_write).substr(write_offset, count));
+                !status) {
+                final_status = status;
                 break;
             }
-            write_offset += written.value().transferred;
-            if (written.value().transferred == 0) {
-                write_wait = written.value().would_block;
-                if (write_wait == ssh::WaitDirection::none) {
-                    write_wait = ssh::WaitDirection::write;
-                }
-            }
+            write_offset += count; // Coordinator now owns this exact stable chunk.
             if (write_offset == pending_write.size()) {
-                if (!pending_write.empty()) {
-                    SecureZeroMemory(pending_write.data(), pending_write.size());
-                }
+                SecureZeroMemory(pending_write.data(), pending_write.size());
                 pending_write.clear();
                 write_offset = 0;
             }
         }
 
-        bool read_any = false;
-        for (int stream = 0; stream < 2; ++stream) {
-            for (;;) {
-                auto read = channel->read(read_buffer, stream != 0);
-                if (!read) {
-                    final_status = read.status();
-                    break;
-                }
-                if (read.value().transferred == 0) {
-                    break;
-                }
-                read_any = true;
-                pane.terminal->FeedTransportBytes(std::string_view(
-                    reinterpret_cast<const char*>(read_buffer.data()), read.value().transferred));
-                if (read.value().transferred < read_buffer.size()) {
-                    break;
-                }
-            }
-            if (!final_status) {
-                break;
-            }
-        }
-        if (!final_status) {
+        if (cancellation.is_cancelled() || pane.close_requested.load(std::memory_order_acquire))
+            break;
+        const auto progress = io.Pump(std::chrono::steady_clock::now(),
+                                      [&](std::string_view bytes) {
+                                          // Both 4KiB stdout/stderr reads still go only to the
+                                          // canvas. Remote OSC/Ready text cannot create history
+                                          // capabilities or extra input.
+                                          pane.terminal->FeedTransportBytes(bytes);
+                                      },
+                                      {});
+        if (!io.status()) {
+            final_status = io.status(); // Preserve the original native Status.
             break;
         }
+        if (cancellation.is_cancelled() || pane.close_requested.load(std::memory_order_acquire) ||
+            io.eof())
+            break;
+        if (progress.made_progress || (!pending_write.empty() && !io.write_pending()))
+            continue;
 
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= next_keepalive) {
-            if (auto status = session->send_keepalive(); !status) {
-                final_status = status;
-                break;
-            }
-            next_keepalive = now + kKeepaliveInterval;
+        auto wait_duration =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(30));
+        if (progress.next_deadline) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                *progress.next_deadline - std::chrono::steady_clock::now());
+            if (remaining <= std::chrono::milliseconds::zero())
+                continue;
+            wait_duration = (std::min)(wait_duration, remaining);
         }
-
-        if (!read_any && (pending_write.empty() || write_wait != ssh::WaitDirection::none)) {
-            const auto directions = ssh::WaitDirection::read | write_wait;
-            const auto until_keepalive = std::chrono::duration_cast<std::chrono::milliseconds>(
-                next_keepalive - std::chrono::steady_clock::now());
-            const auto wait_duration = (std::min)(
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(30)),
-                (std::max)(until_keepalive, std::chrono::milliseconds(1)));
-            (void)reactor.wait_socket(
-                session->native_socket(), directions, wait_duration, cancellation, true);
-        }
+        // Do not OR idle-read readiness into an exclusive pending write. Only
+        // the coordinator's current owner can be serviced after outbound EAGAIN.
+        (void)reactor.wait_socket(
+            session->native_socket(), progress.wait_for, wait_duration, cancellation, true);
     }
 
+    // Also runs on exceptions via TerminalPtyPump's RAII boundary. An unresolved
+    // native close retains the whole coordinator/backend rather than freeing a
+    // buffer that libssh2 may still borrow or touching the ordinary PTY again.
+    const auto closed = io.Close();
     const bool closing = pane.close_requested.load(std::memory_order_acquire);
-    if (cancellation.is_cancelled()) {
+    if (!closed) {
+        if (final_status)
+            final_status = closed;
+        FeedStatus(pane.terminal, final_status.message(), true);
+    } else if (cancellation.is_cancelled()) {
         final_status = CancelledStatus();
     } else if (closing) {
         final_status = Status::ok();
@@ -531,9 +628,6 @@ Status RunTerminalSession(PaneSession& pane,
     } else {
         FeedStatus(pane.terminal, final_status.message(), true);
     }
-    channel.reset();
-
-    (void)session->disconnect();
     session.reset();
     return final_status;
 }
@@ -549,6 +643,8 @@ struct TerminalSessionController::Impl {
     AuthenticationProvider authentication_provider;
     HostKeyApproval host_key_approval;
     StateCallback state_callback;
+    std::shared_ptr<terminal::CommandHistoryService> command_history;
+    std::shared_ptr<terminal::CachedPathCompletion> cached_paths;
     std::shared_ptr<int> callback_lifetime{std::make_shared<int>(0)};
     std::vector<std::unique_ptr<PaneSession>> sessions;
     std::vector<std::unique_ptr<LocalTerminalSession>> local_sessions;
@@ -559,6 +655,231 @@ struct TerminalSessionController::Impl {
                 return value->terminal == &terminal;
             });
         return it == sessions.end() ? nullptr : it->get();
+    }
+
+    void ConfigureClientHistory(PaneSession& pane) {
+        pane.history_query_pending = false;
+        ++pane.history_query_serial;
+        const bool enabled =
+            command_history && command_history->preferences().enabled && !pane.history_revoked &&
+            !pane.history_context.server_id.empty() &&
+            pane.state.load(std::memory_order_acquire) == PaneConnectionState::Connected;
+        pane.terminal->SetCompletionQueryCallback({});
+        if (!enabled) {
+            pane.terminal->EnableClientCompletion(false);
+            return;
+        }
+        const auto generation = pane.generation;
+        const std::weak_ptr weak_controller = callback_lifetime;
+        const std::weak_ptr weak_pane = pane.lifetime;
+        auto* terminal = pane.terminal;
+        terminal->EnableClientCompletion(
+            true, [this, weak_controller, weak_pane, terminal, generation](std::string command) {
+                if (weak_controller.expired() || weak_pane.expired()) {
+                    SecureZeroMemory(command.data(), command.size());
+                    return;
+                }
+                auto* current = Find(*terminal);
+                if (current && current->generation == generation && !current->history_revoked &&
+                    command_history && command_history->preferences().enabled &&
+                    current->state.load(std::memory_order_acquire) ==
+                        PaneConnectionState::Connected)
+                    (void)command_history->Record(current->history_context, {}, std::move(command));
+                if (!command.empty())
+                    SecureZeroMemory(command.data(), command.size());
+            });
+        terminal->SetCompletionQueryCallback(
+            [this, weak_controller, weak_pane, terminal](std::uint64_t) {
+                if (!weak_controller.expired() && !weak_pane.expired())
+                    if (auto* current = Find(*terminal))
+                        QueryHistory(*current);
+            });
+    }
+
+    void BindClientHistory(ui::TerminalControl& terminal,
+                           std::uint64_t generation,
+                           terminal::HistoryContext context) {
+        auto* pane = Find(terminal);
+        if (!pane || pane->generation != generation ||
+            pane->state.load(std::memory_order_acquire) != PaneConnectionState::Connected)
+            return;
+        pane->history_context = std::move(context);
+        ConfigureClientHistory(*pane);
+    }
+
+    void QueryHistory(PaneSession& pane) noexcept {
+        try {
+            QueryHistoryImpl(pane);
+        } catch (...) {
+            pane.history_query_pending = false;
+            pane.history_query_lifetime.reset();
+            ++pane.history_query_serial;
+            pane.terminal->ClearCompletionSuggestion();
+            OutputDebugStringW(L"SLink: completion query was not accepted.\n");
+        }
+    }
+
+    void QueryHistoryImpl(PaneSession& pane) {
+        // 工作回调或UI投递失败会销毁租约；下次输入可恢复，不需要永久重试计时器。
+        if (pane.history_query_pending && pane.history_query_lifetime.expired())
+            pane.history_query_pending = false;
+        if (!command_history || !command_history->preferences().enabled || pane.history_revoked ||
+            pane.history_query_pending || pane.history_context.server_id.empty() ||
+            pane.state.load(std::memory_order_acquire) != PaneConnectionState::Connected)
+            return;
+        auto captured = pane.terminal->CaptureClientCompletion();
+        if (!captured)
+            return;
+        auto snapshot = std::make_shared<ui::TerminalCompletionSnapshot>(std::move(*captured));
+        auto prefix = WideToUtf8(snapshot->prefix);
+        SecretTextGuard prefix_guard{prefix};
+        const auto generation = pane.generation;
+        const auto revision = command_history->revision();
+        const auto serial = ++pane.history_query_serial;
+        const auto context = pane.history_context;
+        const std::weak_ptr weak_controller = callback_lifetime;
+        const std::weak_ptr weak_pane = pane.lifetime;
+        auto* terminal = pane.terminal;
+        const auto query_lifetime = std::make_shared<int>(0);
+        pane.history_query_lifetime = query_lifetime;
+        pane.history_query_pending = true;
+        const bool queued = command_history->Suggest(
+            terminal::HistorySuggestionScope{context},
+            {},
+            prefix,
+            [this,
+             weak_controller,
+             weak_pane,
+             terminal,
+             generation,
+             revision,
+             serial,
+             snapshot,
+             query_lifetime,
+             dispatcher = ui_dispatcher](auto result) mutable {
+                HistoryResultGuard wipe{result};
+                if (weak_controller.expired() || weak_pane.expired())
+                    return;
+                auto reply = std::make_shared<HistorySuggestionReply>(std::move(result));
+                dispatcher->post([this,
+                                  weak_controller,
+                                  weak_pane,
+                                  terminal,
+                                  generation,
+                                  revision,
+                                  serial,
+                                  snapshot,
+                                  query_lifetime,
+                                  reply]() mutable {
+                    if (weak_controller.expired() || weak_pane.expired())
+                        return;
+                    auto* current = Find(*terminal);
+                    if (!current || current->generation != generation ||
+                        current->history_query_serial != serial)
+                        return;
+                    current->history_query_pending = false;
+                    if (!command_history || current->history_revoked ||
+                        !command_history->preferences().enabled ||
+                        command_history->revision() != revision ||
+                        current->state.load(std::memory_order_acquire) !=
+                            PaneConnectionState::Connected)
+                        return;
+                    const auto now = terminal->CaptureClientCompletion();
+                    if (!now || now->input_revision != snapshot->input_revision ||
+                        now->tracker_revision != snapshot->tracker_revision ||
+                        now->output_generation != snapshot->output_generation ||
+                        now->model_generation != snapshot->model_generation ||
+                        now->transport.generation != snapshot->transport.generation ||
+                        now->prefix != snapshot->prefix) {
+                        terminal->RequestCompletionQuery();
+                        return;
+                    }
+                    auto prefix = WideToUtf8(snapshot->prefix);
+                    SecretTextGuard prefix_guard{prefix};
+                    std::vector<std::string> commands;
+                    CommandCandidatesGuard commands_guard{commands};
+                    const auto append = [&](const std::string& candidate) {
+                        if (commands.size() < 5 && candidate.starts_with(prefix) &&
+                            candidate.size() > prefix.size() &&
+                            std::ranges::find(commands, candidate) == commands.end()) {
+                            auto suffix =
+                                Utf8ToWide(std::string_view(candidate).substr(prefix.size()));
+                            SecretWideTextGuard wipe{suffix};
+                            if (terminal->CanDisplayCompletionSuggestion(suffix))
+                                commands.push_back(candidate);
+                        }
+                    };
+                    if (reply->result)
+                        for (const auto& item : reply->result.value())
+                            append(item.command);
+                    std::vector<std::string> paths;
+                    CommandCandidatesGuard paths_guard{paths};
+                    std::uint64_t path_revision{};
+                    if (cached_paths) {
+                        path_revision = cached_paths->revision();
+                        paths = cached_paths->Suggest(current->history_context, prefix, 5);
+                        if (path_revision == cached_paths->revision())
+                            for (const auto& item : paths)
+                                append(item);
+                    }
+                    auto builtins = terminal::CompleteBuiltinCommands(prefix, 5);
+                    CommandCandidatesGuard builtins_guard{builtins};
+                    for (const auto& item : builtins)
+                        append(item);
+                    std::vector<ui::TerminalControl::CompletionSuggestion> candidates;
+                    candidates.reserve(commands.size());
+                    for (const auto& candidate : commands) {
+                        const bool from_path =
+                            std::ranges::find(paths, candidate) != paths.end() &&
+                            (!reply->result ||
+                             std::ranges::none_of(reply->result.value(), [&](const auto& item) {
+                                 return item.command == candidate;
+                             }));
+                        auto suffix = Utf8ToWide(std::string_view(candidate).substr(prefix.size()));
+                        SecretWideTextGuard suffix_guard{suffix};
+                        auto owned_suffix = std::make_shared<HistoryCandidateSuffix>(suffix);
+                        candidates.emplace_back(
+                            owned_suffix->text,
+                            [this,
+                             weak_controller,
+                             weak_pane,
+                             terminal,
+                             generation,
+                             revision,
+                             from_path,
+                             path_revision,
+                             snapshot,
+                             owned_suffix](std::uint64_t) {
+                                if (weak_controller.expired() || weak_pane.expired())
+                                    return false;
+                                auto* active = Find(*terminal);
+                                if (!active || active->generation != generation ||
+                                    active->history_revoked || !command_history ||
+                                    !command_history->preferences().enabled ||
+                                    command_history->revision() != revision ||
+                                    (from_path && (!cached_paths ||
+                                                   cached_paths->revision() != path_revision)) ||
+                                    active->state.load(std::memory_order_acquire) !=
+                                        PaneConnectionState::Connected)
+                                    return false;
+                                const bool accepted = terminal->TryAcceptClientCompletion(
+                                    *snapshot,
+                                    owned_suffix->text,
+                                    [input = active->input](std::string_view bytes) {
+                                        return input->Push(bytes);
+                                    });
+                                if (accepted)
+                                    active->task.notify(); // 锁外唤醒，后缀与Enter同一FIFO。
+                                return accepted;
+                            });
+                    }
+                    terminal->SetCompletionSuggestions(
+                        std::move(candidates), snapshot->input_revision, snapshot->prefix);
+                });
+            },
+            terminal::CommandHistoryService::kMaximumSuggestionCandidates);
+        if (!queued)
+            pane.history_query_pending = false;
     }
 
     void NotifyState(PaneSession& pane, const ui::ViewPhase phase, std::wstring message = {}) {
@@ -578,6 +899,11 @@ struct TerminalSessionController::Impl {
             pane->state.load(std::memory_order_acquire) == PaneConnectionState::Closing) {
             return;
         }
+        pane->history_query_pending = false;
+        ++pane->history_query_serial;
+        pane->history_context = {};
+        pane->terminal->SetCompletionQueryCallback({});
+        pane->terminal->EnableClientCompletion(false);
         if (result.cancelled)
             return;
         pane->state.store(IsNonRetryable(result.status)
@@ -591,6 +917,8 @@ struct TerminalSessionController::Impl {
     }
 
     void StartAttempt(PaneSession& pane, const bool reconnecting) {
+        pane.terminal->SetCompletionQueryCallback({});
+        pane.terminal->ResetClientCompletionSession();
         if (!authentication_provider)
             return;
         auto authentication = authentication_provider(pane.profile);
@@ -605,6 +933,10 @@ struct TerminalSessionController::Impl {
             pane.reactor->shutdown();
             pane.reactor.reset();
         }
+        pane.history_context = {};
+        pane.history_query_pending = false;
+        ++pane.history_query_serial;
+        pane.terminal->EnableClientCompletion(false);
         pane.close_requested.store(false, std::memory_order_release);
         pane.state.store(reconnecting ? PaneConnectionState::Reconnecting
                                       : PaneConnectionState::Connecting,
@@ -612,15 +944,33 @@ struct TerminalSessionController::Impl {
         const std::uint64_t generation = ++pane.generation;
         NotifyState(pane, ui::ViewPhase::Connecting);
         const std::weak_ptr<int> weak_lifetime = callback_lifetime;
-        auto notify_state = [this, weak_lifetime, terminal = pane.terminal, generation](
+        const std::weak_ptr<int> weak_pane = pane.lifetime;
+        auto notify_state = [this, weak_lifetime, weak_pane, terminal = pane.terminal, generation](
                                 const ui::ViewPhase phase) {
-            ui_dispatcher->post([this, weak_lifetime, terminal, generation, phase] {
-                if (weak_lifetime.expired()) {
+            ui_dispatcher->post([this, weak_lifetime, weak_pane, terminal, generation, phase] {
+                if (weak_lifetime.expired() || weak_pane.expired()) {
                     return;
                 }
                 if (auto* current = Find(*terminal); current && current->generation == generation) {
                     NotifyState(*current, phase);
                 }
+            });
+        };
+        HistoryReadyCallback history_ready = [this,
+                                              weak_lifetime,
+                                              weak_pane,
+                                              terminal = pane.terminal,
+                                              generation,
+                                              dispatcher =
+                                                  ui_dispatcher](terminal::HistoryContext context) {
+            dispatcher->post([this,
+                              weak_lifetime,
+                              weak_pane,
+                              terminal,
+                              generation,
+                              context = std::move(context)]() mutable {
+                if (!weak_lifetime.expired() && !weak_pane.expired())
+                    BindClientHistory(*terminal, generation, std::move(context));
             });
         };
         try {
@@ -639,6 +989,7 @@ struct TerminalSessionController::Impl {
                  authentication = std::move(authentication_data),
                  owner = owner,
                  reconnecting,
+                 history_ready = std::move(history_ready),
                  notify_state =
                      std::move(notify_state)](const ssh::CancellationToken& cancellation) mutable {
                     return RunTerminalSession(*pane_pointer,
@@ -651,11 +1002,12 @@ struct TerminalSessionController::Impl {
                                               std::move(*authentication),
                                               owner,
                                               reconnecting,
-                                              notify_state);
+                                              notify_state,
+                                              std::move(history_ready));
                 },
-                [this, weak_lifetime, terminal = pane.terminal, generation](
+                [this, weak_lifetime, weak_pane, terminal = pane.terminal, generation](
                     ssh::ReactorTaskResult result) {
-                    if (weak_lifetime.expired()) {
+                    if (weak_lifetime.expired() || weak_pane.expired()) {
                         return;
                     }
                     OnAttemptComplete(terminal, generation, std::move(result));
@@ -671,6 +1023,9 @@ struct TerminalSessionController::Impl {
 
     void Disconnect(ui::TerminalControl& terminal) {
         core::PerfScope timing("terminal_disconnect");
+        terminal.SetTransportEncodingCallback({});
+        terminal.EnableClientCompletion(false);
+        terminal.SetCompletionQueryCallback({});
         const auto local = std::find_if(
             local_sessions.begin(), local_sessions.end(), [&terminal](const auto& value) {
                 return value->terminal() == &terminal;
@@ -752,32 +1107,24 @@ void TerminalSessionController::Connect(ui::TerminalControl& terminal,
     }
     auto pane = std::make_unique<PaneSession>(&terminal, profile);
     auto* pane_pointer = pane.get();
-    terminal.SetInputCallback([controller = impl_.get(),
-                               pane_pointer](const ui::TerminalInputEvent event) {
+    terminal.SetInputEnqueueCallback([controller = impl_.get(),
+                                      pane_pointer](const ui::TerminalInputEvent event) {
         if (event.bytes.empty()) {
-            return;
+            return false;
         }
+        const bool invalidates_prompt = event.origin == ui::TerminalInputOrigin::User &&
+                                        (event.bytes == "\r" || event.bytes == "\n");
         const auto state = pane_pointer->state.load(std::memory_order_acquire);
         if (state == PaneConnectionState::Closing ||
             state == PaneConnectionState::FailedNonRetryable ||
             (event.origin == ui::TerminalInputOrigin::Protocol &&
              state != PaneConnectionState::Connected)) {
-            return;
+            return false;
         }
-        bool overflow = false;
-        {
-            std::scoped_lock lock(pane_pointer->command_mutex);
-            if (event.bytes.size() > kMaximumQueuedInput ||
-                pane_pointer->queued_input_bytes > kMaximumQueuedInput - event.bytes.size()) {
-                overflow = true;
-            } else {
-                pane_pointer->input.emplace_back(event.bytes);
-                pane_pointer->queued_input_bytes += event.bytes.size();
-            }
-        }
-        if (overflow) {
+        if (!pane_pointer->input->Push(event.bytes, invalidates_prompt)) {
+            pane_pointer->terminal->EnableClientCompletion(false);
             FeedStatus(pane_pointer->terminal, L"断线输入缓存已达到 1 MiB，后续输入已拒绝。", true);
-            return;
+            return false;
         }
         if (event.origin == ui::TerminalInputOrigin::User &&
             state == PaneConnectionState::DisconnectedReconnectable) {
@@ -785,10 +1132,11 @@ void TerminalSessionController::Connect(ui::TerminalControl& terminal,
             if (pane_pointer->state.compare_exchange_strong(
                     expected, PaneConnectionState::Reconnecting, std::memory_order_acq_rel)) {
                 controller->StartAttempt(*pane_pointer, true);
-                return;
+                return true;
             }
         }
         pane_pointer->task.notify();
+        return true;
     });
     terminal.SetResizeCallback([pane_pointer](std::size_t rows, std::size_t columns) {
         {
@@ -841,6 +1189,32 @@ void TerminalSessionController::Shutdown() {
 
 void TerminalSessionController::SetStateCallback(StateCallback callback) {
     impl_->state_callback = std::move(callback);
+}
+
+void TerminalSessionController::SetCommandHistoryService(
+    std::shared_ptr<terminal::CommandHistoryService> history) {
+    impl_->command_history = std::move(history);
+    InvalidateCommandSuggestions(true);
+}
+
+void TerminalSessionController::SetCachedPathCompletion(
+    std::shared_ptr<terminal::CachedPathCompletion> cache) {
+    impl_->cached_paths = std::move(cache);
+    InvalidateCommandSuggestions();
+}
+
+void TerminalSessionController::InvalidateCommandSuggestions(bool) {
+    for (auto& pane : impl_->sessions)
+        impl_->ConfigureClientHistory(*pane);
+}
+
+void TerminalSessionController::RevokeCommandHistory(std::string_view server_id) {
+    for (auto& pane : impl_->sessions) {
+        if (pane->profile.id != server_id)
+            continue;
+        pane->history_revoked = true;
+        impl_->ConfigureClientHistory(*pane);
+    }
 }
 
 } // namespace SLink::app

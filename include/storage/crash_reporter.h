@@ -21,6 +21,17 @@ public:
     [[nodiscard]] static bool Active() noexcept;
 };
 
+// 跨线程敏感载荷的生存期标记。构造边界与转储互斥，但不跨线程持有 SRW 锁，也不修改
+// 当前线程的 Scope 嵌套深度；可在工作线程创建、UI 线程销毁。载荷必须先清零，再释放
+// 最后一个 lease。只抑制应用自己的转储，不阻止外部调试器读取进程。
+class SensitiveDataLease final {
+public:
+    SensitiveDataLease() noexcept;
+    ~SensitiveDataLease();
+    SensitiveDataLease(const SensitiveDataLease&) = delete;
+    SensitiveDataLease& operator=(const SensitiveDataLease&) = delete;
+};
+
 struct CrashTimestamp {
     std::uint16_t year{};
     std::uint16_t month{};

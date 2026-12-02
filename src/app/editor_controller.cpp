@@ -236,6 +236,11 @@ struct EditorController::Impl {
     std::mutex completion_mutex;
     std::deque<std::function<void()>> completions;
     std::atomic<bool> stopping{};
+    std::atomic<bool> ui_retry_scheduled{};
+#ifdef SLINK_EDITOR_TESTS
+    std::atomic<unsigned> rejected_ui_posts{};
+    std::function<bool()> reopen_confirmation;
+#endif
 
     // Accessed on the UI thread only.
     ui::EditorDocumentId next_document_id{1};
@@ -434,7 +439,50 @@ struct EditorController::Impl {
             }
             completions.push_back(std::move(action));
         }
-        PostMessageW(dispatch_window, kDispatchMessage, 0, 0);
+        NotifyCompletions();
+    }
+
+    bool TryNotifyCompletions() noexcept {
+#ifdef SLINK_EDITOR_TESTS
+        auto remaining = rejected_ui_posts.load(std::memory_order_relaxed);
+        while (remaining != 0)
+            if (rejected_ui_posts.compare_exchange_weak(
+                    remaining, remaining - 1, std::memory_order_relaxed))
+                return false;
+#endif
+        return PostMessageW(dispatch_window, kDispatchMessage, 0, 0) != FALSE;
+    }
+
+    void NotifyCompletions() noexcept {
+        if (stopping.load(std::memory_order_acquire) || TryNotifyCompletions())
+            return;
+        // 通知失败不等于业务取消：保留结果，否则loading/saving/closing会永远悬挂。
+        // 只借用既有调度器合并重试；成功或退出即停止，不创建新线程/空闲轮询。
+        if (ui_retry_scheduled.exchange(true, std::memory_order_acq_rel))
+            return;
+        try {
+            scheduler->EnqueueLatest(
+                "ui-wake",
+                "ui-wake",
+                [this] {
+                    ui_retry_scheduled.store(false, std::memory_order_release);
+                    if (stopping.load(std::memory_order_acquire))
+                        return;
+                    bool pending{};
+                    {
+                        std::scoped_lock lock(completion_mutex);
+                        pending = !completions.empty();
+                    }
+                    if (pending)
+                        NotifyCompletions();
+                },
+                std::chrono::milliseconds(20));
+        } catch (...) {
+            ui_retry_scheduled.store(false, std::memory_order_release);
+            // 低内存时仍不丢结果；后续任何新完成通知都能排空同一队列，且错误汇报
+            // 不递归调用PostToUi，避免调度器错误回调再次自旋。
+            OutputDebugStringW(L"SLink: editor completion notification retry unavailable.\n");
+        }
     }
 
     void DrainCompletions() {
@@ -528,22 +576,37 @@ struct EditorController::Impl {
                 ReportError(L"重新打开文件", L"文件正在保存，请等待保存结束后再重新打开。");
                 return;
             }
-            const bool discard_local_changes =
-                state->second->ui_dirty.load(std::memory_order_acquire);
-            if (discard_local_changes &&
-                ::SLink::ui::ShowMessageDialog(
-                    page.hwnd(),
-                    L"此文件有未保存的本地修改。重新读取远端文件会丢弃这些修改，"
-                    L"且不会上传或覆盖远端文件。\r\n\r\n确定丢弃本地修改并重新打开吗？",
-                    L"重新打开文件",
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            // 模态确认会继续分发后台恢复等UI消息；不能跨消息循环持有map迭代器。
+            const auto previous = state->second;
+            const auto generation = previous->edit_generation.load(std::memory_order_acquire);
+            const bool discard_local_changes = previous->ui_dirty.load(std::memory_order_acquire);
+            const auto confirm_reopen = [&] {
+#ifdef SLINK_EDITOR_TESTS
+                if (reopen_confirmation)
+                    return reopen_confirmation();
+#endif
+                return ::SLink::ui::ShowMessageDialog(
+                           page.hwnd(),
+                           L"此文件有未保存的本地修改。重新读取远端文件会丢弃这些修改，"
+                           L"且不会上传或覆盖远端文件。\r\n\r\n确定丢弃本地修改并重新打开吗？",
+                           L"重新打开文件",
+                           MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+            };
+            if (discard_local_changes && !confirm_reopen()) {
                 return;
             }
-            auto previous = state->second;
+            const auto current_index = uri_index.find(key);
+            const auto current_state = documents.find(id);
+            if (preparing_shutdown || reopening_uris.contains(key) ||
+                current_index == uri_index.end() || current_index->second != id ||
+                current_state == documents.end() || current_state->second != previous ||
+                previous->closing.load(std::memory_order_acquire) || page.DocumentSaving(id) ||
+                previous->edit_generation.load(std::memory_order_acquire) != generation)
+                return; // 确认期间已关闭/替换/重新编辑，旧确认不能再丢弃当前文档。
             previous->closing.store(true, std::memory_order_release);
             previous->edit_generation.fetch_add(1, std::memory_order_acq_rel);
-            uri_index.erase(found);
-            documents.erase(state);
+            uri_index.erase(current_index);
+            documents.erase(current_state);
             page.CloseDocument(id);
             reopening_uris.insert(key);
             Enqueue(previous->lane,
@@ -1633,5 +1696,29 @@ void EditorController::SetErrorCallback(ErrorCallback callback) {
 std::size_t EditorController::document_count() const noexcept {
     return impl_->documents.size();
 }
+
+#ifdef SLINK_EDITOR_TESTS
+void EditorControllerTestAccess::FailUiPosts(EditorController& controller, unsigned count) {
+    controller.impl_->rejected_ui_posts.store(count, std::memory_order_release);
+}
+
+void EditorControllerTestAccess::SetReopenConfirmation(EditorController& controller,
+                                                       std::function<bool()> confirm) {
+    controller.impl_->reopen_confirmation = std::move(confirm);
+}
+
+void EditorControllerTestAccess::Reopen(EditorController& controller, transfer::FileUri uri) {
+    controller.impl_->Open(std::move(uri), true);
+}
+
+std::size_t EditorControllerTestAccess::PendingUiTasks(const EditorController& controller) {
+    std::scoped_lock lock(controller.impl_->completion_mutex);
+    return controller.impl_->completions.size();
+}
+
+bool EditorControllerTestAccess::RetryScheduled(const EditorController& controller) {
+    return controller.impl_->ui_retry_scheduled.load(std::memory_order_acquire);
+}
+#endif
 
 } // namespace SLink::app

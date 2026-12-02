@@ -71,8 +71,22 @@ public:
     [[nodiscard]] std::size_t document_count() const noexcept;
 
 private:
+#ifdef SLINK_EDITOR_TESTS
+    friend struct EditorControllerTestAccess;
+#endif
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+#ifdef SLINK_EDITOR_TESTS
+// 仅独立测试目标编译，用于可重复注入投递失败和模态消息循环，不进入发布程序。
+struct EditorControllerTestAccess {
+    static void FailUiPosts(EditorController& controller, unsigned count);
+    static void SetReopenConfirmation(EditorController& controller, std::function<bool()> confirm);
+    static void Reopen(EditorController& controller, transfer::FileUri uri);
+    static std::size_t PendingUiTasks(const EditorController& controller);
+    static bool RetryScheduled(const EditorController& controller);
+};
+#endif
 
 } // namespace SLink::app

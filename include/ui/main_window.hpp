@@ -57,6 +57,11 @@ public:
     void ShowPage(MainPage page);
     void SetServerManagerCallback(std::function<void()> callback);
     void SetAccountPasswordsCallback(std::function<void()> callback);
+    void SetCommandHistoryManagerCallback(std::function<void()> callback);
+    // 总开关与保存开关独立；关闭总开关不删除已有历史。
+    void SetCommandHistoryPreferences(bool enabled,
+                                      bool persist,
+                                      std::function<bool(bool, bool)> changed_callback);
     // UI 线程异步关闭检查；completed(false) 保留窗口，true 才结束消息循环。
     void SetCloseRequestCallback(std::function<void(std::function<void(bool)>)> callback);
     void SetServerSidebarItems(std::vector<ServerSidebarGroup> groups,

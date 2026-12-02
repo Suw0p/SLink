@@ -28,6 +28,9 @@ public:
     [[nodiscard]] Result<std::string> EncodeText(std::wstring_view text) const;
 
     void Reset() noexcept;
+    [[nodiscard]] bool has_pending_input() const noexcept {
+        return !pending_gb18030_.empty();
+    }
 
 private:
     TerminalEncoding encoding_{TerminalEncoding::Utf8};

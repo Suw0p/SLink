@@ -676,10 +676,37 @@ bool IsDirectCacheChild(const std::filesystem::path& cache_dir, const std::files
            path.lexically_normal().parent_path() == cache_dir.lexically_normal();
 }
 
-std::string TemporaryRemoteName(const FileUri& uri) {
-    static std::atomic<std::uint64_t> sequence{0};
-    return "." + uri.filename() + ".SLink-" + std::to_string(GetCurrentProcessId()) + "-" +
-           std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
+std::string TemporaryRemoteName() {
+    // PID/进程序号只在单机内唯一；独立客户端保存同一远端文件时必须使用随机身份。
+    std::array<unsigned char, 16> random{};
+    if (BCryptGenRandom(nullptr,
+                        random.data(),
+                        static_cast<ULONG>(random.size()),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw std::runtime_error("Cannot create a unique editor temporary identity");
+    constexpr char digits[] = "0123456789abcdef";
+    // 不拼接原文件名，避免合法的255字节名称再加后缀后超过远端NAME_MAX。
+    std::string result = ".SLink-";
+    result.reserve(result.size() + random.size() * 2 + 4);
+    for (const auto byte : random) {
+        result += digits[byte >> 4];
+        result += digits[byte & 15];
+    }
+    result += ".tmp";
+    return result;
+}
+
+void VerifyTemporaryContent(IFileEndpoint& endpoint,
+                            const FileUri& uri,
+                            std::span<const std::byte> expected) {
+    // 固定64KiB缓冲读回，不缓存第二份文档；短写/同名临时内容被修改时绝不发布。
+    // 这不是服务端条件替换，随机临时名仍是隔离正常客户端并发保存的关键。
+    const auto stat = endpoint.stat(uri);
+    if (stat.kind != FileKind::Regular || stat.size != expected.size())
+        throw std::runtime_error("Uploaded editor temporary file has an unexpected size");
+    const auto hash = HashEndpoint(endpoint, uri, RemoteEditorService::kEditableSizeLimit);
+    if (!hash || hash.value() != Sha256(expected))
+        throw std::runtime_error("Uploaded editor temporary content could not be verified");
 }
 
 } // namespace
@@ -1016,19 +1043,23 @@ EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
 
     // 不直接截断远端原文件：先在同目录完整写入临时文件，恢复权限后再原子重命名。
     // 写入或连接中断时仅清理临时文件，原文件仍保持可用。
-    const auto temporary = impl_->uri.parent().joined(TemporaryRemoteName(impl_->uri));
     auto materialized = Materialize(impl_->text, impl_->encoding);
     if (!materialized) {
         return EditorResult<SaveResult>::Failure(materialized.status());
     }
     const auto& bytes = materialized.value();
+    FileUri temporary;
+    bool temporary_named{};
     try {
+        temporary = impl_->uri.parent().joined(TemporaryRemoteName());
+        temporary_named = true;
         // 步骤 4：完整写临时文件并关闭流，恢复原权限后执行同目录原子替换；替换成功
         // 再读取新修订作为下一次保存基准。
         auto output = impl_->endpoint->open_write(temporary, 0, true);
         output->write(bytes);
         output->flush();
         output.reset();
+        VerifyTemporaryContent(*impl_->endpoint, temporary, bytes);
         if (impl_->base_revision.permissions != 0) {
             impl_->endpoint->set_permissions(temporary, impl_->base_revision.permissions);
         }
@@ -1061,7 +1092,9 @@ EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
         impl_->base_revision = ToRevision(impl_->endpoint->stat(impl_->uri), Sha256(bytes));
     } catch (const std::exception& error) {
         try {
-            if (impl_->endpoint->exists(temporary)) {
+            if (temporary_named && temporary.scheme() == impl_->uri.scheme() &&
+                temporary.authority() == impl_->uri.authority() &&
+                temporary.parent() == impl_->uri.parent() && impl_->endpoint->exists(temporary)) {
                 impl_->endpoint->remove(temporary, false);
             }
         } catch (...) {}
@@ -1132,18 +1165,22 @@ EditorResult<SaveResult> RemoteDocument::SaveAs(FileUri target, const bool repla
         return EditorResult<SaveResult>::Failure(IoError(error.what()));
     }
 
-    const auto temporary = target.parent().joined(TemporaryRemoteName(target));
     auto materialized = Materialize(impl_->text, impl_->encoding);
     if (!materialized) {
         return EditorResult<SaveResult>::Failure(materialized.status());
     }
     const auto& bytes = materialized.value();
     FileStat saved_stat;
+    FileUri temporary;
+    bool temporary_named{};
     try {
+        temporary = target.parent().joined(TemporaryRemoteName());
+        temporary_named = true;
         auto output = impl_->endpoint->open_write(temporary, 0, true);
         output->write(bytes);
         output->flush();
         output.reset();
+        VerifyTemporaryContent(*impl_->endpoint, temporary, bytes);
         if (impl_->base_revision.permissions != 0) {
             impl_->endpoint->set_permissions(temporary, impl_->base_revision.permissions);
         }
@@ -1151,7 +1188,9 @@ EditorResult<SaveResult> RemoteDocument::SaveAs(FileUri target, const bool repla
         saved_stat = impl_->endpoint->stat(target);
     } catch (const std::exception& error) {
         try {
-            if (impl_->endpoint->exists(temporary)) {
+            if (temporary_named && temporary.scheme() == target.scheme() &&
+                temporary.authority() == target.authority() &&
+                temporary.parent() == target.parent() && impl_->endpoint->exists(temporary)) {
                 impl_->endpoint->remove(temporary, false);
             }
         } catch (...) {}

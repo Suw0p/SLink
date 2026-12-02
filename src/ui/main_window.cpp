@@ -11,6 +11,7 @@
 #include "ui/terminal_page.hpp"
 #include "ui/transfer_page.hpp"
 #include "ui/win32_ui_internal.hpp"
+#include "ui_task_queue.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,9 @@ constexpr int kSharedServerSearchId = 1204;
 constexpr int kSharedServerListId = 1205;
 constexpr int kServerUngroupedId = 1206;
 constexpr int kEditorWordWrapId = 1207;
+constexpr int kHistorySuggestionsId = 1220;
+constexpr int kHistoryPersistenceId = 1221;
+constexpr int kHistoryManagerId = 1222;
 // 分组 ID 只允许字母、数字和 -_.；该保留值可安全表示未分组标题的折叠状态。
 constexpr std::string_view kUngroupedCollapseKey = "@ungrouped";
 constexpr int kMinimizeWindowId = 1210;
@@ -145,6 +149,10 @@ struct MainWindow::Impl {
     std::deque<std::function<void()>> ui_tasks;
     std::function<void()> server_manager_callback;
     std::function<void()> account_passwords_callback;
+    std::function<void()> command_history_manager_callback;
+    std::function<bool(bool, bool)> command_history_changed;
+    bool command_history_enabled{true};
+    bool command_history_persist{true};
     std::function<void(std::function<void(bool)>)> close_request_callback;
     bool close_pending{};
     std::function<bool(theme::Mode)> theme_changed_callback;
@@ -1052,6 +1060,22 @@ struct MainWindow::Impl {
             account_passwords_callback();
             return;
         }
+        if (id == kHistoryManagerId && command_history_manager_callback) {
+            command_history_manager_callback();
+            return;
+        }
+        if (id == kHistorySuggestionsId || id == kHistoryPersistenceId) {
+            const bool next_enabled =
+                id == kHistorySuggestionsId ? !command_history_enabled : command_history_enabled;
+            const bool next_persist =
+                id == kHistoryPersistenceId ? !command_history_persist : command_history_persist;
+            if (command_history_changed && !command_history_changed(next_enabled, next_persist))
+                return;
+            command_history_enabled = next_enabled;
+            command_history_persist = next_persist;
+            CommitLayoutNow();
+            return;
+        }
         if (id == kDarkThemeId || id == kLightThemeId) {
             const theme::Mode next = id == kLightThemeId ? theme::Mode::Light : theme::Mode::Dark;
             if (next == selected_theme) {
@@ -1468,7 +1492,7 @@ struct MainWindow::Impl {
         const float body_top = top + 64.0F * scale;
         const float body_bottom = std::max(body_top + 1.0F, height - 22.0F * scale);
         const bool stacked_action = column_width < 300.0F * scale;
-        const float content_height = stacked_action ? 516.0F : 434.0F;
+        const float content_height = stacked_action ? 836.0F : 708.0F;
         settings_scroll_max_dip = static_cast<int>(
             std::ceil(std::max(0.0F, content_height - (body_bottom - body_top) / scale)));
         settings_scroll_dip = std::clamp(settings_scroll_dip, 0, settings_scroll_max_dip);
@@ -1564,6 +1588,72 @@ struct MainWindow::Impl {
                                       button_left + 116.0F * scale,
                                       y(account_button_top + 34)),
              .text = L"查看账户",
+             .alignment = detail::UiTextAlign::center,
+             .outlined = true});
+        const float history_top = stacked_action ? 516.0F : 434.0F;
+        add({.role = detail::UiRole::separator,
+             .bounds = detail::UiRect(left + 10.0F * scale,
+                                      y(history_top - 10),
+                                      right - 10.0F * scale,
+                                      y(history_top - 10) + scale)});
+        add({.role = detail::UiRole::label,
+             .bounds = detail::UiRect(
+                 left, y(history_top + 4), right - 70.0F * scale, y(history_top + 28)),
+             .text = L"终端命令补全"});
+        add({.role = detail::UiRole::muted,
+             .bounds = detail::UiRect(
+                 left, y(history_top + 30), right - 66.0F * scale, y(history_top + 54)),
+             .text = command_history_enabled ? L"客户端识别命令，不自动执行"
+                                             : L"已暂停建议与新增采集，已有历史保留"});
+        add({.id = kHistorySuggestionsId,
+             .role = detail::UiRole::toggle,
+             .bounds = detail::UiRect(right - 52.0F * scale,
+                                      y(history_top + 18),
+                                      right - 10.0F * scale,
+                                      y(history_top + 40)),
+             .selected = command_history_enabled});
+        const float persist_top = history_top + 94.0F;
+        add({.role = detail::UiRole::separator,
+             .bounds = detail::UiRect(left + 10.0F * scale,
+                                      y(persist_top - 10),
+                                      right - 10.0F * scale,
+                                      y(persist_top - 10) + scale)});
+        add({.role = detail::UiRole::label,
+             .bounds = detail::UiRect(
+                 left, y(persist_top + 4), right - 70.0F * scale, y(persist_top + 28)),
+             .text = L"保存命令历史"});
+        add({.role = detail::UiRole::muted,
+             .bounds = detail::UiRect(
+                 left, y(persist_top + 30), right - 66.0F * scale, y(persist_top + 54)),
+             .text = command_history_persist ? L"本机加密保存，重启后继续使用"
+                                             : L"关闭后新增历史仅本次运行有效"});
+        add({.id = kHistoryPersistenceId,
+             .role = detail::UiRole::toggle,
+             .bounds = detail::UiRect(right - 52.0F * scale,
+                                      y(persist_top + 18),
+                                      right - 10.0F * scale,
+                                      y(persist_top + 40)),
+             .selected = command_history_persist});
+        const float manager_top = persist_top + 94.0F;
+        add({.role = detail::UiRole::separator,
+             .bounds = detail::UiRect(left + 10.0F * scale,
+                                      y(manager_top - 10),
+                                      right - 10.0F * scale,
+                                      y(manager_top - 10) + scale)});
+        add({.role = detail::UiRole::label,
+             .bounds = detail::UiRect(left, y(manager_top + 4), text_right, y(manager_top + 28)),
+             .text = L"命令历史"});
+        add({.role = detail::UiRole::muted,
+             .bounds = detail::UiRect(left, y(manager_top + 30), text_right, y(manager_top + 54)),
+             .text = L"查看、删除及清空历史"});
+        const float manager_button_top = manager_top + (stacked_action ? 68.0F : 12.0F);
+        add({.id = kHistoryManagerId,
+             .role = detail::UiRole::ghost_button,
+             .bounds = detail::UiRect(button_left,
+                                      y(manager_button_top),
+                                      button_left + 116.0F * scale,
+                                      y(manager_button_top + 34)),
+             .text = L"管理历史",
              .alignment = detail::UiTextAlign::center,
              .outlined = true});
         if (settings_scroll_max_dip > 0) {
@@ -1784,6 +1874,19 @@ void MainWindow::SetAccountPasswordsCallback(std::function<void()> callback) {
     impl_->account_passwords_callback = std::move(callback);
 }
 
+void MainWindow::SetCommandHistoryManagerCallback(std::function<void()> callback) {
+    impl_->command_history_manager_callback = std::move(callback);
+}
+
+void MainWindow::SetCommandHistoryPreferences(bool enabled,
+                                              bool persist,
+                                              std::function<bool(bool, bool)> changed_callback) {
+    impl_->command_history_enabled = enabled;
+    impl_->command_history_persist = persist;
+    impl_->command_history_changed = std::move(changed_callback);
+    impl_->CommitLayoutNow();
+}
+
 void MainWindow::SetCloseRequestCallback(std::function<void(std::function<void(bool)>)> callback) {
     impl_->close_request_callback = std::move(callback);
 }
@@ -1860,11 +1963,11 @@ bool MainWindow::PostUiTask(std::function<void()> callback) {
     if (!callback || !impl_->hwnd || !IsWindow(impl_->hwnd)) {
         return false;
     }
-    {
-        std::scoped_lock lock(impl_->ui_task_mutex);
-        impl_->ui_tasks.push_back(std::move(callback));
-    }
-    return PostMessageW(impl_->hwnd, kUiTaskMessage, 0, 0) != FALSE;
+    const auto window = impl_->hwnd;
+    return detail::EnqueueUiTask(
+        impl_->ui_task_mutex, impl_->ui_tasks, std::move(callback), [window]() noexcept {
+            return PostMessageW(window, kUiTaskMessage, 0, 0) != FALSE;
+        });
 }
 
 TerminalPage& MainWindow::terminal_page() noexcept {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "terminal/client_command_tracker.hpp"
 #include "terminal/terminal_buffer.hpp"
 #include "terminal/terminal_session_codec.hpp"
 
@@ -7,8 +8,10 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace SLink::ui {
 
@@ -22,10 +25,62 @@ struct TerminalInputEvent {
     TerminalInputOrigin origin{TerminalInputOrigin::User};
 };
 
+struct TerminalTransportSnapshot {
+    terminal::TerminalEncoding encoding{terminal::TerminalEncoding::Utf8};
+    std::uint64_t generation{};
+};
+
+// 候选绑定到当前本机命令区及已到达输出；不是远端 Readline 的权威快照。
+struct TerminalCompletionSnapshot {
+    std::wstring prefix;
+    std::uint64_t input_revision{}, output_generation{}, model_generation{}, tracker_revision{};
+    TerminalTransportSnapshot transport;
+    terminal::CursorPosition cursor;
+    std::size_t rows{}, columns{};
+    ~TerminalCompletionSnapshot() {
+        if (!prefix.empty())
+            SecureZeroMemory(prefix.data(), prefix.size() * sizeof(wchar_t));
+    }
+};
+
 class TerminalControl final {
 public:
     using InputCallback = std::function<void(TerminalInputEvent)>;
+    using InputEnqueueCallback = std::function<bool(TerminalInputEvent)>;
     using ResizeCallback = std::function<void(std::size_t rows, std::size_t columns)>;
+    // 只提交一次本地核对后的候选。false 表示未入输入队列，保留原生右方向键。
+    // 回调应自行处理提交后的异常；控件捕获未处理异常时吞掉该按键，避免重复输入。
+    using CompletionAcceptCallback = std::function<bool(std::uint64_t)>;
+    struct CompletionSuggestion {
+        std::wstring suffix;
+        CompletionAcceptCallback accept;
+        CompletionSuggestion(std::wstring_view text, CompletionAcceptCallback callback)
+            : suffix(text), accept(std::move(callback)) {}
+        CompletionSuggestion(CompletionSuggestion&& other) noexcept {
+            suffix.swap(other.suffix);
+            accept = std::move(other.accept);
+        }
+        CompletionSuggestion& operator=(CompletionSuggestion&& other) noexcept {
+            if (this != &other) {
+                Wipe();
+                suffix.swap(other.suffix);
+                accept = std::move(other.accept);
+            }
+            return *this;
+        }
+        CompletionSuggestion(const CompletionSuggestion&) = delete;
+        CompletionSuggestion& operator=(const CompletionSuggestion&) = delete;
+        ~CompletionSuggestion() {
+            Wipe();
+        }
+
+    private:
+        void Wipe() noexcept {
+            if (!suffix.empty())
+                SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+            suffix.clear();
+        }
+    };
     // 只有用户明确同意把解码后的 OSC 52 内容写入 Windows 剪贴板时才返回 true。
     // 未设置回调时控件自行显示确认框；远端读取剪贴板的请求始终拒绝。
     using Osc52PromptCallback = std::function<bool(const terminal::TerminalEvent&)>;
@@ -51,10 +106,46 @@ public:
     void FeedTransportBytes(std::string_view bytes);
     void FeedUtf8(std::string_view bytes);
     void SetTransportEncoding(terminal::TerminalEncoding encoding);
+    // 在 UI 线程消费编码切换事件后通知会话；不等待 SSH 或改变已有 Unicode 内容。
+    void SetTransportEncodingCallback(std::function<void()> callback);
     [[nodiscard]] terminal::TerminalEncoding transport_encoding() const noexcept;
+    [[nodiscard]] TerminalTransportSnapshot transport_snapshot() const;
     void SetInputCallback(InputCallback callback);
+    // 生产输入链路必须回报是否已原子入队；拒绝/异常不推进命令跟踪器。
+    void SetInputEnqueueCallback(InputEnqueueCallback callback);
     void SetResizeCallback(ResizeCallback callback);
     void SetOsc52PromptCallback(Osc52PromptCallback callback);
+
+    // 以下补全接口只在 UI 线程使用。查询回调仅在活动画布空闲 120ms 后触发；控制器
+    // 仍须确认 Shell 正处于主提示符。建议只是覆盖层，绝不写入模型、回滚或剪贴板。
+    void SetCompletionQueryCallback(std::function<void(std::uint64_t)> callback);
+    [[nodiscard]] std::uint64_t completion_revision() const noexcept;
+    [[nodiscard]] bool completion_query_allowed() const noexcept;
+    void RequestCompletionQuery();
+    void EnableClientCompletion(bool enabled, std::function<void(std::string)> submitted = {});
+    // 仅连接/重连建立新身份时调用；编码、清空历史和开关只失效当前行。
+    void ResetClientCompletionSession();
+    [[nodiscard]] std::optional<TerminalCompletionSnapshot> CaptureClientCompletion();
+    // enqueue 必须只复制到有界输入队列，异常须保证未入队；不得重入窗口/等待网络/唤醒。
+    // 返回成功后由调用者在锁外唤醒，避免后缀与紧随的 Enter 跨通道乱序。
+    bool TryAcceptClientCompletion(const TerminalCompletionSnapshot& expected,
+                                   std::wstring_view suffix,
+                                   const std::function<bool(std::string_view)>& enqueue);
+    bool SetCompletionSuggestion(std::wstring suffix,
+                                 std::uint64_t expected_revision,
+                                 std::wstring_view expected_prefix,
+                                 CompletionAcceptCallback accept);
+    // 默认灰字；Alt+Down 展开最多 5 项。Enter/Tab 始终保留原生终端行为。
+    bool SetCompletionSuggestions(std::vector<CompletionSuggestion> candidates,
+                                  std::uint64_t expected_revision,
+                                  std::wstring_view expected_prefix);
+    [[nodiscard]] std::size_t completion_candidate_count() const noexcept;
+    // UI线程的无副作用资格检查，不消费输出、不修改快照/候选。
+    [[nodiscard]] bool CanDisplayCompletionSuggestion(std::wstring_view suffix) const noexcept;
+    [[nodiscard]] bool completion_candidates_visible() const noexcept;
+    [[nodiscard]] terminal::ClientCompletionReason client_completion_reason() const noexcept;
+    void ClearCompletionSuggestion();
+    [[nodiscard]] bool has_completion_suggestion() const noexcept;
 
     void CopySelection();
     [[nodiscard]] std::wstring SelectionText() const;

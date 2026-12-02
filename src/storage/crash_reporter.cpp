@@ -146,6 +146,11 @@ LONG WINAPI WriteUnhandledExceptionDump(EXCEPTION_POINTERS* exception_pointers) 
         }
     } dump_lock;
 
+    // 跨线程 lease 仅在构造时短暂持有 shared 锁。它可能在上面的快速检查之后、
+    // 当前 exclusive 锁取得之前建立，因此必须在真正读取进程内存前再次检查计数。
+    if (SensitiveOperationScope::Active())
+        return EXCEPTION_EXECUTE_HANDLER;
+
     const DWORD process_id = GetCurrentProcessId();
     HANDLE dump_file = INVALID_HANDLE_VALUE;
 
@@ -216,6 +221,23 @@ SensitiveOperationScope::~SensitiveOperationScope() {
 }
 bool SensitiveOperationScope::Active() noexcept {
     return g_sensitive_operations.load(std::memory_order_seq_cst) != 0;
+}
+
+SensitiveDataLease::SensitiveDataLease() noexcept {
+    // Scope 已经持有当前线程的 shared 锁。SRW 不支持递归；若有 writer 等待，再次
+    // AcquireShared 可能自锁，因此嵌套时直接增加同一个进程计数。
+    if (g_sensitive_depth != 0) {
+        g_sensitive_operations.fetch_add(1, std::memory_order_seq_cst);
+        return;
+    }
+    AcquireSRWLockShared(&g_sensitive_dump_lock);
+    g_sensitive_operations.fetch_add(1, std::memory_order_seq_cst);
+    ReleaseSRWLockShared(&g_sensitive_dump_lock);
+}
+
+SensitiveDataLease::~SensitiveDataLease() {
+    // 不释放构造线程的任何锁或 TLS 深度；跨线程销毁只终结进程级敏感生存期。
+    g_sensitive_operations.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 StorageStatus CrashReporter::Install(const AppPaths& paths) {

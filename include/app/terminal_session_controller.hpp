@@ -15,6 +15,10 @@
 namespace SLink::ui {
 class TerminalControl;
 }
+namespace SLink::terminal {
+class CommandHistoryService;
+class CachedPathCompletion;
+} // namespace SLink::terminal
 
 namespace SLink::app {
 
@@ -62,8 +66,13 @@ public:
     void Disconnect(ui::TerminalControl& terminal);
     void Shutdown();
     void SetStateCallback(StateCallback callback);
+    void SetCommandHistoryService(std::shared_ptr<terminal::CommandHistoryService> history);
+    void SetCachedPathCompletion(std::shared_ptr<terminal::CachedPathCompletion> cache);
+    void InvalidateCommandSuggestions(bool invalidate_capture = false);
+    void RevokeCommandHistory(std::string_view server_id);
 
 private:
+    friend struct TerminalHistoryTestAccess;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

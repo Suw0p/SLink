@@ -96,6 +96,8 @@ public:
     NetworkReactor& operator=(const NetworkReactor&) = delete;
 
     [[nodiscard]] ReactorTaskHandle submit(ReactorTask task, ReactorCompletion completion = {});
+    // 纯唤醒闭包，不借用尚未从 submit 返回/发布的任务句柄；关闭后安全失效。
+    [[nodiscard]] std::function<void()> make_waker() const;
     void shutdown();
 
     [[nodiscard]] bool is_reactor_thread() const noexcept;

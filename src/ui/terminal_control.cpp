@@ -3,7 +3,9 @@
 #include "ui/terminal_control.hpp"
 #include "core/perf_trace.hpp"
 #include "find_bar.hpp"
+#include "storage/crash_reporter.h"
 
+#include "terminal/client_command_tracker.hpp"
 #include "terminal/libvterm_adapter.hpp"
 #include "terminal/terminal_input.hpp"
 #include "ui/retained_ui.hpp"
@@ -42,8 +44,17 @@ namespace {
 constexpr wchar_t kTerminalControlClass[] = L"SLink.TerminalControl";
 constexpr UINT kFeedMessage = WM_APP + 0x351;
 constexpr UINT_PTR kResizeCommitTimerId = 1;
+constexpr UINT_PTR kCompletionTimerId = 2;
+constexpr UINT kCompletionDelayMs = 120;
 constexpr UINT kResizeCommitDelayMs = 120;
 constexpr std::size_t kMaximumPendingFeedBytes = 2U * 1024U * 1024U;
+template <class Character> struct TemporaryTextWiper {
+    std::basic_string<Character>& text;
+    ~TemporaryTextWiper() {
+        if (!text.empty())
+            SecureZeroMemory(text.data(), text.size() * sizeof(Character));
+    }
+};
 COLORREF TerminalForeground() noexcept {
     return theme::TerminalForegroundColor();
 }
@@ -280,8 +291,28 @@ struct TerminalControl::Impl {
     int cell_width{8};
     int cell_height{16};
     terminal::DefaultTerminalModel model{24, 80};
-    InputCallback input_callback;
+    terminal::ClientCommandTracker command_tracker;
+    bool client_completion_enabled{};
+    bool client_requires_remote_line{};
+    std::function<void(std::string)> submitted_command;
+    std::uint64_t output_generation{}, model_generation{};
+    unsigned completion_utf8_remaining{};
+    InputEnqueueCallback input_callback;
     ResizeCallback resize_callback;
+    std::function<void()> transport_encoding_callback;
+    std::function<void(std::uint64_t)> completion_query;
+    std::uint64_t completion_revision{};
+    std::uint64_t suggestion_revision{};
+    std::optional<storage::SensitiveOperationScope> completion_sensitive;
+    std::wstring completion_suffix;
+    CompletionAcceptCallback completion_accept;
+    std::vector<CompletionSuggestion> completion_candidates;
+    std::size_t completion_selected{};
+    bool completion_list_open{};
+    terminal::ClientCompletionReason completion_last_reason{
+        terminal::ClientCompletionReason::Suspended};
+    terminal::CursorPosition suggestion_cursor;
+    bool ime_composing{};
     std::optional<std::pair<std::size_t, std::size_t>> pending_pty_resize;
     Osc52PromptCallback osc52_callback;
     std::size_t view_offset{};
@@ -304,6 +335,7 @@ struct TerminalControl::Impl {
     terminal::TerminalSessionCodec output_codec;
     terminal::TerminalSessionCodec input_codec;
     std::mutex feed_mutex;
+    std::uint64_t transport_generation{}; // 与 encoding 一起由 feed_mutex 保护快照。
     // 队列设有字节上限；超限时记录 overflow 并触发安全重同步，而不是无限增长内存。
     std::deque<PendingFeed> pending_feeds;
     std::size_t pending_feed_bytes{};
@@ -317,6 +349,8 @@ struct TerminalControl::Impl {
     }
 
     ~Impl() {
+        if (!completion_suffix.empty())
+            SecureZeroMemory(completion_suffix.data(), completion_suffix.size() * sizeof(wchar_t));
         ReleaseBackBuffer();
         for (IDWriteTextFormat*& format : mono_formats) {
             if (format) {
@@ -334,6 +368,258 @@ struct TerminalControl::Impl {
         DeleteObject(caret_brush);
         DeleteObject(font);
         DeleteObject(cjk_font);
+    }
+
+    bool CompletionAllowed() const noexcept {
+        return hwnd && IsWindowVisible(hwnd) && GetFocus() == hwnd && !ime_composing &&
+               !pending_high_surrogate && !selecting && !selection_has_extent && view_offset == 0 &&
+               !find_bar.visible() && !State().alternate_screen_active() &&
+               State().mouse_mode() == terminal::MouseMode::None && !pending_pty_resize &&
+               !State().control_sequence_incomplete() && !completion_utf8_remaining &&
+               !output_codec.has_pending_input() &&
+               (!client_completion_enabled || !client_requires_remote_line);
+    }
+
+    // 只擦除覆盖层所在行，不重建画布。输入/视图状态的代次变化会使迟到查询失效；
+    // 普通输出只清除显示层，不产生新的输入查询，避免 Readline 重绘导致查询循环。
+    void ClearCompletion(bool advance = true) {
+        const auto popup = CompletionPopupBounds();
+        if (hwnd && advance)
+            KillTimer(hwnd, kCompletionTimerId);
+        if (advance)
+            ++completion_revision;
+        completion_accept = {};
+        completion_candidates.clear();
+        completion_selected = 0;
+        completion_list_open = false;
+        if (hwnd && popup.bottom > popup.top)
+            InvalidateRect(hwnd, &popup, FALSE);
+        if (completion_suffix.empty())
+            return;
+        SecureZeroMemory(completion_suffix.data(), completion_suffix.size() * sizeof(wchar_t));
+        completion_suffix.clear();
+        completion_sensitive.reset();
+        RECT row{0,
+                 static_cast<LONG>(suggestion_cursor.row * cell_height),
+                 static_cast<LONG>(ColumnCount() * cell_width),
+                 static_cast<LONG>((suggestion_cursor.row + 1) * cell_height)};
+        if (hwnd)
+            InvalidateRect(hwnd, &row, FALSE);
+    }
+
+    void ScheduleCompletion() {
+        if (hwnd)
+            KillTimer(hwnd, kCompletionTimerId);
+        if (completion_query && CompletionAllowed())
+            SetTimer(hwnd, kCompletionTimerId, kCompletionDelayMs, nullptr);
+    }
+
+    terminal::ClientCompletionReason CompletionReason() const noexcept {
+        if (!client_completion_enabled)
+            return terminal::ClientCompletionReason::Suspended;
+        if (completion_utf8_remaining || output_codec.has_pending_input() ||
+            State().control_sequence_incomplete())
+            return terminal::ClientCompletionReason::IncompleteOutput;
+        if (client_requires_remote_line)
+            return terminal::ClientCompletionReason::InternalOutput;
+        return command_tracker.reason();
+    }
+
+    void ReportCompletionReason() noexcept {
+        const auto reason = CompletionReason();
+        if (!client_completion_enabled || reason == completion_last_reason)
+            return;
+        completion_last_reason = reason;
+        // 只记录固定原因标识，不输出命令、目录、账号或候选内容。
+#if !defined(NDEBUG) || SLINK_ENABLE_PERF_TRACE
+        OutputDebugStringA("SLink completion: ");
+        OutputDebugStringA(terminal::ClientCompletionReasonName(reason).data());
+        OutputDebugStringA("\n");
+#endif
+    }
+
+    bool SuggestionFits(std::wstring_view suffix) const {
+        const auto width = terminal::InlineSuggestionColumns(suffix);
+        const auto cursor = model.cursor();
+        if (!width || !cursor.visible || cursor.column >= ColumnCount() ||
+            *width >= ColumnCount() - cursor.column)
+            return false;
+        const auto* line = LineAt(ViewStart() + cursor.row);
+        if (!line || line->wrapped || line->continuation ||
+            cursor.column + *width > line->cells.size())
+            return false;
+        for (auto column = cursor.column; column < cursor.column + *width; ++column) {
+            const auto& cell = line->cells[column];
+            if (cell.width != 1 || (cell.codepoint != U' ' && cell.codepoint != 0))
+                return false;
+        }
+        return true;
+    }
+
+    bool HasVisibleSuggestion() const {
+        const auto cursor = model.cursor();
+        return !completion_suffix.empty() && CompletionAllowed() &&
+               suggestion_revision == completion_revision && cursor.row == suggestion_cursor.row &&
+               cursor.column == suggestion_cursor.column && SuggestionFits(completion_suffix);
+    }
+
+    int CompletionScale(int value) const noexcept {
+        return detail::ScaleForDpi(value, GetDpiForWindow(hwnd));
+    }
+
+    RECT CompletionPopupBounds() const noexcept {
+        if (!hwnd || !completion_list_open || completion_candidates.empty())
+            return {};
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const auto width = (std::min)(client.right, static_cast<LONG>(CompletionScale(360)));
+        const auto height = static_cast<LONG>(completion_candidates.size()) * CompletionRowHeight();
+        if (client.right <= 0 || client.bottom < height)
+            return {}; // 极矮窗口只保留灰字，不越过终端边界。
+        const auto x = (std::clamp)(
+            static_cast<LONG>(suggestion_cursor.column * cell_width), 0L, client.right - width);
+        auto y = static_cast<LONG>((suggestion_cursor.row + 1) * cell_height);
+        if (y + height > client.bottom)
+            y = (std::max)(0L, static_cast<LONG>(suggestion_cursor.row * cell_height) - height);
+        return {x, y, x + width, y + height};
+    }
+
+    int CompletionRowHeight() const noexcept {
+        return (std::max)(cell_height, CompletionScale(24));
+    }
+
+    void DrawCompletionList() {
+        const auto bounds = CompletionPopupBounds();
+        if (!HasVisibleSuggestion() || bounds.bottom <= bounds.top)
+            return;
+        const auto saved = SaveDC(buffer_dc);
+        const auto background =
+            CreateSolidBrush(theme::IsDark() ? RGB(29, 30, 32) : RGB(248, 248, 248));
+        const auto selected =
+            CreateSolidBrush(theme::IsDark() ? RGB(53, 57, 63) : RGB(224, 230, 236));
+        const auto pen =
+            CreatePen(PS_SOLID, 1, theme::IsDark() ? RGB(68, 70, 73) : RGB(200, 202, 205));
+        SelectObject(buffer_dc, background);
+        SelectObject(buffer_dc, pen);
+        RoundRect(buffer_dc,
+                  bounds.left,
+                  bounds.top,
+                  bounds.right,
+                  bounds.bottom,
+                  CompletionScale(6),
+                  CompletionScale(6));
+        IntersectClipRect(
+            buffer_dc, bounds.left + 1, bounds.top + 1, bounds.right - 1, bounds.bottom - 1);
+        SelectObject(buffer_dc, font);
+        SetBkMode(buffer_dc, TRANSPARENT);
+        SetTextColor(buffer_dc, TerminalForeground());
+        for (std::size_t index = 0; index < completion_candidates.size(); ++index) {
+            RECT row{bounds.left + 1,
+                     bounds.top + static_cast<LONG>(index) * CompletionRowHeight(),
+                     bounds.right - 1,
+                     bounds.top + static_cast<LONG>(index + 1) * CompletionRowHeight()};
+            if (index == completion_selected)
+                FillRect(buffer_dc, &row, selected);
+            row.left += CompletionScale(8);
+            row.right -= CompletionScale(8);
+            const auto& text = completion_candidates[index].suffix;
+            DrawTextW(buffer_dc,
+                      text.data(),
+                      static_cast<int>(text.size()),
+                      &row,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        RestoreDC(buffer_dc, saved);
+        DeleteObject(pen);
+        DeleteObject(selected);
+        DeleteObject(background);
+    }
+
+    void SelectCompletionCandidate(std::size_t index) {
+        if (index >= completion_candidates.size())
+            return;
+        // 先完成可能失败的复制，再替换当前候选，避免留下半个接受入口。
+        auto suffix = completion_candidates[index].suffix;
+        TemporaryTextWiper wipe{suffix};
+        auto accept = completion_candidates[index].accept;
+        if (!completion_suffix.empty())
+            SecureZeroMemory(completion_suffix.data(), completion_suffix.size() * sizeof(wchar_t));
+        completion_suffix.swap(suffix);
+        completion_accept = std::move(accept);
+        completion_selected = index;
+        RECT row{0,
+                 static_cast<LONG>(suggestion_cursor.row * cell_height),
+                 static_cast<LONG>(ColumnCount() * cell_width),
+                 static_cast<LONG>((suggestion_cursor.row + 1) * cell_height)};
+        InvalidateRect(hwnd, &row, FALSE);
+        const auto popup = CompletionPopupBounds();
+        InvalidateRect(hwnd, &popup, FALSE);
+    }
+
+    bool AcceptCompletion() noexcept {
+        try {
+            ProcessPendingFeeds();
+            if (!HasVisibleSuggestion())
+                return false;
+            storage::SensitiveOperationScope sensitive;
+            auto accept = std::move(completion_accept);
+            const auto revision = suggestion_revision;
+            ClearCompletion(false);
+            if (accept && accept(revision)) {
+                ClearCompletion();
+                return true;
+            }
+        } catch (...) {
+            // 回调可能已经入队；异常只能吞掉按键，不能再补发方向键。
+            command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+            ClearCompletion();
+            OutputDebugStringW(L"SLink: completion acceptance was suspended.\n");
+            return true;
+        }
+        return false;
+    }
+
+    void DrawCompletion(ID2D1DCRenderTarget* target, ID2D1SolidColorBrush* brush) {
+        if (!HasVisibleSuggestion())
+            return;
+        const COLORREF color = theme::IsDark() ? RGB(127, 130, 135) : RGB(122, 125, 129);
+        brush->SetColor(D2D1::ColorF(
+            GetRValue(color) / 255.0F, GetGValue(color) / 255.0F, GetBValue(color) / 255.0F));
+        auto column = suggestion_cursor.column;
+        for (const auto ch : completion_suffix) {
+            const auto width = *terminal::InlineSuggestionColumns(std::wstring_view(&ch, 1));
+            const auto rect =
+                D2D1::RectF(static_cast<float>(column * cell_width),
+                            static_cast<float>(suggestion_cursor.row * cell_height),
+                            static_cast<float>((column + width) * cell_width),
+                            static_cast<float>((suggestion_cursor.row + 1) * cell_height));
+            target->DrawTextW(&ch,
+                              1,
+                              width == 2 ? cjk_formats[0] : mono_formats[0],
+                              rect,
+                              brush,
+                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            column += width;
+        }
+    }
+
+    void DrawCompletionGdi() {
+        if (!HasVisibleSuggestion())
+            return;
+        SetTextColor(buffer_dc, theme::IsDark() ? RGB(127, 130, 135) : RGB(122, 125, 129));
+        SetBkMode(buffer_dc, TRANSPARENT);
+        auto column = suggestion_cursor.column;
+        for (const auto ch : completion_suffix) {
+            const auto width = *terminal::InlineSuggestionColumns(std::wstring_view(&ch, 1));
+            const auto previous = SelectObject(buffer_dc, width == 2 ? cjk_font : font);
+            const RECT rect{static_cast<LONG>(column * cell_width),
+                            static_cast<LONG>(suggestion_cursor.row * cell_height),
+                            static_cast<LONG>((column + width) * cell_width),
+                            static_cast<LONG>((suggestion_cursor.row + 1) * cell_height)};
+            ExtTextOutW(buffer_dc, rect.left, rect.top, ETO_CLIPPED, &rect, &ch, 1, nullptr);
+            SelectObject(buffer_dc, previous);
+            column += width;
+        }
     }
 
     void ReleaseBackBuffer() noexcept {
@@ -362,7 +648,11 @@ struct TerminalControl::Impl {
             pending_feed_bytes = 0;
             overflow = std::exchange(pending_feed_overflow, false);
         }
+        if (pending.empty() && !overflow)
+            return; // Capture/接受前排空不能再次启动120ms查询计时器。
+        const auto tracker_before = command_tracker.revision();
         if (overflow) {
+            command_tracker.Suspend();
             FeedUtf8OnUiThread("\r\n[SLink：终端输出过快，"
                                "已丢弃最早的待绘制数据以限制内存占用。]\r\n");
         }
@@ -370,9 +660,14 @@ struct TerminalControl::Impl {
         for (const auto& item : pending) {
             interactive_bytes += item.bytes.size();
             if (item.kind == FeedKind::encoding_switch) {
+                ClearCompletion();
+                command_tracker.Suspend();
+                completion_utf8_remaining = 0;
                 // SetEncoding 会清掉旧字符集未完成的尾部。事件与传输数据使用同一
                 // 队列排序，因此切换不会反向影响已经到达的旧编码字节。
                 output_codec.SetEncoding(item.encoding);
+                if (transport_encoding_callback)
+                    transport_encoding_callback();
                 continue;
             }
             if (item.kind == FeedKind::utf8) {
@@ -383,9 +678,13 @@ struct TerminalControl::Impl {
             // 字符集处理，切换后的块才会重置解码器并使用新字符集。
             output_codec.SetEncoding(item.encoding);
             if (std::string decoded = output_codec.DecodeTransport(item.bytes); !decoded.empty()) {
-                FeedUtf8OnUiThread(decoded);
+                FeedUtf8OnUiThread(decoded, true);
             }
         }
+
+        if (client_completion_enabled && command_tracker.revision() != tracker_before &&
+            command_tracker.queryable())
+            ScheduleCompletion();
 
         constexpr std::size_t kImmediateInteractivePaintBytes = 4096;
         if (interactive_bytes != 0 && interactive_bytes <= kImmediateInteractivePaintBytes &&
@@ -396,7 +695,9 @@ struct TerminalControl::Impl {
 
     void QueueEncodingSwitch(const terminal::TerminalEncoding encoding) {
         if (!hwnd) {
-            transport_encoding.store(encoding, std::memory_order_release);
+            std::scoped_lock lock(feed_mutex);
+            if (transport_encoding.exchange(encoding, std::memory_order_acq_rel) != encoding)
+                ++transport_generation;
             return;
         }
         const bool on_ui_thread = GetCurrentThreadId() == ui_thread;
@@ -411,6 +712,7 @@ struct TerminalControl::Impl {
             if (previous == encoding) {
                 return;
             }
+            ++transport_generation;
             notification_needed = pending_feeds.empty();
             pending_feeds.push_back({FeedKind::encoding_switch, encoding, {}});
         }
@@ -422,6 +724,7 @@ struct TerminalControl::Impl {
             std::scoped_lock lock(feed_mutex);
             pending_feeds.clear();
             pending_feed_bytes = 0;
+            pending_feed_overflow = true;
         }
     }
 
@@ -437,6 +740,7 @@ struct TerminalControl::Impl {
                 return;
             }
             notification_needed = pending_feeds.empty();
+            ++output_generation; // 本地状态行同样会使旧候选失效；未解码字节也计入。
             if (bytes.size() >= kMaximumPendingFeedBytes) {
                 pending_feeds.clear();
                 pending_feed_bytes = 0;
@@ -466,10 +770,12 @@ struct TerminalControl::Impl {
             std::scoped_lock lock(feed_mutex);
             pending_feeds.clear();
             pending_feed_bytes = 0;
+            pending_feed_overflow = true;
         }
     }
 
     void ApplyTheme() {
+        ClearCompletion();
         find_bar.ApplyTheme();
         DeleteObject(background_brush);
         background_brush = CreateSolidBrush(TerminalBackground());
@@ -579,6 +885,12 @@ struct TerminalControl::Impl {
             self->PlaceFindBar();
             return 0;
         case WM_TIMER:
+            if (wparam == kCompletionTimerId) {
+                KillTimer(window, kCompletionTimerId);
+                if (self->completion_query && self->CompletionAllowed())
+                    self->completion_query(self->completion_revision);
+                return 0;
+            }
             if (wparam == kResizeCommitTimerId) {
                 self->CommitPendingPtyResize();
                 return 0;
@@ -610,6 +922,22 @@ struct TerminalControl::Impl {
         case WM_SYSCHAR:
             self->OnSystemCharacter(static_cast<wchar_t>(wparam));
             return 0;
+        case WM_SETFOCUS:
+            self->ScheduleCompletion();
+            InvalidateRect(window, nullptr, FALSE);
+            break;
+        case WM_KILLFOCUS:
+            self->ClearCompletion();
+            InvalidateRect(window, nullptr, FALSE);
+            break;
+        case WM_IME_STARTCOMPOSITION:
+            self->ime_composing = true;
+            self->ClearCompletion();
+            break;
+        case WM_IME_ENDCOMPOSITION:
+            self->ime_composing = false;
+            self->ScheduleCompletion();
+            break;
         case WM_IME_COMPOSITION:
             if (lparam & GCS_RESULTSTR) {
                 self->OnImeResult();
@@ -624,6 +952,21 @@ struct TerminalControl::Impl {
         }
             return 0;
         case WM_LBUTTONDOWN:
+            if (self->completion_list_open) {
+                const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                const auto bounds = self->CompletionPopupBounds();
+                if (PtInRect(&bounds, point) && self->HasVisibleSuggestion()) {
+                    try {
+                        self->SelectCompletionCandidate(static_cast<std::size_t>(
+                            (point.y - bounds.top) / self->CompletionRowHeight()));
+                        (void)self->AcceptCompletion();
+                    } catch (...) {
+                        self->ClearCompletion();
+                    }
+                    return 0;
+                }
+            }
+            self->ClearCompletion();
             SetFocus(window);
             if (self->BeginRemoteMouse(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) {
                 SetCapture(window);
@@ -697,6 +1040,8 @@ struct TerminalControl::Impl {
         }
         case WM_NCDESTROY:
             KillTimer(window, kResizeCommitTimerId);
+            self->ClearCompletion();
+            self->completion_query = {};
             self->pending_pty_resize.reset();
             {
                 std::scoped_lock lock(self->feed_mutex);
@@ -727,6 +1072,7 @@ struct TerminalControl::Impl {
     }
 
     void RecreateFont() {
+        ClearCompletion();
         DeleteObject(font);
         DeleteObject(cjk_font);
         LOGFONTW description{};
@@ -976,6 +1322,7 @@ struct TerminalControl::Impl {
                 }
             }
         }
+        DrawCompletion(render_target, d2d_brush);
         if (view_offset == 0 && model.cursor().visible && GetFocus() == hwnd) {
             const terminal::CursorPosition cursor = model.cursor();
             d2d_brush->SetColor(D2D1::ColorF(0x5ccf82));
@@ -989,6 +1336,7 @@ struct TerminalControl::Impl {
         render_target->PopAxisAlignedClip();
         const HRESULT result = render_target->EndDraw();
         if (SUCCEEDED(result)) {
+            DrawCompletionList();
             BitBlt(window_dc,
                    dirty.left,
                    dirty.top,
@@ -1111,6 +1459,7 @@ struct TerminalControl::Impl {
                             nullptr);
             }
         }
+        DrawCompletionGdi();
         if (view_offset == 0 && model.cursor().visible && GetFocus() == hwnd) {
             const terminal::CursorPosition cursor = model.cursor();
             RECT caret{static_cast<LONG>(cursor.column * cell_width),
@@ -1119,6 +1468,7 @@ struct TerminalControl::Impl {
                        static_cast<LONG>((cursor.row + 1) * cell_height)};
             FillRect(buffer_dc, &caret, caret_brush);
         }
+        DrawCompletionList();
         BitBlt(window_dc, 0, 0, client.right, client.bottom, buffer_dc, 0, 0, SRCCOPY);
         SelectObject(buffer_dc, previous_font);
         EndPaint(hwnd, &paint);
@@ -1131,6 +1481,7 @@ struct TerminalControl::Impl {
     }
 
     void ResizeModel(int width, int height) {
+        ClearCompletion();
         if (cell_width <= 0 || cell_height <= 0) {
             return;
         }
@@ -1188,6 +1539,9 @@ struct TerminalControl::Impl {
         }
         const auto [rows, columns] = *pending_pty_resize;
         pending_pty_resize.reset();
+        command_tracker.Suspend();
+        ClearCompletion();
+        ++model_generation;
         model.resize(rows, columns);
         view_offset = std::min(view_offset, HistorySize());
         if (resize_callback) {
@@ -1196,18 +1550,92 @@ struct TerminalControl::Impl {
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
-    void FeedUtf8OnUiThread(std::string_view bytes) {
-        model.feed(bytes);
+    void FeedUtf8OnUiThread(std::string_view bytes, bool remote_source = false) {
+        if (!bytes.empty())
+            ClearCompletion(false);
+        if (!remote_source) {
+            command_tracker.Suspend(terminal::ClientCompletionReason::InternalOutput);
+            client_requires_remote_line = true;
+        }
+        // 在换行边界核对，避免一个包中的“命令回显＋大量输出＋新提示符”覆盖回显证据。
+        while (!bytes.empty()) {
+            const auto newline = bytes.find('\n');
+            const auto count = newline == std::string_view::npos ? bytes.size() : newline + 1;
+            const auto piece = bytes.substr(0, count);
+            model.feed(piece);
+            ++model_generation;
+            if (remote_source && piece.ends_with('\n'))
+                client_requires_remote_line = false;
+            for (const auto byte : piece) {
+                const auto value = static_cast<unsigned char>(byte);
+                if (value < 0x80) {
+                    if (completion_utf8_remaining)
+                        command_tracker.Suspend();
+                    completion_utf8_remaining = 0;
+                } else if ((value & 0xC0) == 0x80) {
+                    if (completion_utf8_remaining)
+                        --completion_utf8_remaining;
+                    else
+                        command_tracker.Suspend();
+                } else {
+                    if (completion_utf8_remaining)
+                        command_tracker.Suspend();
+                    if (value >= 0xC2 && value <= 0xDF)
+                        completion_utf8_remaining = 1;
+                    else if (value >= 0xE0 && value <= 0xEF)
+                        completion_utf8_remaining = 2;
+                    else if (value >= 0xF0 && value <= 0xF4)
+                        completion_utf8_remaining = 3;
+                    else {
+                        completion_utf8_remaining = 0;
+                        command_tracker.Suspend();
+                    }
+                }
+            }
+            if (remote_source && client_completion_enabled && !client_requires_remote_line &&
+                !completion_utf8_remaining && !output_codec.has_pending_input() &&
+                !State().control_sequence_incomplete()) {
+                model.synchronize_cursor_row();
+                try {
+                    command_tracker.Observe(model.screen(),
+                                            model.cursor(),
+                                            State().alternate_screen_active(),
+                                            State().mouse_mode() != terminal::MouseMode::None);
+                    if (auto submitted = command_tracker.TakeSubmittedLine();
+                        submitted && submitted_command)
+                        submitted_command(std::move(*submitted));
+                } catch (...) {
+                    command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+                    client_requires_remote_line = true;
+                    OutputDebugStringW(L"SLink: client command observation was suspended.\n");
+                }
+            }
+            bytes.remove_prefix(count);
+        }
 #ifdef SLINK_USE_LIBVTERM
         model.synchronize_cursor_row();
         const auto damage = model.take_damage();
 #endif
+        if (!remote_source) {
+            // 本地状态行若已结束在全新空行，下一次远端输出可从空白开始建立命令区。
+            // 否则不能把本地打印的仿提示符、再加一段远端回显，误拼成远端命令。
+            const auto cursor = model.cursor();
+            if (cursor.row < model.screen().size() && cursor.column == 0 &&
+                std::all_of(
+                    model.screen()[cursor.row].cells.begin(),
+                    model.screen()[cursor.row].cells.end(),
+                    [](const auto& cell) {
+                        return cell.width == 1 && (cell.codepoint == 0 || cell.codepoint == U' ');
+                    }))
+                client_requires_remote_line = false;
+        }
         if (auto response = model.take_output(); !response.empty()) {
             // Protocol replies generated by the terminal model are not user
             // input and must not pull a user away from scrollback history.
             EmitProtocolBytes(response, false);
         }
         view_offset = std::min(view_offset, HistorySize());
+        ReportCompletionReason();
 #ifdef SLINK_USE_LIBVTERM
         if (view_offset == 0 && !damage.full) {
             RECT client{};
@@ -1229,18 +1657,73 @@ struct TerminalControl::Impl {
                 view_offset = 0;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            input_callback({bytes, TerminalInputOrigin::Protocol});
+            try {
+                (void)input_callback({bytes, TerminalInputOrigin::Protocol});
+            } catch (...) {
+                OutputDebugStringW(L"SLink: protocol input was not accepted.\n");
+            }
         }
     }
 
-    void EmitUserBytes(std::string_view bytes, bool reveal_current_line = true) {
+    bool EmitUserBytes(std::string_view bytes,
+                       bool reveal_current_line = true,
+                       std::wstring_view text = {}) {
         if (input_callback && !bytes.empty()) {
+            ProcessPendingFeeds();
+            ClearCompletion();
+            bool queued{};
+            try {
+                queued = input_callback({bytes, TerminalInputOrigin::User});
+            } catch (...) {
+                OutputDebugStringW(L"SLink: user input was not accepted.\n");
+            }
+            if (!queued) {
+                command_tracker.Suspend(terminal::ClientCompletionReason::InputRejected);
+                ReportCompletionReason();
+                return false;
+            }
+            if (client_completion_enabled) {
+                using Kind = terminal::ClientCommandInputKind;
+                auto kind = Kind::Unsupported;
+                if (!text.empty())
+                    kind = Kind::Text;
+                else if (bytes == "\r" || bytes == "\n")
+                    kind = Kind::Submit;
+                else if (bytes == "\x7f" || bytes == "\b")
+                    kind = Kind::Backspace;
+                else if (bytes == "\x1b[D" || bytes == "\x1bOD")
+                    kind = Kind::Left;
+                else if (bytes == "\x1b[C" || bytes == "\x1bOC")
+                    kind = Kind::Right;
+                else if (bytes == "\x1b[H" || bytes == "\x1bOH")
+                    kind = Kind::Home;
+                else if (bytes == "\x1b[F" || bytes == "\x1bOF")
+                    kind = Kind::End;
+                else if (bytes == "\x1b[3~")
+                    kind = Kind::Delete;
+                else if (bytes == "\x01")
+                    kind = Kind::Home;
+                else if (bytes == "\x05")
+                    kind = Kind::End;
+                else if (bytes == "\x15")
+                    kind = Kind::KillToStart;
+                else if (bytes == "\x17")
+                    kind = Kind::BackwardKillWord;
+                try {
+                    command_tracker.OnInput(kind, text);
+                } catch (...) {
+                    command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+                }
+            }
             if (reveal_current_line && view_offset != 0) {
                 view_offset = 0;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            input_callback({bytes, TerminalInputOrigin::User});
+            ScheduleCompletion();
+            ReportCompletionReason();
+            return true;
         }
+        return false;
     }
 
     bool EmitTextInput(const std::wstring_view text, const bool reveal_current_line = true) {
@@ -1251,8 +1734,7 @@ struct TerminalControl::Impl {
                 hwnd, encoded.status().message().c_str(), L"终端字符集", MB_OK | MB_ICONWARNING);
             return false;
         }
-        EmitUserBytes(encoded.value(), reveal_current_line);
-        return true;
+        return EmitUserBytes(encoded.value(), reveal_current_line, text);
     }
 
     static int XtermModifier(bool shift, bool alt, bool control) noexcept {
@@ -1311,6 +1793,30 @@ struct TerminalControl::Impl {
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if ((alt && key == VK_DOWN) || (completion_list_open && (key == VK_UP || key == VK_DOWN)))
+            ProcessPendingFeeds();
+        if (key == VK_DOWN && alt && !control && !shift && HasVisibleSuggestion() &&
+            completion_candidates.size() > 1) {
+            completion_list_open = true;
+            const auto bounds = CompletionPopupBounds();
+            if (bounds.bottom <= bounds.top) {
+                completion_list_open = false; // 太矮时只保留灰字，不劫持看不见的列表导航。
+                return true;
+            }
+            InvalidateRect(hwnd, &bounds, FALSE);
+            return true;
+        }
+        if (completion_list_open && HasVisibleSuggestion() && !alt && !control && !shift &&
+            (key == VK_UP || key == VK_DOWN)) {
+            try {
+                const auto count = completion_candidates.size();
+                SelectCompletionCandidate(
+                    (completion_selected + count + (key == VK_DOWN ? 1 : count - 1)) % count);
+            } catch (...) {
+                ClearCompletion();
+            }
+            return true;
+        }
         if (control && shift && key == 'F' && !alt) {
             suppress_find_character = true;
             ShowFindBar();
@@ -1323,6 +1829,11 @@ struct TerminalControl::Impl {
         if (key == VK_ESCAPE && find_bar.visible()) {
             suppress_find_escape = true;
             find_bar.Hide();
+            return true;
+        }
+        if (key == VK_ESCAPE && !completion_suffix.empty() && !control && !alt && !shift) {
+            ClearCompletion();
+            suppress_find_escape = true;
             return true;
         }
         if ((control && shift && key == 'C') || (control && key == VK_INSERT)) {
@@ -1339,6 +1850,7 @@ struct TerminalControl::Impl {
             return true;
         }
         if (shift && (key == VK_PRIOR || key == VK_NEXT)) {
+            ClearCompletion();
             const std::size_t page = RowCount() > 1 ? RowCount() - 1 : 1;
             if (key == VK_PRIOR) {
                 view_offset = std::min(HistorySize(), view_offset + page);
@@ -1356,6 +1868,8 @@ struct TerminalControl::Impl {
             EmitCursorKey('B', shift, alt, control);
             return true;
         case VK_RIGHT:
+            if (!control && !shift && !alt && AcceptCompletion())
+                return true;
             EmitCursorKey('C', shift, alt, control);
             return true;
         case VK_LEFT:
@@ -1589,6 +2103,7 @@ struct TerminalControl::Impl {
     }
 
     void OnMouseWheel(short delta, int x, int y, UINT keys) {
+        ClearCompletion();
         if (delta == 0)
             return;
         // 使用事件发生时的修饰键快照；分屏转发后不能用稍后的全局 Shift 状态改派输入。
@@ -1620,6 +2135,7 @@ struct TerminalControl::Impl {
     }
 
     void ShowFindBar() {
+        ClearCompletion();
         // 多标签终端只在实际搜索时分配输入框和自绘资源。
         if (!find_bar.hwnd()) {
             if (!find_bar.Create(hwnd, instance, false))
@@ -1825,7 +2341,7 @@ struct TerminalControl::Impl {
             payload.insert(0, "\x1b[200~");
             payload.append("\x1b[201~");
         }
-        EmitUserBytes(payload);
+        EmitUserBytes(payload, true, normalized);
     }
 
     void OnTerminalEvent(const terminal::TerminalEvent& event) {
@@ -1888,6 +2404,7 @@ void TerminalControl::SetBounds(int x, int y, int width, int height) {
 
 void TerminalControl::Show(bool visible) {
     if (!visible) {
+        impl_->ClearCompletion();
         impl_->ReleaseBackBuffer();
     }
     ShowWindow(impl_->hwnd, visible ? SW_SHOW : SW_HIDE);
@@ -1933,11 +2450,32 @@ void TerminalControl::SetTransportEncoding(const terminal::TerminalEncoding enco
     impl_->QueueEncodingSwitch(encoding);
 }
 
+void TerminalControl::SetTransportEncodingCallback(std::function<void()> callback) {
+    impl_->transport_encoding_callback = std::move(callback);
+}
+
 terminal::TerminalEncoding TerminalControl::transport_encoding() const noexcept {
     return impl_->transport_encoding.load(std::memory_order_acquire);
 }
 
+TerminalTransportSnapshot TerminalControl::transport_snapshot() const {
+    std::scoped_lock lock(impl_->feed_mutex);
+    return {impl_->transport_encoding.load(std::memory_order_acquire), impl_->transport_generation};
+}
+
 void TerminalControl::SetInputCallback(InputCallback callback) {
+    // 兼容只观察输入的控件/测试调用者；实际会拒绝输入的生产端使用显式回执接口。
+    if (!callback) {
+        impl_->input_callback = {};
+        return;
+    }
+    impl_->input_callback = [callback = std::move(callback)](TerminalInputEvent event) {
+        callback(event);
+        return true;
+    };
+}
+
+void TerminalControl::SetInputEnqueueCallback(InputEnqueueCallback callback) {
     impl_->input_callback = std::move(callback);
 }
 
@@ -1947,6 +2485,249 @@ void TerminalControl::SetResizeCallback(ResizeCallback callback) {
 
 void TerminalControl::SetOsc52PromptCallback(Osc52PromptCallback callback) {
     impl_->osc52_callback = std::move(callback);
+}
+
+void TerminalControl::SetCompletionQueryCallback(std::function<void(std::uint64_t)> callback) {
+    impl_->ClearCompletion();
+    impl_->completion_query = std::move(callback);
+    impl_->ScheduleCompletion();
+}
+
+bool TerminalControl::has_completion_suggestion() const noexcept {
+    return impl_->HasVisibleSuggestion();
+}
+
+std::uint64_t TerminalControl::completion_revision() const noexcept {
+    return impl_->completion_revision;
+}
+
+bool TerminalControl::completion_query_allowed() const noexcept {
+    return impl_->CompletionAllowed();
+}
+
+void TerminalControl::RequestCompletionQuery() {
+    impl_->ScheduleCompletion();
+}
+
+void TerminalControl::EnableClientCompletion(bool enabled,
+                                             std::function<void(std::string)> submitted) {
+    impl_->ClearCompletion();
+    impl_->command_tracker.Suspend();
+    impl_->client_completion_enabled = enabled;
+    impl_->submitted_command = enabled ? std::move(submitted) : std::function<void(std::string)>{};
+    if (enabled) {
+        impl_->ProcessPendingFeeds();
+        impl_->model.synchronize_cursor_row();
+        if (!impl_->client_requires_remote_line)
+            try {
+                impl_->command_tracker.Observe(impl_->model.screen(),
+                                               impl_->model.cursor(),
+                                               impl_->State().alternate_screen_active(),
+                                               impl_->State().mouse_mode() !=
+                                                   terminal::MouseMode::None);
+            } catch (...) {
+                impl_->command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+            }
+    }
+}
+
+void TerminalControl::ResetClientCompletionSession() {
+    impl_->ClearCompletion();
+    impl_->command_tracker.Reset();
+    impl_->client_requires_remote_line = true;
+}
+
+std::optional<TerminalCompletionSnapshot> TerminalControl::CaptureClientCompletion() {
+    impl_->ProcessPendingFeeds();
+    if (!impl_->client_completion_enabled || !impl_->CompletionAllowed())
+        return std::nullopt;
+    auto prefix = impl_->command_tracker.QueryPrefix();
+    if (!prefix || prefix->empty())
+        return std::nullopt;
+    TemporaryTextWiper wipe{*prefix};
+    std::scoped_lock lock(impl_->feed_mutex);
+    if (!impl_->pending_feeds.empty() || impl_->pending_feed_overflow) {
+        SecureZeroMemory(prefix->data(), prefix->size() * sizeof(wchar_t));
+        return std::nullopt;
+    }
+    TerminalCompletionSnapshot result;
+    result.prefix = *prefix;
+    SecureZeroMemory(prefix->data(), prefix->size() * sizeof(wchar_t));
+    result.input_revision = impl_->completion_revision;
+    result.output_generation = impl_->output_generation;
+    result.model_generation = impl_->model_generation;
+    result.tracker_revision = impl_->command_tracker.revision();
+    result.transport = {impl_->transport_encoding.load(std::memory_order_acquire),
+                        impl_->transport_generation};
+    result.cursor = impl_->model.cursor();
+    result.rows = impl_->RowCount();
+    result.columns = impl_->ColumnCount();
+    return result;
+}
+
+bool TerminalControl::TryAcceptClientCompletion(
+    const TerminalCompletionSnapshot& expected,
+    std::wstring_view suffix,
+    const std::function<bool(std::string_view)>& enqueue) {
+    bool accepted{};
+    try {
+        const auto current = CaptureClientCompletion();
+        if (!current || !enqueue || !impl_->SuggestionFits(suffix) ||
+            current->prefix != expected.prefix ||
+            current->input_revision != expected.input_revision ||
+            current->output_generation != expected.output_generation ||
+            current->model_generation != expected.model_generation ||
+            current->tracker_revision != expected.tracker_revision ||
+            current->transport.generation != expected.transport.generation ||
+            current->transport.encoding != expected.transport.encoding ||
+            current->cursor.row != expected.cursor.row ||
+            current->cursor.column != expected.cursor.column || current->rows != expected.rows ||
+            current->columns != expected.columns)
+            return false;
+        impl_->input_codec.SetEncoding(current->transport.encoding);
+        auto encoded = impl_->input_codec.EncodeText(suffix);
+        if (!encoded || encoded.value().empty())
+            return false;
+        TemporaryTextWiper wipe{encoded.value()};
+        try {
+            std::scoped_lock lock(impl_->feed_mutex);
+            if (impl_->pending_feeds.empty() && !impl_->pending_feed_overflow &&
+                impl_->output_generation == expected.output_generation &&
+                impl_->transport_generation == expected.transport.generation)
+                accepted = enqueue(encoded.value()); // 仅普通FIFO入队，不调用UI/网络。
+        } catch (...) {
+            accepted = false;
+        }
+        SecureZeroMemory(encoded.value().data(), encoded.value().size());
+        if (accepted) {
+            // 已提交不能再报告失败/补发Right；记账异常只停用当前行并清除敏感暂存。
+            try {
+                impl_->command_tracker.OnInput(terminal::ClientCommandInputKind::Text, suffix);
+            } catch (...) {
+                impl_->command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+            }
+            impl_->ClearCompletion();
+        }
+        return accepted;
+    } catch (...) {
+        impl_->command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+        impl_->ClearCompletion();
+        return accepted;
+    }
+}
+
+bool TerminalControl::SetCompletionSuggestion(std::wstring suffix,
+                                              std::uint64_t expected_revision,
+                                              std::wstring_view expected_prefix,
+                                              CompletionAcceptCallback accept) {
+    // 网络输出与查询结果使用不同消息入口；先消费已到达的字节，避免把建议绘制在
+    // 旧光标上。输入代次仍必须一致，关闭/切换/继续输入后的旧结果一律丢弃。
+    impl_->ProcessPendingFeeds();
+    if (suffix.empty() || !accept || expected_revision != impl_->completion_revision ||
+        !impl_->CompletionAllowed() || !impl_->SuggestionFits(suffix)) {
+        if (!suffix.empty())
+            SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+        return false;
+    }
+    if (!expected_prefix.empty()) {
+        // 屏幕是本机命令区的一致性检查；这里不宣称知道远端 Readline 内部状态。
+        // 网络回显尚未到齐或后台输出改变了光标所在行时，宁可不显示旧建议。
+        const auto columns = terminal::InlineSuggestionColumns(expected_prefix);
+        const auto cursor = impl_->model.cursor();
+        const auto* line = impl_->LineAt(impl_->ViewStart() + cursor.row);
+        bool matches = columns && *columns <= cursor.column && line;
+        auto column = matches ? cursor.column - *columns : 0;
+        for (const auto ch : expected_prefix) {
+            if (!matches || column >= line->cells.size() || line->cells[column].codepoint != ch) {
+                matches = false;
+                break;
+            }
+            column += *terminal::InlineSuggestionColumns(std::wstring_view(&ch, 1));
+        }
+        if (!matches) {
+            SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+            return false;
+        }
+    }
+    impl_->input_codec.SetEncoding(transport_encoding());
+    auto encoded = impl_->input_codec.EncodeText(suffix);
+    if (!encoded) {
+        SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+        return false;
+    }
+    SecureZeroMemory(encoded.value().data(), encoded.value().size());
+    impl_->ClearCompletion(false);
+    impl_->completion_sensitive.emplace();
+    impl_->suggestion_revision = expected_revision;
+    impl_->suggestion_cursor = impl_->model.cursor();
+    impl_->completion_suffix = std::move(suffix);
+    impl_->completion_accept = std::move(accept);
+    const auto cursor = impl_->suggestion_cursor;
+    RECT row{0,
+             static_cast<LONG>(cursor.row * impl_->cell_height),
+             static_cast<LONG>(impl_->ColumnCount() * impl_->cell_width),
+             static_cast<LONG>((cursor.row + 1) * impl_->cell_height)};
+    InvalidateRect(impl_->hwnd, &row, FALSE);
+    return true;
+}
+
+bool TerminalControl::SetCompletionSuggestions(std::vector<CompletionSuggestion> candidates,
+                                               std::uint64_t expected_revision,
+                                               std::wstring_view expected_prefix) {
+    impl_->ProcessPendingFeeds();
+    std::vector<CompletionSuggestion> valid;
+    valid.reserve((std::min)(candidates.size(), std::size_t{5}));
+    impl_->input_codec.SetEncoding(transport_encoding());
+    for (auto& candidate : candidates) {
+        if (valid.size() == 5)
+            break;
+        if (!candidate.accept || !CanDisplayCompletionSuggestion(candidate.suffix))
+            continue;
+        if (std::ranges::any_of(valid, [&](const auto& item) {
+                return item.suffix == candidate.suffix;
+            }))
+            continue;
+        valid.push_back(std::move(candidate));
+    }
+    if (valid.empty() ||
+        !SetCompletionSuggestion(
+            valid.front().suffix, expected_revision, expected_prefix, valid.front().accept))
+        return false;
+    impl_->completion_candidates = std::move(valid);
+    return true;
+}
+
+bool TerminalControl::CanDisplayCompletionSuggestion(std::wstring_view suffix) const noexcept {
+    try {
+        if (suffix.empty() || !impl_->CompletionAllowed() || !impl_->SuggestionFits(suffix))
+            return false;
+        terminal::TerminalSessionCodec codec;
+        codec.SetEncoding(transport_encoding());
+        auto encoded = codec.EncodeText(suffix);
+        if (!encoded)
+            return false;
+        TemporaryTextWiper wipe{encoded.value()};
+        return !encoded.value().empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+std::size_t TerminalControl::completion_candidate_count() const noexcept {
+    return impl_->completion_candidates.size();
+}
+
+bool TerminalControl::completion_candidates_visible() const noexcept {
+    const auto bounds = impl_->CompletionPopupBounds();
+    return impl_->HasVisibleSuggestion() && bounds.bottom > bounds.top;
+}
+
+terminal::ClientCompletionReason TerminalControl::client_completion_reason() const noexcept {
+    return impl_->CompletionReason();
+}
+
+void TerminalControl::ClearCompletionSuggestion() {
+    impl_->ClearCompletion();
 }
 
 void TerminalControl::CopySelection() {

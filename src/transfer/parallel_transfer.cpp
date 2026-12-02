@@ -265,6 +265,29 @@ public:
         std::size_t detail{kNoDetail};
         std::size_t aggregate_detail{kNoDetail};
         bool root{};
+        // 暂停只释放执行资源，不丢弃已经确认写入的字节及自动重命名临时文件身份。
+        bool prepared{};
+        bool staged{};
+        bool write_started{};
+        bool copy_complete{};
+        bool resumed{};
+        std::uint64_t position{};
+        std::uint64_t initial_offset{};
+        FileUri actual_target;
+        FileUri write_target;
+    };
+
+    struct DirectoryFrame {
+        FileUri source;
+        FileUri target;
+        FileStat metadata;
+        TransferItemId parent_id{};
+        std::size_t detail{kNoDetail};
+        std::vector<DirectoryEntry> entries;
+        std::size_t next_entry{};
+        bool root{};
+        bool loaded{};
+        bool prepared{};
     };
 
     struct DirectoryFinalize {
@@ -275,8 +298,10 @@ public:
     };
 
     struct CompletedFile {
-        FileWork work;
+        // 移动收尾只需要源版本及最终目标，不保留暂停执行态/临时路径的冗余副本。
+        FileUri source;
         FileUri target;
+        FileStat metadata;
     };
 
     struct Control {
@@ -299,11 +324,15 @@ public:
         std::string fatal_error;
         std::shared_ptr<std::atomic_bool> cancellation_flag{
             std::make_shared<std::atomic_bool>(false)};
+        std::vector<std::weak_ptr<std::atomic_bool>> endpoint_acquisitions;
         std::chrono::steady_clock::time_point last_progress_notification{};
         std::chrono::steady_clock::time_point last_discovery_notification{};
         std::deque<FileWork> ready_files;
+        std::vector<DirectoryFrame> discovery_stack;
+        bool discovery_initialized{};
         std::vector<DirectoryFinalize> directories;
         std::vector<CompletedFile> copied_files;
+        std::size_t permissions_done{}, verified_files{}, removed_files{}, removed_directories{};
         std::vector<TransferItemProgress> details;
         std::deque<DetailChange> detail_changes;
         std::uint64_t detail_revision{};
@@ -313,8 +342,11 @@ public:
 
     Impl(CancellableEndpointResolver endpoint_resolver,
          const std::size_t requested_concurrency,
-         const std::size_t requested_buffer)
-        : resolver(std::move(endpoint_resolver)), concurrency_limit(requested_concurrency),
+         const std::size_t requested_buffer,
+         CleanupEndpointResolver existing_endpoint_resolver)
+        : resolver(std::move(endpoint_resolver)),
+          cleanup_resolver(std::move(existing_endpoint_resolver)),
+          concurrency_limit(requested_concurrency),
           configured_buffer_size(
               requested_buffer == kAdaptiveBufferBytes
                   ? kAdaptiveBufferBytes
@@ -433,8 +465,12 @@ public:
 
     void reset_details_locked(const std::shared_ptr<Control>& control) {
         control->ready_files.clear();
+        control->discovery_stack.clear();
+        control->discovery_initialized = false;
         control->directories.clear();
         control->copied_files.clear();
+        control->permissions_done = control->verified_files = control->removed_files =
+            control->removed_directories = 0;
         control->details.clear();
         control->detail_changes.clear();
         control->discovery_started = false;
@@ -445,6 +481,7 @@ public:
         control->root_skipped = false;
         control->active_files = 0;
         control->fatal_error.clear();
+        control->endpoint_acquisitions.clear();
         control->job.source_is_directory = false;
         control->job.item_count = 0;
         control->job.file_count = 0;
@@ -619,6 +656,7 @@ public:
     }
 
     struct Cancelled {};
+    struct Paused {};
     struct Stopped {};
     struct Aborted {};
 
@@ -631,8 +669,7 @@ public:
             throw Stopped{};
         if (!control->fatal_error.empty())
             throw Aborted{};
-        while (control->pause_requested && !control->cancel_requested && !stopping &&
-               control->fatal_error.empty()) {
+        if (control->pause_requested) {
             (void)set_state_locked(control, TransferState::Paused);
             if (detail && *detail != kNoDetail && *detail < control->details.size()) {
                 set_detail_state_locked(control, *detail, TransferState::Paused);
@@ -640,11 +677,7 @@ public:
             changed.notify_all();
             lock.unlock();
             dispatch_notifications();
-            lock.lock();
-            changed.wait(lock, [&] {
-                return !control->pause_requested || control->cancel_requested || stopping ||
-                       !control->fatal_error.empty();
-            });
+            throw Paused{};
         }
         if (control->cancel_requested)
             throw Cancelled{};
@@ -663,12 +696,52 @@ public:
 
     std::shared_ptr<IFileEndpoint> resolve_endpoint(const std::shared_ptr<Control>& control,
                                                     const FileUri& uri) {
-        auto endpoint = resolver(uri, control->cancellation_flag);
+        checkpoint(control);
+        auto acquisition = std::make_shared<std::atomic_bool>(false);
+        {
+            std::scoped_lock lock(mutex);
+            std::erase_if(control->endpoint_acquisitions, [](const auto& token) {
+                return token.expired();
+            });
+            control->endpoint_acquisitions.push_back(acquisition);
+            acquisition->store(control->pause_requested || control->cancel_requested || stopping ||
+                                   !control->fatal_error.empty(),
+                               std::memory_order_release);
+        }
+        const auto unregister = [&] {
+            std::scoped_lock lock(mutex);
+            std::erase_if(control->endpoint_acquisitions, [&](const auto& weak) {
+                const auto token = weak.lock();
+                return !token || token == acquisition;
+            });
+        };
+        std::shared_ptr<IFileEndpoint> endpoint;
+        try {
+            // 获取租约与已打开写流使用不同 token：暂停可以退出连接池等待，但不会
+            // 把已经确认的写入截断为“取消失败”。租约返回后立即撤销 token 的登记。
+            endpoint = resolver(uri, acquisition);
+        } catch (...) {
+            unregister();
+            checkpoint(control);
+            if (acquisition->load(std::memory_order_acquire))
+                throw Paused{}; // 快速暂停后又恢复，旧取消 token 也不能继续使用。
+            throw;
+        }
+        unregister();
+        checkpoint(control);
+        if (acquisition->load(std::memory_order_acquire))
+            throw Paused{};
         if (!endpoint || !endpoint->accepts(uri) || !endpoint->available()) {
             throw std::runtime_error(uri.is_local() ? "Local endpoint is unavailable"
                                                     : "Remote endpoint is unavailable");
         }
         return endpoint;
+    }
+
+    static void cancel_acquisitions_locked(const std::shared_ptr<Control>& control) noexcept {
+        for (const auto& weak : control->endpoint_acquisitions)
+            if (const auto token = weak.lock())
+                token->store(true, std::memory_order_release);
     }
 
     static void restore_permissions_best_effort(IFileEndpoint& endpoint,
@@ -688,7 +761,7 @@ public:
         std::unique_lock lock(mutex);
         changed.wait(lock, [&] {
             return stopping || control->cancel_requested || !control->fatal_error.empty() ||
-                   (control->ready_files.size() < kMaximumReadyItems && !control->pause_requested);
+                   control->pause_requested || control->ready_files.size() < kMaximumReadyItems;
         });
         if (control->cancel_requested)
             throw Cancelled{};
@@ -696,10 +769,11 @@ public:
             throw Stopped{};
         if (!control->fatal_error.empty())
             throw Aborted{};
+        if (control->pause_requested)
+            throw Paused{};
     }
 
     void enqueue_file(const std::shared_ptr<Control>& control, FileWork work) {
-        wait_for_capacity(control);
         {
             std::scoped_lock lock(mutex);
             control->ready_files.push_back(std::move(work));
@@ -707,104 +781,112 @@ public:
         changed.notify_all();
     }
 
-    FileUri prepare_directory(const std::shared_ptr<Control>& control,
-                              const FileUri& source,
-                              FileUri target,
-                              const bool root,
-                              const TransferItemId parent_id,
-                              const FileStat* metadata_hint = nullptr) {
+    void prepare_directory(const std::shared_ptr<Control>& control, DirectoryFrame& frame) {
         checkpoint(control);
-        FileStat metadata;
-        std::vector<DirectoryEntry> entries;
-        {
-            auto source_endpoint = resolve_endpoint(control, source);
-            metadata = metadata_hint ? *metadata_hint : source_endpoint->stat(source);
-            if (metadata.kind == FileKind::Directory) {
-                entries = source_endpoint->list(source);
-                for (const auto& entry : entries) {
+        const auto& source = frame.source;
+        auto& target = frame.target;
+        if (!frame.loaded) {
+            {
+                auto source_endpoint = resolve_endpoint(control, source);
+                if (frame.metadata.kind != FileKind::Directory)
+                    throw std::runtime_error("Expected a source directory");
+                frame.entries = source_endpoint->list(source);
+                for (const auto& entry : frame.entries) {
                     ValidateFileName(entry.name, target.is_local());
                     if (entry.uri != source.joined(entry.name))
                         throw std::runtime_error("Directory entry escaped its source directory");
                 }
             }
+            frame.detail = append_detail(control, source, target, frame.parent_id, true);
+            set_detail_state(control, frame.detail, TransferState::Running);
+            frame.loaded = true;
         }
-        if (metadata.kind != FileKind::Directory) {
-            throw std::runtime_error("Expected a source directory");
-        }
-        const std::size_t detail = append_detail(control, source, target, parent_id, true);
-        set_detail_state(control, detail, TransferState::Running);
+        const auto detail = frame.detail;
 
         // 必须先取得源目录快照再创建目标目录。如果目标位于源目录内部，反过来的顺序
         // 会让新建目标被下一次枚举看见，最终形成无限递归复制。
-        FileUri actual_target = target;
         {
-            auto target_endpoint = resolve_endpoint(control, actual_target);
-            if (!root) {
+            auto target_endpoint = resolve_endpoint(control, target);
+            if (!frame.root) {
                 const auto boundary = target_endpoint->canonical(control->job.effective_target);
-                const auto resolved = target_endpoint->canonical(actual_target);
+                const auto resolved = target_endpoint->canonical(target);
                 if (!target_is_descendant(boundary, resolved))
                     throw std::runtime_error("Target directory escaped its transfer root");
             }
-            if (root && control->job.spec.conflict == ConflictPolicy::AutoRename) {
+            if (frame.root && control->job.spec.conflict == ConflictPolicy::AutoRename) {
                 if (!target_endpoint->exists(target.parent()))
                     target_endpoint->mkdir(target.parent(), true);
                 for (;;) {
                     checkpoint(control);
-                    if (target_endpoint->exists(actual_target))
-                        actual_target = auto_rename(*target_endpoint, target);
+                    if (target_endpoint->exists(target))
+                        target = auto_rename(*target_endpoint, control->job.spec.target);
                     try {
-                        target_endpoint->mkdir(actual_target, false);
+                        target_endpoint->mkdir(target, false);
                         break;
                     } catch (...) {
-                        if (!target_endpoint->exists(actual_target))
+                        if (!target_endpoint->exists(target))
                             throw;
-                        actual_target = auto_rename(*target_endpoint, target);
+                        target = auto_rename(*target_endpoint, control->job.spec.target);
                     }
                 }
-                set_detail_target(control, detail, actual_target);
+                set_detail_target(control, detail, target);
                 std::scoped_lock lock(mutex);
-                control->job.effective_target = actual_target;
-            } else if (target_endpoint->exists(actual_target)) {
-                if (root && control->job.spec.conflict == ConflictPolicy::Skip) {
+                control->job.effective_target = target;
+            } else if (target_endpoint->exists(target)) {
+                if (frame.root && control->job.spec.conflict == ConflictPolicy::Skip) {
                     std::scoped_lock lock(mutex);
                     control->job.skipped = true;
                     control->root_skipped = true;
-                    control->job.effective_target = actual_target;
+                    control->job.effective_target = target;
                     set_detail_state_locked(control, detail, TransferState::Completed);
-                    return actual_target;
+                    frame.prepared = true;
+                    frame.entries.clear();
+                    return;
                 }
-                if (target_endpoint->stat(actual_target).kind != FileKind::Directory) {
+                if (target_endpoint->stat(target).kind != FileKind::Directory) {
                     if (control->job.spec.conflict != ConflictPolicy::Overwrite) {
                         throw std::runtime_error("Directory target conflicts with a file");
                     }
-                    target_endpoint->remove(actual_target, false);
-                    target_endpoint->mkdir(actual_target, true);
+                    target_endpoint->remove(target, false);
+                    target_endpoint->mkdir(target, true);
                 }
             } else {
-                target_endpoint->mkdir(actual_target, true);
+                target_endpoint->mkdir(target, true);
             }
         }
 
         {
             std::scoped_lock lock(mutex);
             // 目录权限恢复属于正确性数据，不能和仅供 UI 展示的详情树一起截断。
-            control->directories.push_back({source, actual_target, metadata.permissions, detail});
+            control->directories.push_back({source, target, frame.metadata.permissions, detail});
         }
+        frame.prepared = true;
+    }
 
-        if (root) {
-            std::scoped_lock lock(mutex);
-            if (control->job.skipped)
-                return actual_target;
-        }
-
-        for (const auto& entry : entries) {
+    void scan_directories(const std::shared_ptr<Control>& control) {
+        // 显式 DFS 帧保存在父任务中：深树不占 C++ 调用栈，暂停也不占唯一扫描线程。
+        while (!control->discovery_stack.empty()) {
             checkpoint(control);
-            const FileUri child_target = actual_target.joined(entry.name);
+            auto& frame = control->discovery_stack.back();
+            if (!frame.prepared)
+                prepare_directory(control, frame);
+            if (frame.next_entry == frame.entries.size()) {
+                control->discovery_stack.pop_back();
+                continue;
+            }
+            const auto& entry = frame.entries[frame.next_entry];
+            const FileUri child_target = frame.target.joined(entry.name);
             const TransferItemId child_parent_id =
-                detail == kNoDetail ? parent_id : static_cast<TransferItemId>(detail) + 1;
+                frame.detail == kNoDetail ? frame.parent_id
+                                          : static_cast<TransferItemId>(frame.detail) + 1;
             if (entry.stat.kind == FileKind::Directory) {
-                (void)prepare_directory(
-                    control, entry.uri, child_target, false, child_parent_id, &entry.stat);
+                DirectoryFrame child;
+                child.source = entry.uri;
+                child.target = child_target;
+                child.metadata = entry.stat;
+                child.parent_id = child_parent_id;
+                ++frame.next_entry;
+                control->discovery_stack.push_back(std::move(child));
                 continue;
             }
             if (entry.stat.kind == FileKind::Symlink) {
@@ -813,11 +895,14 @@ public:
                 // 使收尾阶段保留源树，避免把未复制的链接随源目录一起删除。
                 std::scoped_lock lock(mutex);
                 control->job.skipped = true;
+                ++frame.next_entry;
                 continue;
             }
             if (entry.stat.kind != FileKind::Regular) {
                 throw std::runtime_error("Special files are not transferred");
             }
+            // 背压/暂停检查必须在增加详情和总量之前，重入本帧时才不会重复记账。
+            wait_for_capacity(control);
             const std::size_t child_detail =
                 append_detail(control, entry.uri, child_target, child_parent_id, false);
             const std::size_t aggregate_detail =
@@ -829,11 +914,15 @@ public:
             enqueue_file(
                 control,
                 {entry.uri, child_target, entry.stat, child_detail, aggregate_detail, false});
+            ++frame.next_entry;
         }
-        return actual_target;
     }
 
     void discover(const std::shared_ptr<Control>& control) {
+        if (control->discovery_initialized) {
+            scan_directories(control);
+            return;
+        }
         validate_transfer_paths(control->job.spec);
         auto source_endpoint = resolve_endpoint(control, control->job.spec.source);
         if (source_endpoint->accepts(control->job.spec.target)) {
@@ -847,6 +936,7 @@ public:
         const FileStat root = source_endpoint->stat(control->job.spec.source);
         source_endpoint.reset();
         if (root.kind == FileKind::Regular) {
+            wait_for_capacity(control);
             const auto detail = append_detail(
                 control, control->job.spec.source, control->job.spec.target, 0, false);
             add_total(control, detail, root.size);
@@ -866,15 +956,21 @@ public:
         if (root.kind != FileKind::Directory) {
             throw std::runtime_error("Only regular files and directories can be transferred");
         }
-        (void)prepare_directory(
-            control, control->job.spec.source, control->job.spec.target, true, 0, &root);
+        DirectoryFrame frame;
+        frame.source = control->job.spec.source;
+        frame.target = control->job.spec.target;
+        frame.metadata = root;
+        frame.root = true;
+        control->discovery_stack.push_back(std::move(frame));
+        control->discovery_initialized = true;
+        scan_directories(control);
     }
 
     void copy_file(const std::shared_ptr<Control>& control,
                    IFileEndpoint& source_endpoint,
                    IFileEndpoint& target_endpoint,
-                   const FileWork& work) {
-        FileUri target = work.target;
+                   FileWork& work) {
+        FileUri target = work.prepared ? work.actual_target : work.target;
         if (!work.root) {
             const auto boundary = target_endpoint.canonical(control->job.effective_target);
             if (!target_is_descendant(boundary, target_endpoint.canonical(target)))
@@ -882,8 +978,8 @@ public:
         }
         if (source_endpoint.accepts(target) && source_endpoint.equivalent(work.source, target))
             throw std::runtime_error("Source and target refer to the same file");
-        std::uint64_t offset = 0;
-        if (control->job.spec.conflict != ConflictPolicy::Overwrite &&
+        std::uint64_t offset = work.prepared ? work.position : 0;
+        if (!work.prepared && control->job.spec.conflict != ConflictPolicy::Overwrite &&
             target_endpoint.exists(target)) {
             switch (control->job.spec.conflict) {
             case ConflictPolicy::Skip: {
@@ -937,8 +1033,34 @@ public:
             }
         }
 
-        const bool staged = control->job.spec.conflict == ConflictPolicy::AutoRename;
-        const FileUri write_target = staged ? temporary_transfer_file(target) : target;
+        if (!work.prepared) {
+            work.staged = control->job.spec.conflict == ConflictPolicy::AutoRename;
+            work.actual_target = target;
+            work.write_target = work.staged ? temporary_transfer_file(target) : target;
+            work.position = work.initial_offset = offset;
+            work.prepared = true;
+        } else if (work.resumed) {
+            // 暂停期间不持有句柄或连接租约。重新领取后必须确认源版本及已确认前缀，
+            // 不能把外部改写的目标当作自己的续传数据，也不能再次累计已有字节。
+            const auto source_now = source_endpoint.stat(work.source);
+            if (source_now.kind != FileKind::Regular || source_now.size != work.metadata.size ||
+                source_now.modified != work.metadata.modified)
+                throw std::runtime_error("Paused transfer source or target changed");
+            if (work.write_started) {
+                const auto target_now = target_endpoint.stat(work.write_target);
+                if (target_now.kind != FileKind::Regular || target_now.size != work.position)
+                    throw std::runtime_error("Paused transfer target changed");
+            }
+            const auto check = [this, &control, detail = work.detail] {
+                checkpoint(control, detail);
+            };
+            if (work.position != 0 &&
+                prefix_digest(source_endpoint, work.source, work.position, check) !=
+                    prefix_digest(target_endpoint, work.write_target, work.position, check))
+                throw std::runtime_error("Paused transfer prefix changed");
+        }
+        const bool staged = work.staged;
+        const FileUri& write_target = work.write_target;
         struct TemporaryGuard {
             IFileEndpoint& endpoint;
             FileUri uri;
@@ -951,93 +1073,112 @@ public:
                 }
             }
         } temporary{target_endpoint, write_target, staged};
-        checkpoint(control, work.detail);
-        const auto task_buffer_size =
-            configured_buffer_size == kAdaptiveBufferBytes
-                ? TransferManager::adaptive_buffer_size(work.metadata.size)
-                : configured_buffer_size;
-        {
-            auto input = source_endpoint.open_read(work.source, offset);
-            auto output = target_endpoint.open_write(write_target, offset, offset == 0);
-            output->set_cancellation_flag(control->cancellation_flag);
-            std::vector<std::byte> buffer(task_buffer_size);
-            for (;;) {
-                checkpoint(control, work.detail);
-                const auto count = input->read(buffer);
-                if (count == 0)
-                    break;
-                if (count > buffer.size()) {
-                    throw std::runtime_error("Source endpoint returned an invalid read length");
-                }
-                output->write(std::span<const std::byte>(buffer.data(), count));
-                add_progress(control, count, work.aggregate_detail);
-            }
-            output->flush();
-        }
-
-        checkpoint(control, work.detail);
-        const auto target_stat = target_endpoint.stat(write_target);
-        if (target_stat.kind != FileKind::Regular || target_stat.size != work.metadata.size) {
-            throw std::runtime_error("Target size verification failed");
-        }
-        // 已有前缀可能在预检后被外部改写；续传必须做完整校验，不能以大小相同报成功。
-        if ((control->job.spec.verify_sha256 || offset != 0) &&
-            digest(source_endpoint,
-                   work.source,
-                   task_buffer_size,
-                   [this, &control, detail = work.detail] {
-                       checkpoint(control, detail);
-                   }) != digest(target_endpoint,
-                                write_target,
-                                task_buffer_size,
-                                [this, &control, detail = work.detail] {
-                                    checkpoint(control, detail);
-                                })) {
-            throw std::runtime_error("SHA-256 verification failed");
-        }
-        checkpoint(control, work.detail);
-        restore_permissions_best_effort(target_endpoint, write_target, work.metadata.permissions);
-        if (staged) {
-            for (;;) {
-                checkpoint(control, work.detail);
+        try {
+            checkpoint(control, work.detail);
+            const auto task_buffer_size =
+                configured_buffer_size == kAdaptiveBufferBytes
+                    ? TransferManager::adaptive_buffer_size(work.metadata.size)
+                    : configured_buffer_size;
+            if (!work.copy_complete) {
+                auto input = source_endpoint.open_read(work.source, offset);
+                auto output = target_endpoint.open_write(write_target, offset, offset == 0);
+                work.write_started = true;
+                output->set_cancellation_flag(control->cancellation_flag);
+                std::vector<std::byte> buffer(task_buffer_size);
                 try {
-                    target_endpoint.rename(write_target, target, false);
-                    temporary.active = false;
-                    break;
-                } catch (...) {
-                    if (!target_endpoint.exists(target))
-                        throw;
-                    target = auto_rename(target_endpoint, work.target);
+                    for (;;) {
+                        checkpoint(control, work.detail);
+                        const auto count = input->read(buffer);
+                        if (count == 0)
+                            break;
+                        if (count > buffer.size()) {
+                            throw std::runtime_error(
+                                "Source endpoint returned an invalid read length");
+                        }
+                        output->write(std::span<const std::byte>(buffer.data(), count));
+                        work.position += count;
+                        add_progress(control, count, work.aggregate_detail);
+                    }
+                } catch (const Paused&) {
+                    // 先确认所有已计数写入成功刷出，再让栈展开关闭流、归还端点租约。
+                    output->flush();
+                    throw;
+                }
+                output->flush();
+                work.copy_complete = true;
+            }
+
+            checkpoint(control, work.detail);
+            const auto target_stat = target_endpoint.stat(write_target);
+            if (target_stat.kind != FileKind::Regular || target_stat.size != work.metadata.size) {
+                throw std::runtime_error("Target size verification failed");
+            }
+            // 已有前缀可能在预检后被外部改写；续传必须做完整校验，不能以大小相同报成功。
+            if ((control->job.spec.verify_sha256 || work.initial_offset != 0 || work.resumed) &&
+                digest(source_endpoint,
+                       work.source,
+                       task_buffer_size,
+                       [this, &control, detail = work.detail] {
+                           checkpoint(control, detail);
+                       }) != digest(target_endpoint,
+                                    write_target,
+                                    task_buffer_size,
+                                    [this, &control, detail = work.detail] {
+                                        checkpoint(control, detail);
+                                    })) {
+                throw std::runtime_error("SHA-256 verification failed");
+            }
+            checkpoint(control, work.detail);
+            restore_permissions_best_effort(
+                target_endpoint, write_target, work.metadata.permissions);
+            if (staged) {
+                for (;;) {
+                    checkpoint(control, work.detail);
+                    try {
+                        target_endpoint.rename(write_target, target, false);
+                        temporary.active = false;
+                        break;
+                    } catch (...) {
+                        if (!target_endpoint.exists(target))
+                            throw;
+                        target = auto_rename(target_endpoint, work.target);
+                    }
+                }
+                set_detail_target(control, work.detail, target);
+                if (work.root) {
+                    std::scoped_lock lock(mutex);
+                    control->job.effective_target = target;
                 }
             }
-            set_detail_target(control, work.detail, target);
-            if (work.root) {
+            if (control->job.spec.move) {
                 std::scoped_lock lock(mutex);
-                control->job.effective_target = target;
+                control->copied_files.push_back({work.source, target, work.metadata});
             }
-        }
-        if (control->job.spec.move) {
-            std::scoped_lock lock(mutex);
-            control->copied_files.push_back({work, target});
+        } catch (const Paused&) {
+            temporary.active = false; // 暂停保留专属临时路径；取消/退出另行最佳努力清理。
+            throw;
         }
     }
 
     void finalize(const std::shared_ptr<Control>& control) {
         if (!control->directories.empty()) {
             auto target_endpoint = resolve_endpoint(control, control->job.effective_target);
-            for (auto iterator = control->directories.rbegin();
-                 iterator != control->directories.rend();
-                 ++iterator) {
-                checkpoint(control, iterator->detail);
+            while (control->permissions_done < control->directories.size()) {
+                const auto& directory =
+                    control
+                        ->directories[control->directories.size() - 1 - control->permissions_done];
+                checkpoint(control, directory.detail);
                 restore_permissions_best_effort(
-                    *target_endpoint, iterator->target, iterator->permissions);
-                set_detail_state(control, iterator->detail, TransferState::Completed);
+                    *target_endpoint, directory.target, directory.permissions);
+                set_detail_state(control, directory.detail, TransferState::Completed);
+                ++control->permissions_done;
             }
         }
         if (control->job.spec.move && !control->job.skipped) {
             // 先验证全部源文件仍是复制时的版本，再逐文件删除。绝不能递归删除
             // 整棵源树：扫描后新增的文件不在任务清单中，必须原样保留。
-            for (const auto& copied : control->copied_files) {
+            while (control->verified_files < control->copied_files.size()) {
+                const auto& copied = control->copied_files[control->verified_files];
                 checkpoint(control);
                 std::array<std::uint8_t, 32> target_hash;
                 {
@@ -1047,39 +1188,42 @@ public:
                             checkpoint(control);
                         });
                 }
-                auto endpoint = resolve_endpoint(control, copied.work.source);
-                const auto before = endpoint->stat(copied.work.source);
+                auto endpoint = resolve_endpoint(control, copied.source);
+                const auto before = endpoint->stat(copied.source);
                 const auto source_hash =
-                    digest(*endpoint, copied.work.source, kMinBufferBytes, [this, &control] {
+                    digest(*endpoint, copied.source, kMinBufferBytes, [this, &control] {
                         checkpoint(control);
                     });
-                const auto after = endpoint->stat(copied.work.source);
-                if (before.kind != FileKind::Regular || before.size != copied.work.metadata.size ||
-                    before.modified != copied.work.metadata.modified || before.size != after.size ||
+                const auto after = endpoint->stat(copied.source);
+                if (before.kind != FileKind::Regular || before.size != copied.metadata.size ||
+                    before.modified != copied.metadata.modified || before.size != after.size ||
                     before.modified != after.modified || source_hash != target_hash)
                     throw std::runtime_error(
                         "Source changed during move; source files were preserved");
+                ++control->verified_files;
             }
-            for (const auto& copied : control->copied_files) {
+            while (control->removed_files < control->copied_files.size()) {
+                const auto& copied = control->copied_files[control->removed_files];
                 checkpoint(control);
-                auto endpoint = resolve_endpoint(control, copied.work.source);
-                const auto current = endpoint->stat(copied.work.source);
-                if (current.kind != FileKind::Regular ||
-                    current.size != copied.work.metadata.size ||
-                    current.modified != copied.work.metadata.modified)
+                auto endpoint = resolve_endpoint(control, copied.source);
+                const auto current = endpoint->stat(copied.source);
+                if (current.kind != FileKind::Regular || current.size != copied.metadata.size ||
+                    current.modified != copied.metadata.modified)
                     throw std::runtime_error(
                         "Source changed before removal; remaining source files were preserved");
-                endpoint->remove(copied.work.source, false);
+                endpoint->remove(copied.source, false);
+                ++control->removed_files;
             }
-            for (auto iterator = control->directories.rbegin();
-                 iterator != control->directories.rend();
-                 ++iterator) {
+            while (control->removed_directories < control->directories.size()) {
+                const auto& directory = control->directories[control->directories.size() - 1 -
+                                                             control->removed_directories];
                 checkpoint(control);
-                auto endpoint = resolve_endpoint(control, iterator->source);
-                if (!endpoint->list(iterator->source).empty())
+                auto endpoint = resolve_endpoint(control, directory.source);
+                if (!endpoint->list(directory.source).empty())
                     throw std::runtime_error(
                         "Source directory gained new entries; remaining content was preserved");
-                endpoint->remove(iterator->source, false);
+                endpoint->remove(directory.source, false);
+                ++control->removed_directories;
             }
         }
     }
@@ -1089,7 +1233,9 @@ public:
             control->fatal_error = std::move(error);
             control->job.error = control->fatal_error;
             control->cancellation_flag->store(true, std::memory_order_release);
+            cancel_acquisitions_locked(control);
             for (const auto& work : control->ready_files) {
+                queue_temporary_cleanup_locked(work);
                 set_detail_state_locked(
                     control, work.detail, TransferState::Failed, control->fatal_error);
             }
@@ -1117,6 +1263,10 @@ public:
             (void)set_state_locked(control, TransferState::Failed);
             return;
         }
+        if (control->pause_requested) {
+            (void)set_state_locked(control, TransferState::Paused);
+            return;
+        }
         if (control->discovery_complete && control->finalization_complete) {
             control->job.buffer_bytes =
                 configured_buffer_size == kAdaptiveBufferBytes
@@ -1141,8 +1291,9 @@ public:
                         if (found == controls.end())
                             return false;
                         const auto& item = *found->second;
-                        return !terminal_state(item.job.state) && !item.discovery_started &&
-                               !item.pause_requested && !item.cancel_requested;
+                        return !terminal_state(item.job.state) && !item.discovery_complete &&
+                               !item.discovery_active && !item.pause_requested &&
+                               !item.cancel_requested && item.fatal_error.empty();
                     });
                 });
                 if (stopping)
@@ -1152,8 +1303,9 @@ public:
                     if (found == controls.end())
                         continue;
                     auto candidate = found->second;
-                    if (terminal_state(candidate->job.state) || candidate->discovery_started ||
-                        candidate->pause_requested || candidate->cancel_requested) {
+                    if (terminal_state(candidate->job.state) || candidate->discovery_complete ||
+                        candidate->discovery_active || candidate->pause_requested ||
+                        candidate->cancel_requested || !candidate->fatal_error.empty()) {
                         continue;
                     }
                     control = std::move(candidate);
@@ -1165,8 +1317,11 @@ public:
             }
             dispatch_notifications();
 
+            bool paused{};
             try {
                 discover(control);
+            } catch (const Paused&) {
+                paused = true;
             } catch (const Cancelled&) {
             } catch (const Stopped&) {
             } catch (const Aborted&) {
@@ -1180,8 +1335,10 @@ public:
             {
                 std::scoped_lock lock(mutex);
                 control->discovery_active = false;
-                control->discovery_complete = true;
-                control->job.discovery_complete = true;
+                control->discovery_complete = !paused;
+                control->job.discovery_complete = !paused;
+                if (!paused)
+                    control->discovery_stack.clear();
                 if (control->root_skipped && control->ready_files.empty()) {
                     control->finalization_complete = true;
                 }
@@ -1198,6 +1355,51 @@ public:
         Finalize
     };
 
+    void queue_temporary_cleanup_locked(const FileWork& file) {
+        // 清理不是任务正确性的前提，大量取消不能使尽力清理队列无限增长。
+        if (file.prepared && file.staged && file.write_started &&
+            temporary_cleanup.size() < kMaximumReadyItems)
+            temporary_cleanup.push_back(file.write_target);
+    }
+
+    void cleanup_temporary(const FileUri& uri) noexcept {
+        try {
+            if (cleanup_resolver) {
+                auto endpoint = cleanup_resolver(uri);
+                if (endpoint && endpoint->accepts(uri) && endpoint->available())
+                    endpoint->remove(uri, false);
+                return;
+            }
+            // 不能因清理已取消任务而重新打开SSH或弹认证；没有可借用端点便安全跳过。
+            if (uri.is_sftp())
+                return;
+            auto cancelled = std::make_shared<std::atomic_bool>(false);
+            {
+                std::scoped_lock lock(mutex);
+                std::erase_if(cleanup_cancellations, [](const auto& item) {
+                    return item.expired();
+                });
+                cleanup_cancellations.push_back(cancelled);
+                cancelled->store(stopping, std::memory_order_release);
+            }
+            // 本地resolver保留取消预算；remove自身仍遵循端点I/O约定，不承诺协议
+            // 操作严格在一秒内结束。远程清理只走上面的既有端点工厂，绝不在此建连。
+            std::jthread deadline([cancelled](std::stop_token stop) {
+                std::mutex timer_mutex;
+                std::condition_variable_any timer_changed;
+                std::unique_lock timer_lock(timer_mutex);
+                timer_changed.wait_for(timer_lock, stop, std::chrono::seconds(1), [] {
+                    return false;
+                });
+                if (!stop.stop_requested())
+                    cancelled->store(true, std::memory_order_release);
+            });
+            auto endpoint = resolver(uri, cancelled);
+            if (endpoint && endpoint->accepts(uri) && endpoint->available())
+                endpoint->remove(uri, false);
+        } catch (...) {}
+    }
+
     bool can_start_file_locked(const FileWork& file) const {
         if (!file.source.is_sftp() || !file.target.is_sftp() ||
             file.source.authority() != file.target.authority()) {
@@ -1208,6 +1410,8 @@ public:
     }
 
     bool has_worker_work_locked() const {
+        if (!temporary_cleanup.empty())
+            return true;
         if (stopping)
             return true;
         for (const auto id : job_order) {
@@ -1290,15 +1494,25 @@ public:
             std::shared_ptr<Control> control;
             FileWork file;
             WorkKind kind{WorkKind::None};
+            std::optional<FileUri> cleanup;
             {
                 std::unique_lock lock(mutex);
                 changed.wait(lock, [this] {
                     return has_worker_work_locked();
                 });
-                if (stopping)
-                    return;
-                if (!select_work_locked(control, file, kind))
-                    continue;
+                if (!temporary_cleanup.empty()) {
+                    cleanup = std::move(temporary_cleanup.front());
+                    temporary_cleanup.pop_front();
+                } else {
+                    if (stopping)
+                        return;
+                    if (!select_work_locked(control, file, kind))
+                        continue;
+                }
+            }
+            if (cleanup) {
+                cleanup_temporary(*cleanup);
+                continue;
             }
             changed.notify_all();
             dispatch_notifications();
@@ -1306,6 +1520,7 @@ public:
             std::string failure;
             bool cancelled{};
             bool stopped{};
+            bool paused{};
             try {
                 if (kind == WorkKind::File) {
                     core::PerfScope timing("transfer_file_work");
@@ -1325,6 +1540,8 @@ public:
                 } else {
                     finalize(control);
                 }
+            } catch (const Paused&) {
+                paused = true;
             } catch (const Cancelled&) {
                 cancelled = true;
             } catch (const Stopped&) {
@@ -1348,7 +1565,21 @@ public:
                             active_same_server_copies.erase(found);
                         }
                     }
-                    if (failure.empty() && !cancelled && !stopped && control->fatal_error.empty()) {
+                    const bool requeue = paused && !control->cancel_requested && !stopping &&
+                                         control->fatal_error.empty();
+                    if (!requeue &&
+                        (cancelled || stopped || paused || !failure.empty() ||
+                         control->cancel_requested || stopping || !control->fatal_error.empty()))
+                        queue_temporary_cleanup_locked(file);
+                    if (requeue) {
+                        file.resumed = true;
+                        set_detail_state_locked(control,
+                                                file.detail,
+                                                control->pause_requested ? TransferState::Paused
+                                                                         : TransferState::Queued);
+                        control->ready_files.push_front(std::move(file));
+                    } else if (failure.empty() && !cancelled && !stopped && !paused &&
+                               control->fatal_error.empty()) {
                         set_detail_state_locked(control, file.detail, TransferState::Completed);
                     } else if (cancelled || control->cancel_requested) {
                         set_detail_state_locked(control, file.detail, TransferState::Cancelled);
@@ -1360,7 +1591,12 @@ public:
                     }
                 } else {
                     control->finalization_active = false;
-                    if (failure.empty() && !cancelled && !stopped && control->fatal_error.empty()) {
+                    if (paused)
+                        // 已删除源不再重验；暂停后必须重验每个尚未删除的源/目标，
+                        // 防止暂停期间同大小/时间的内容变化复用先前的散列确认。
+                        control->verified_files = control->removed_files;
+                    if (failure.empty() && !cancelled && !stopped && !paused &&
+                        control->fatal_error.empty()) {
                         control->finalization_complete = true;
                     }
                 }
@@ -1396,12 +1632,18 @@ public:
             {
                 std::scoped_lock lock(mutex);
                 stopping = true;
+                for (const auto& weak : cleanup_cancellations)
+                    if (const auto cancelled = weak.lock())
+                        cancelled->store(true, std::memory_order_release);
                 for (auto& [id, control] : controls) {
                     (void)id;
                     if (terminal_state(control->job.state))
                         continue;
                     control->pause_requested = true;
+                    for (const auto& file : control->ready_files)
+                        queue_temporary_cleanup_locked(file);
                     control->cancellation_flag->store(true, std::memory_order_release);
+                    cancel_acquisitions_locked(control);
                     (void)set_state_locked(control, TransferState::Paused);
                 }
             }
@@ -1427,6 +1669,7 @@ public:
     }
 
     CancellableEndpointResolver resolver;
+    CleanupEndpointResolver cleanup_resolver;
     std::size_t concurrency_limit;
     std::size_t configured_buffer_size;
     mutable std::mutex mutex;
@@ -1435,6 +1678,8 @@ public:
     std::once_flag stop_once;
     std::size_t active_file_workers{};
     std::unordered_map<std::string, std::size_t> active_same_server_copies;
+    std::deque<FileUri> temporary_cleanup;
+    std::vector<std::weak_ptr<std::atomic_bool>> cleanup_cancellations;
     TransferId next_id{1};
     std::unordered_map<TransferId, std::shared_ptr<Control>> controls;
     std::vector<TransferId> job_order;
@@ -1451,19 +1696,23 @@ public:
 
 TransferManager::TransferManager(EndpointResolver resolver,
                                  const std::size_t concurrency,
-                                 const std::size_t buffer_bytes)
+                                 const std::size_t buffer_bytes,
+                                 CleanupEndpointResolver cleanup_resolver)
     : TransferManager(
           [resolver = std::move(resolver)](const FileUri& uri,
                                            std::shared_ptr<const std::atomic_bool>) {
               return resolver(uri);
           },
           concurrency,
-          buffer_bytes) {}
+          buffer_bytes,
+          std::move(cleanup_resolver)) {}
 
 TransferManager::TransferManager(CancellableEndpointResolver resolver,
                                  const std::size_t concurrency,
-                                 const std::size_t buffer_bytes)
-    : impl_(std::make_unique<Impl>(std::move(resolver), concurrency, buffer_bytes)) {}
+                                 const std::size_t buffer_bytes,
+                                 CleanupEndpointResolver cleanup_resolver)
+    : impl_(std::make_unique<Impl>(
+          std::move(resolver), concurrency, buffer_bytes, std::move(cleanup_resolver))) {}
 
 TransferManager::~TransferManager() = default;
 
@@ -1543,6 +1792,7 @@ void TransferManager::pause(const TransferId id) {
         if (terminal_state(control->job.state))
             return;
         control->pause_requested = true;
+        Impl::cancel_acquisitions_locked(control);
         (void)impl_->set_state_locked(control, TransferState::Paused);
     }
     impl_->changed.notify_all();
@@ -1589,7 +1839,9 @@ void TransferManager::cancel(const TransferId id) {
             return;
         control->cancel_requested = true;
         control->cancellation_flag->store(true, std::memory_order_release);
+        Impl::cancel_acquisitions_locked(control);
         for (const auto& work : control->ready_files) {
+            impl_->queue_temporary_cleanup_locked(work);
             impl_->set_detail_state_locked(control, work.detail, TransferState::Cancelled);
         }
         control->ready_files.clear();

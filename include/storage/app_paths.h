@@ -43,6 +43,9 @@ public:
     [[nodiscard]] std::filesystem::path vault_database() const {
         return data_dir_ / L"vault.db";
     }
+    [[nodiscard]] std::filesystem::path terminal_history_database() const {
+        return data_dir_ / L"terminal_history.db";
+    }
     [[nodiscard]] std::filesystem::path known_hosts() const {
         return data_dir_ / L"known_hosts";
     }

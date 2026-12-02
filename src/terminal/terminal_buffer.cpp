@@ -84,6 +84,8 @@ struct TerminalBuffer::Impl {
         Csi,
         Osc,
         OscEscape,
+        String,
+        StringEscape,
         DiscardCsi,
         DiscardOsc,
         DiscardOscEscape,
@@ -196,6 +198,9 @@ struct TerminalBuffer::Impl {
     }
 
     void PutCodepoint(char32_t codepoint) {
+        if (state_tracking_only) {
+            return;
+        }
         if (codepoint < 0x20 || codepoint == 0x7F) {
             return;
         }
@@ -249,7 +254,9 @@ struct TerminalBuffer::Impl {
             utf8_value = 0;
             utf8_minimum = 0;
             PutCodepoint(U'\uFFFD');
-            ProcessGroundByte(byte);
+            // A new lead byte starts the next character, rather than becoming
+            // a Latin-1 codepoint. Recursion is bounded to one retry (remaining=0).
+            ProcessUtf8Byte(byte);
             return;
         }
         if (byte < 0x80) {
@@ -272,6 +279,9 @@ struct TerminalBuffer::Impl {
     }
 
     void ProcessGroundByte(unsigned char byte) {
+        if (state_tracking_only && byte != 0x1B) {
+            return;
+        }
         switch (byte) {
         case 0x1B:
             parse_state = ParseState::Escape;
@@ -314,19 +324,17 @@ struct TerminalBuffer::Impl {
             control.clear();
             parse_state = ParseState::Osc;
             break;
-        case '(':
-        case ')':
-        case '*':
-        case '+':
-        case '-':
-        case '.':
-        case '/':
-        case '%':
-            // UTF-8 mode does not use the legacy G0-G3/character-set
-            // designation, but the complete ESC sequence must still be
-            // consumed. Treating its final byte (usually 'B') as text
-            // produces one stray line per ncurses row refresh.
-            parse_state = ParseState::EscapeIntermediate;
+        case 'P': // DCS
+        case 'X': // SOS
+        case '^': // PM
+        case '_': // APC
+            // Unsupported string controls stay pending until ST or cancellation.
+            // Their body is never buffered, interpreted as nested controls or drawn.
+            control.clear();
+            parse_state = ParseState::String;
+            break;
+        case 0x1B:
+            parse_state = ParseState::Escape;
             break;
         case '7':
             saved_cursor = ActiveCursor();
@@ -339,6 +347,10 @@ struct TerminalBuffer::Impl {
             Reset();
             break;
         default:
+            // Every ECMA-48 intermediate (not just G0-G3 designation) keeps
+            // ESC pending until its final byte. Never draw that final as text.
+            if (byte >= 0x20 && byte <= 0x2F)
+                parse_state = ParseState::EscapeIntermediate;
             break;
         }
     }
@@ -357,6 +369,12 @@ struct TerminalBuffer::Impl {
     }
 
     void ProcessCsiByte(unsigned char byte) {
+        if (byte == 0x1B) {
+            // ESC restarts parsing even when the previous CSI reached its cap.
+            control.clear();
+            parse_state = ParseState::Escape;
+            return;
+        }
         if (byte >= 0x40 && byte <= 0x7E) {
             HandleCsi(static_cast<char>(byte), control);
             control.clear();
@@ -370,9 +388,6 @@ struct TerminalBuffer::Impl {
         }
         if (byte >= 0x20 && byte <= 0x3F) {
             control.push_back(static_cast<char>(byte));
-        } else if (byte == 0x1B) {
-            control.clear();
-            parse_state = ParseState::Escape;
         }
     }
 
@@ -404,6 +419,14 @@ struct TerminalBuffer::Impl {
             HandleOsc(control);
             control.clear();
             parse_state = ParseState::Ground;
+        } else if (byte == 0x1B) {
+            // Keep the newest ESC pending so ESC ESC \\ still ends at the final ST.
+            if (control.size() >= kMaximumControlSequenceBytes) {
+                control.clear();
+                parse_state = ParseState::DiscardOscEscape;
+            } else {
+                control.push_back('\x1B');
+            }
         } else {
             if (control.size() + 2 >= kMaximumControlSequenceBytes) {
                 control.clear();
@@ -425,19 +448,51 @@ struct TerminalBuffer::Impl {
     }
 
     void ProcessDiscardOscEscapeByte(unsigned char byte) {
-        parse_state = byte == '\\' ? ParseState::Ground : ParseState::DiscardOsc;
+        if (byte == '\\' || byte == 0x07) {
+            parse_state = ParseState::Ground;
+        } else if (byte != 0x1B) {
+            parse_state = ParseState::DiscardOsc;
+        }
+    }
+
+    void ProcessStringByte(unsigned char byte) {
+        if (byte == 0x1B) {
+            parse_state = ParseState::StringEscape;
+        }
+    }
+
+    void ProcessStringEscapeByte(unsigned char byte) {
+        if (byte == '\\') {
+            parse_state = ParseState::Ground;
+        } else if (byte != 0x1B) {
+            parse_state = ParseState::String;
+        }
     }
 
     void Feed(std::string_view bytes) {
         for (const unsigned char byte : bytes) {
-            if (parse_state == ParseState::Ground) {
-                if (state_tracking_only) {
-                    if (byte == 0x1B) {
-                        parse_state = ParseState::Escape;
-                        control.clear();
-                    }
+            if (parse_state != ParseState::Ground && (byte == 0x18 || byte == 0x1A)) {
+                // CAN/SUB cancels even oversized or split string controls without events.
+                control.clear();
+                parse_state = ParseState::Ground;
+                continue;
+            }
+            if (parse_state != ParseState::Ground) {
+                // Like libvterm, NUL/DEL never terminate a pending sequence,
+                // including an ESC waiting for the second byte of ST.
+                if (byte == 0 || byte == 0x7F)
+                    continue;
+                if ((parse_state == ParseState::Escape ||
+                     parse_state == ParseState::EscapeIntermediate) &&
+                    byte < 0x20 && byte != 0x1B) {
+                    // Execute ordinary C0 actions without consuming the ESC final.
+                    ProcessGroundByte(byte);
                     continue;
                 }
+            }
+            if (parse_state == ParseState::Ground) {
+                // Reuse the existing incremental UTF-8 decoder in state-only mode;
+                // PutCodepoint/ProcessGroundByte do not update its dummy screen.
                 ProcessUtf8Byte(byte);
                 continue;
             }
@@ -464,6 +519,12 @@ struct TerminalBuffer::Impl {
                 break;
             case ParseState::OscEscape:
                 ProcessOscEscapeByte(byte);
+                break;
+            case ParseState::String:
+                ProcessStringByte(byte);
+                break;
+            case ParseState::StringEscape:
+                ProcessStringEscapeByte(byte);
                 break;
             case ParseState::DiscardCsi:
                 ProcessDiscardCsiByte(byte);
@@ -893,6 +954,9 @@ MouseMode TerminalBuffer::mouse_mode() const noexcept {
 }
 bool TerminalBuffer::sgr_mouse_encoding_enabled() const noexcept {
     return impl_->sgr_mouse;
+}
+bool TerminalBuffer::control_sequence_incomplete() const noexcept {
+    return impl_->parse_state != Impl::ParseState::Ground || impl_->utf8_remaining != 0;
 }
 
 } // namespace SLink::terminal

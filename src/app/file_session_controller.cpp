@@ -294,6 +294,54 @@ Status ExceptionStatus() noexcept {
     }
 }
 
+// 建连等待不依赖UI完成回调。异常保留预先准备的失败Status，不在清理路径分配正文。
+struct DedicatedOpenState {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool complete{};
+    Status status{ErrorCode::io_error, L"独立 SFTP 连接未完成。"};
+    Status Wait() {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [this] {
+            return complete;
+        });
+        return std::move(status);
+    }
+};
+
+struct DedicatedOpenSignal {
+    std::shared_ptr<DedicatedOpenState> state;
+    explicit DedicatedOpenSignal(std::shared_ptr<DedicatedOpenState> value)
+        : state(std::move(value)) {}
+    ~DedicatedOpenSignal() {
+        {
+            std::scoped_lock lock(state->mutex);
+            state->complete = true;
+        }
+        state->changed.notify_all();
+    }
+};
+
+std::shared_ptr<DedicatedOpenState> StartDedicatedOpen(ssh::NetworkReactor& reactor,
+                                                       ssh::ReactorTask operation) {
+    auto opened = std::make_shared<DedicatedOpenState>();
+    auto signal = std::make_shared<DedicatedOpenSignal>(opened);
+    (void)reactor.submit([opened, signal = std::move(signal), operation = std::move(operation)](
+                             const ssh::CancellationToken& cancellation) {
+        // 屏障归任务闭包所有：正常、异常及排队后取消未执行，均能释放等待者。
+        (void)signal;
+        try {
+            auto status = operation(cancellation);
+            std::scoped_lock lock(opened->mutex);
+            opened->status = std::move(status);
+        } catch (...) {
+            OutputDebugStringW(L"SLink: dedicated SFTP open failed unexpectedly.\n");
+        }
+        return Status::ok();
+    });
+    return opened;
+}
+
 } // namespace
 
 // 每台服务器独占 Reactor，同服务器的浏览/编辑串行，不同服务器不会相互阻塞。mutex 只保护跨线程
@@ -306,7 +354,9 @@ struct FileSessionController::Impl {
     };
 
     struct SessionRecord final {
-        explicit SessionRecord(storage::ServerProfile value) : profile(std::move(value)) {}
+        explicit SessionRecord(storage::ServerProfile value,
+                               std::shared_ptr<terminal::CachedPathCompletion> cache = {})
+            : profile(std::move(value)), path_cache(std::move(cache)) {}
 
         mutable std::mutex mutex;
         storage::ServerProfile profile;
@@ -324,6 +374,10 @@ struct FileSessionController::Impl {
         std::shared_ptr<ssh::ReactorEndpoint> endpoint;
         std::optional<ssh::HostKeyInfo> host_key;
         std::string initial_directory;
+        std::shared_ptr<terminal::CachedPathCompletion> path_cache;
+        terminal::HistoryContext path_identity;
+        std::uint64_t path_generation{};
+        bool path_cache_revoked{};
     };
 
     struct ControlState final {
@@ -333,6 +387,7 @@ struct FileSessionController::Impl {
         std::vector<std::shared_ptr<ssh::NetworkReactor>> reactors;
         std::shared_ptr<ssh::IUiDispatcher> dispatcher;
         std::unordered_map<std::string, std::shared_ptr<SessionRecord>> sessions;
+        std::shared_ptr<terminal::CachedPathCompletion> path_cache;
     };
 
     struct ListPayload final {
@@ -370,7 +425,9 @@ struct FileSessionController::Impl {
     bool keepalive_stopping{};
     std::thread keepalive_worker;
 
-    Impl(std::shared_ptr<ssh::IUiDispatcher> dispatcher, std::filesystem::path known_hosts_path)
+    Impl(std::shared_ptr<ssh::IUiDispatcher> dispatcher,
+         std::filesystem::path known_hosts_path,
+         std::shared_ptr<terminal::CachedPathCompletion> path_cache)
         : known_hosts(std::move(known_hosts_path)) {
         if (!dispatcher) {
             throw std::invalid_argument("FileSessionController requires a UI dispatcher");
@@ -380,6 +437,7 @@ struct FileSessionController::Impl {
         }
         state = std::make_shared<ControlState>();
         state->dispatcher = std::move(dispatcher);
+        state->path_cache = std::move(path_cache);
         keepalive_worker = std::thread([this] {
             KeepaliveLoop();
         });
@@ -443,6 +501,14 @@ struct FileSessionController::Impl {
         } catch (...) {}
     }
 
+    // 调用方持有 record->mutex；缓存从不反向调用会话，锁序固定为 record -> cache。
+    static void EndPathCacheSession(SessionRecord& record) noexcept {
+        if (record.path_cache && record.path_generation) {
+            record.path_cache->EndSession(record.path_identity, record.path_generation);
+            record.path_generation = 0;
+        }
+    }
+
     static void ReleaseRecordOnReactor(const std::shared_ptr<SessionRecord>& record,
                                        ssh::NetworkReactor& owner,
                                        const ssh::CancellationToken& cancellation) noexcept {
@@ -451,6 +517,7 @@ struct FileSessionController::Impl {
         {
             std::scoped_lock lock(record->mutex);
             record->phase = Phase::closing;
+            EndPathCacheSession(*record);
             endpoint = std::move(record->endpoint);
             session = std::move(record->session);
             record->host_key.reset();
@@ -642,49 +709,28 @@ struct FileSessionController::Impl {
         auto authentication_state =
             std::make_shared<FileSessionAuthentication>(std::move(authentication));
 
-        struct OpenState final {
-            std::mutex mutex;
-            std::condition_variable changed;
-            bool complete{};
-            Status status{ErrorCode::io_error, L"独立 SFTP 连接未完成。"};
-        };
-        auto opened = std::make_shared<OpenState>();
+        std::shared_ptr<DedicatedOpenState> opened;
         try {
-            const auto task =
-                dedicated_reactor->submit([record,
-                                           dedicated_reactor,
-                                           authentication_state,
-                                           known_hosts = known_hosts,
-                                           host_key_policy,
-                                           opened](const ssh::CancellationToken& cancellation) {
-                    Status status = RunOpen(record,
-                                            dedicated_reactor,
-                                            cancellation,
-                                            known_hosts,
-                                            host_key_policy,
-                                            authentication_state);
-                    {
-                        std::scoped_lock lock(opened->mutex);
-                        opened->status = status;
-                        opened->complete = true;
-                    }
-                    opened->changed.notify_all();
-                    return status;
-                });
-            (void)task;
+            opened =
+                StartDedicatedOpen(*dedicated_reactor,
+                                   [record,
+                                    dedicated_reactor,
+                                    authentication_state,
+                                    known_hosts = known_hosts,
+                                    host_key_policy](const ssh::CancellationToken& cancellation) {
+                                       return RunOpen(record,
+                                                      dedicated_reactor,
+                                                      cancellation,
+                                                      known_hosts,
+                                                      host_key_policy,
+                                                      authentication_state);
+                                   });
         } catch (const std::exception&) {
             dedicated_reactor->shutdown();
             return Status{ErrorCode::io_error, L"无法调度独立 SFTP 连接任务。"};
         }
 
-        Status status;
-        {
-            std::unique_lock lock(opened->mutex);
-            opened->changed.wait(lock, [&opened] {
-                return opened->complete;
-            });
-            status = std::move(opened->status);
-        }
+        Status status = opened->Wait();
         if (!status) {
             auto cleanup = std::make_shared<DedicatedOwner>();
             cleanup->reactor = dedicated_reactor;
@@ -736,6 +782,7 @@ struct FileSessionController::Impl {
             }
             record->close_requested = true;
             record->phase = Phase::closing;
+            EndPathCacheSession(*record);
             record->consumers = 0;
             state->sessions.erase(found);
             release = true;
@@ -899,6 +946,8 @@ struct FileSessionController::Impl {
                 record->consumers = 0;
                 release = record->session != nullptr || record->endpoint != nullptr;
             }
+            if (release)
+                EndPathCacheSession(*record);
         }
 
         if (release) {
@@ -1007,11 +1056,13 @@ struct FileSessionController::Impl {
         }
         auto sftp_adapter = std::move(adapter).value();
         std::string initial_directory;
+        std::string verified_home;
         try {
             const std::string home = sftp_adapter->realpath(".");
             if (home.empty()) {
                 return {ErrorCode::io_error, L"SFTP 服务器没有返回有效的用户主目录。"};
             }
+            verified_home = home;
             if (!record->profile.initial_directory.empty()) {
                 const std::string requested =
                     ResolveConfiguredInitialPath(home, record->profile.initial_directory);
@@ -1069,6 +1120,20 @@ struct FileSessionController::Impl {
             record->session = session;
             record->endpoint = std::move(endpoint);
             record->initial_directory = std::move(initial_directory);
+            if (record->path_cache && !record->close_requested && !record->path_cache_revoked) {
+                try {
+                    // 与终端历史使用同一已校验身份；不把名称、分组或浏览器 cwd 当身份。
+                    record->path_identity = {record->profile.id,
+                                             record->profile.host + ":" +
+                                                 std::to_string(record->profile.port) + "/" +
+                                                 inspected.value().algorithm + "/" +
+                                                 inspected.value().sha256_fingerprint,
+                                             record->profile.username,
+                                             "client-posix"};
+                    record->path_generation = record->path_cache->BeginSession(
+                        record->path_identity, std::move(verified_home));
+                } catch (...) {} // 可选缓存失败不能中断文件连接。
+            }
         }
         session_guard.release();
         return Status::ok();
@@ -1132,7 +1197,7 @@ struct FileSessionController::Impl {
             if (found != state->sessions.end()) {
                 record = found->second;
                 std::scoped_lock record_lock(record->mutex);
-                if (record->profile != profile) {
+                if (!storage::SameConnectionParameters(record->profile, profile)) {
                     profile_conflict = true;
                 } else if (record->phase == Phase::ready && record->endpoint) {
                     ++record->consumers;
@@ -1148,7 +1213,7 @@ struct FileSessionController::Impl {
                     profile_conflict = true;
                 }
             } else {
-                record = std::make_shared<SessionRecord>(std::move(profile));
+                record = std::make_shared<SessionRecord>(std::move(profile), state->path_cache);
                 record->reactor = std::make_shared<ssh::NetworkReactor>(state->dispatcher);
                 state->reactors.push_back(record->reactor);
                 record->completions.push_back(std::move(completion));
@@ -1260,6 +1325,7 @@ struct FileSessionController::Impl {
             }
             if (record->consumers == 0) {
                 record->close_requested = true;
+                EndPathCacheSession(*record);
                 record->completions.clear();
                 connect_task = record->connect_task;
                 state->sessions.erase(found);
@@ -1292,6 +1358,7 @@ struct FileSessionController::Impl {
                 std::scoped_lock record_lock(record->mutex);
                 record->close_requested = true;
                 record->phase = Phase::closing;
+                EndPathCacheSession(*record);
                 record->consumers = 0;
                 record->completions.clear();
                 connect_task = record->connect_task;
@@ -1302,6 +1369,22 @@ struct FileSessionController::Impl {
         }
         connect_task.cancel();
         QueueRelease(record->reactor, record);
+    }
+
+    void InvalidateCompletionCache(std::string_view server_id) noexcept {
+        try {
+            // 不分配临时 key，撤销不应因为低内存而跳过尚在认证的连接记录。
+            std::scoped_lock state_lock(state->mutex);
+            const auto found =
+                std::find_if(state->sessions.begin(), state->sessions.end(), [&](const auto& item) {
+                    return item.first == server_id;
+                });
+            if (found == state->sessions.end())
+                return;
+            std::scoped_lock record_lock(found->second->mutex);
+            found->second->path_cache_revoked = true;
+            EndPathCacheSession(*found->second);
+        } catch (...) {}
     }
 
     std::shared_ptr<ssh::ReactorEndpoint> EndpointFor(const transfer::FileUri& uri) const {
@@ -1404,7 +1487,7 @@ struct FileSessionController::Impl {
                         return ExceptionStatus();
                     }
                 },
-                [weak_state, completion, directory, payload](
+                [weak_state, record, completion, directory, payload](
                     ssh::ReactorTaskResult result) mutable {
                     const auto state = weak_state.lock();
                     if (!state) {
@@ -1422,6 +1505,33 @@ struct FileSessionController::Impl {
                         if (state->shutting_down) {
                             return;
                         }
+                    }
+                    // 只缓存实际成功、未取消且仍属于当前浏览连接的目录枚举。
+                    // 从不为了补全再发 list/stat；代次会拒绝关闭后才到达的结果。
+                    if (list_result.status) {
+                        try {
+                            terminal::HistoryContext identity;
+                            std::uint64_t generation{};
+                            std::shared_ptr<terminal::CachedPathCompletion> cache;
+                            {
+                                std::scoped_lock state_lock(state->mutex);
+                                const auto found = state->sessions.find(record->profile.id);
+                                if (found != state->sessions.end() && found->second == record) {
+                                    std::scoped_lock record_lock(record->mutex);
+                                    if (!record->close_requested && !record->path_cache_revoked &&
+                                        record->phase == Phase::ready) {
+                                        identity = record->path_identity;
+                                        generation = record->path_generation;
+                                        cache = record->path_cache;
+                                    }
+                                }
+                            }
+                            if (cache)
+                                cache->StoreDirectory(identity,
+                                                      generation,
+                                                      list_result.directory,
+                                                      list_result.entries);
+                        } catch (...) {}
                     }
                     try {
                         completion(std::move(list_result));
@@ -1474,6 +1584,7 @@ struct FileSessionController::Impl {
                 {
                     std::scoped_lock record_lock(record->mutex);
                     record->close_requested = true;
+                    EndPathCacheSession(*record);
                     record->consumers = 0;
                     record->completions.clear();
                     connect_tasks.push_back(record->connect_task);
@@ -1506,8 +1617,10 @@ struct FileSessionController::Impl {
 };
 
 FileSessionController::FileSessionController(std::shared_ptr<ssh::IUiDispatcher> ui_dispatcher,
-                                             std::filesystem::path known_hosts)
-    : impl_(std::make_unique<Impl>(std::move(ui_dispatcher), std::move(known_hosts))) {}
+                                             std::filesystem::path known_hosts,
+                                             std::shared_ptr<terminal::CachedPathCompletion> cache)
+    : impl_(std::make_unique<Impl>(
+          std::move(ui_dispatcher), std::move(known_hosts), std::move(cache))) {}
 
 FileSessionController::~FileSessionController() = default;
 
@@ -1525,6 +1638,10 @@ void FileSessionController::Close(std::string_view server_id) {
 
 void FileSessionController::Invalidate(std::string_view server_id) {
     impl_->Invalidate(server_id);
+}
+
+void FileSessionController::InvalidateCompletionCache(std::string_view server_id) noexcept {
+    impl_->InvalidateCompletionCache(server_id);
 }
 
 std::shared_ptr<ssh::ReactorEndpoint>
