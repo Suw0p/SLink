@@ -20,6 +20,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "ssh/async_dns.hpp"
 #include "ssh/libssh2_extensions.h"
 #include <fstream>
 #include <libssh2.h>
@@ -999,26 +1000,15 @@ Result<SOCKET> connect_socket(const SessionConfig& config) {
     if (winsock_runtime().result() != 0) {
         return Status{ErrorCode::network_error, L"WSAStartup failed."};
     }
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    addrinfo* addresses = nullptr;
-    const auto service = std::to_string(config.port);
-    const auto lookup = getaddrinfo(config.host.c_str(), service.c_str(), &hints, &addresses);
-    if (lookup != 0) {
-        return Status{ErrorCode::network_error, L"Cannot resolve SSH host."};
-    }
-    struct AddressGuard {
-        addrinfo* value;
-        ~AddressGuard() {
-            freeaddrinfo(value);
-        }
-    } guard{addresses};
-
-    for (auto* address = addresses; address != nullptr; address = address->ai_next) {
-        const auto candidate =
-            socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+    // DNS 和全部 IPv4/IPv6 候选共用建连预算，不能每个地址重新等待一个超时。
+    const auto deadline = std::chrono::steady_clock::now() + config.connect_timeout;
+    auto addresses = ResolveSocketAddresses(config.host, config.port, deadline);
+    if (!addresses)
+        return addresses.status();
+    for (const auto& address : addresses.value()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+        const auto candidate = socket(address.family, address.socket_type, address.protocol);
         if (candidate == INVALID_SOCKET)
             continue;
         u_long nonblocking = 1;
@@ -1027,7 +1017,7 @@ Result<SOCKET> connect_socket(const SessionConfig& config) {
             continue;
         }
         const auto connected =
-            ::connect(candidate, address->ai_addr, static_cast<int>(address->ai_addrlen));
+            ::connect(candidate, address.native_address(), address.address_length);
         if (connected == 0)
             return candidate;
         if (WSAGetLastError() != WSAEWOULDBLOCK) {
@@ -1041,8 +1031,14 @@ Result<SOCKET> connect_socket(const SessionConfig& config) {
         FD_ZERO(&errors);
         FD_SET(candidate, &writes);
         FD_SET(candidate, &errors);
-        timeval timeout{static_cast<long>(config.connect_timeout.count() / 1000),
-                        static_cast<long>((config.connect_timeout.count() % 1000) * 1000)};
+        const auto remaining = std::chrono::ceil<std::chrono::microseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::microseconds::zero()) {
+            closesocket(candidate);
+            break;
+        }
+        timeval timeout{static_cast<long>(remaining.count() / 1'000'000),
+                        static_cast<long>(remaining.count() % 1'000'000)};
         if (select(0, nullptr, &writes, &errors, &timeout) <= 0) {
             closesocket(candidate);
             continue;

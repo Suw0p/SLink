@@ -186,6 +186,61 @@ bool Identity(std::u32string_view value) noexcept {
     return true;
 }
 
+bool ValidReportHost(std::string_view host) noexcept {
+    return !host.empty() && host.size() <= 253 &&
+           std::all_of(host.begin(), host.end(), [](unsigned char ch) {
+               return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_';
+           });
+}
+
+bool MatchesReportHost(std::u32string_view identity, std::string_view host) noexcept {
+    const auto at = identity.find(U'@');
+    if (at == identity.npos)
+        return false;
+    auto expected = identity.substr(at + 1);
+    if (expected.ends_with(U'.'))
+        expected.remove_suffix(1);
+    if (host.ends_with('.'))
+        host.remove_suffix(1);
+    if (expected.empty())
+        return false;
+    if (host.size() != expected.size()) {
+        // 常见 PS1 的 \h 只显示短名，OSC7 的 HOSTNAME 却是 FQDN。仅允许短名对应
+        // 完整首label；这仍是输出启发式，不做DNS，也不改写认证身份。
+        if (expected.find(U'.') != expected.npos || host.size() <= expected.size() + 1 ||
+            host[expected.size()] != '.')
+            return false;
+        const auto suffix = host.substr(expected.size() + 1);
+        if (suffix.empty() || suffix.back() == '.')
+            return false;
+        for (std::size_t begin = 0; begin < suffix.size();) {
+            const auto dot = suffix.find('.', begin);
+            const auto label = suffix.substr(begin, dot == suffix.npos ? suffix.npos : dot - begin);
+            if (label.empty() || label.front() == '-' || label.back() == '-' ||
+                !std::all_of(label.begin(), label.end(), [](unsigned char ch) {
+                    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                           (ch >= '0' && ch <= '9') || ch == '-';
+                }))
+                return false;
+            if (dot == suffix.npos)
+                break;
+            begin = dot + 1;
+        }
+    }
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        auto left = expected[i];
+        auto right = static_cast<unsigned char>(host[i]);
+        if (left >= U'A' && left <= U'Z')
+            left += U'a' - U'A';
+        if (right >= 'A' && right <= 'Z')
+            right += 'a' - 'A';
+        if (left != right)
+            return false;
+    }
+    return true;
+}
+
 struct Prompt {
     std::u32string identity;
     std::u32string text;
@@ -305,6 +360,7 @@ struct ClientCommandTracker::Impl {
     std::deque<SubmittedClientCommand> records;
     WorkingDirectoryTracker directory;
     WorkingDirectorySnapshot submitted_directory;
+    std::string pending_report_host, pending_report_directory;
 
     ~Impl() {
         Clear();
@@ -324,6 +380,8 @@ struct ClientCommandTracker::Impl {
         ClearRecords();
         directory.Reset();
         Wipe(submitted_directory.path);
+        Wipe(pending_report_host);
+        Wipe(pending_report_directory);
     }
 
     void ClearRecords() noexcept {
@@ -347,8 +405,11 @@ struct ClientCommandTracker::Impl {
         Wipe(submitted_directory.path);
         if (reason == ClientCompletionReason::IdentityChanged ||
             reason == ClientCompletionReason::UnsupportedEditing ||
-            reason == ClientCompletionReason::ResourceFailure)
+            reason == ClientCompletionReason::ResourceFailure) {
             directory.Invalidate();
+            Wipe(pending_report_host);
+            Wipe(pending_report_directory);
+        }
         ++revision;
     }
 
@@ -370,6 +431,12 @@ struct ClientCommandTracker::Impl {
                std::optional<std::string_view> submitted_command = {}) {
         if (identity.empty())
             identity = std::move(candidate.identity);
+        if (!pending_report_directory.empty()) {
+            if (MatchesReportHost(identity, pending_report_host))
+                (void)directory.ObserveReportedDirectory(pending_report_directory);
+            Wipe(pending_report_host);
+            Wipe(pending_report_directory);
+        }
         auto path = ToUtf8(candidate.directory);
         directory.ObservePrompt(path, submitted_command);
         Wipe(path);
@@ -750,9 +817,33 @@ void ClientCommandTracker::SetVerifiedHomeDirectory(std::string_view home) {
         impl_->directory.SetVerifiedHomeDirectory(home);
 }
 
+bool ClientCommandTracker::ObserveWorkingDirectoryReport(std::string_view host,
+                                                         std::string_view path) {
+    auto& current = *impl_;
+    if (current.identity_changed || !ValidReportHost(host) ||
+        !IsValidReportedWorkingDirectory(path))
+        return false;
+    if (current.identity.empty()) {
+        std::string new_host(host), new_directory(path);
+        Wipe(current.pending_report_host);
+        Wipe(current.pending_report_directory);
+        current.pending_report_host.swap(new_host);
+        current.pending_report_directory.swap(new_directory);
+        ++current.revision;
+        return true;
+    }
+    if (!MatchesReportHost(current.identity, host) ||
+        !current.directory.ObserveReportedDirectory(path))
+        return false;
+    ++current.revision;
+    return true;
+}
+
 void ClientCommandTracker::InvalidateWorkingDirectory() noexcept {
     impl_->directory.Reset();
     Wipe(impl_->submitted_directory.path);
+    Wipe(impl_->pending_report_host);
+    Wipe(impl_->pending_report_directory);
 }
 
 void ClientCommandTracker::Suspend(ClientCompletionReason reason) noexcept {

@@ -1,6 +1,7 @@
 // 补全专用元数据通道：既不借用终端的 SSH 发送门，也不与文件浏览/传输争用会话。
 #include "app/completion_validation_service.hpp"
 
+#include "ssh/async_dns.hpp"
 #include "ssh/session.hpp"
 #include "transfer/sftp_endpoint.hpp"
 
@@ -10,6 +11,7 @@
 #include <ws2tcpip.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <condition_variable>
 #include <deque>
@@ -45,7 +47,8 @@ constexpr bool IsExpectedMetadataRejection(int native_code, unsigned long protoc
     // 协议状态可能残留自上一次应答，只有本次明确的 SFTP 协议错误才能作业务否定。
     return native_code == LIBSSH2_ERROR_SFTP_PROTOCOL &&
            (protocol_code == LIBSSH2_FX_NO_SUCH_FILE || protocol_code == LIBSSH2_FX_NO_SUCH_PATH ||
-            protocol_code == LIBSSH2_FX_PERMISSION_DENIED);
+            protocol_code == LIBSSH2_FX_PERMISSION_DENIED ||
+            protocol_code == LIBSSH2_FX_NOT_A_DIRECTORY || protocol_code == LIBSSH2_FX_LINK_LOOP);
 }
 
 void Wipe(std::string& value) noexcept {
@@ -176,39 +179,30 @@ ConnectMetadataSession(const ssh::SessionConfig& config,
     };
     if (stopped())
         return Cancelled();
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    addrinfo* addresses{};
-    const auto service = std::to_string(config.port);
-    // DNS 沿用系统解析；TCP 候选共用一个截止时间，每 50ms 检查服务取消，不逐地址等满。
+    // 在创建任何 socket 前完成可能分配的配置副本；接管句柄的参数求值只做 noexcept move。
+    auto adopted_config = config;
+    // DNS 与所有 TCP 候选共用截止时间；解析使用 Win32 异步取消，不遗留自建解析线程。
     const auto deadline = Clock::now() + config.connect_timeout;
-    if (getaddrinfo(config.host.c_str(), service.c_str(), &hints, &addresses) != 0)
-        return stopped() ? Cancelled()
-                         : Status{ErrorCode::network_error, L"补全连接无法解析服务器地址。"};
-    struct AddressGuard {
-        addrinfo* addresses{};
-        ~AddressGuard() {
-            freeaddrinfo(addresses);
-        }
-    } address_guard{addresses};
-    for (auto* address = addresses; address && !stopped() && Clock::now() < deadline;
-         address = address->ai_next) {
+    auto addresses = ssh::ResolveSocketAddresses(config.host, config.port, deadline, stopped);
+    if (!addresses)
+        return addresses.status();
+    for (const auto& address : addresses.value()) {
+        if (stopped() || Clock::now() >= deadline)
+            break;
         struct SocketGuard {
             SOCKET socket{INVALID_SOCKET};
             ~SocketGuard() {
                 if (socket != INVALID_SOCKET)
                     closesocket(socket);
             }
-        } candidate{socket(address->ai_family, address->ai_socktype, address->ai_protocol)};
+        } candidate{socket(address.family, address.socket_type, address.protocol)};
         if (candidate.socket == INVALID_SOCKET)
             continue;
         u_long nonblocking = 1;
         if (ioctlsocket(candidate.socket, FIONBIO, &nonblocking) != 0)
             continue;
         const auto connected =
-            ::connect(candidate.socket, address->ai_addr, static_cast<int>(address->ai_addrlen));
+            ::connect(candidate.socket, address.native_address(), address.address_length);
         bool ready = connected == 0;
         const auto error = ready ? 0 : WSAGetLastError();
         if (!ready && error != WSAEWOULDBLOCK && error != WSAEINPROGRESS && error != WSAEALREADY)
@@ -239,7 +233,7 @@ ConnectMetadataSession(const ssh::SessionConfig& config,
         // adopt_connected_socket 接管成功/失败均负责句柄；本地 guard 不得重复关闭。
         const auto native_socket = std::exchange(candidate.socket, INVALID_SOCKET);
         return ssh::SshSession::adopt_connected_socket(
-            static_cast<std::uintptr_t>(native_socket), true, config);
+            static_cast<std::uintptr_t>(native_socket), true, std::move(adopted_config));
     }
     return stopped() ? Cancelled()
                      : Status{ErrorCode::network_error, L"补全连接 TCP 建连已超时或失败。"};
@@ -397,8 +391,58 @@ public:
                         return IsCancelled(cancellation) ? Cancelled() : Unavailable();
                     }
                     try {
+                        const auto& target = targets[index];
+                        using Requirement = terminal::CompletionPathRequirement;
+                        if (target.requirement != Requirement::Existing) {
+                            // 创建目标只读取元数据。先 lstat 区分“确实缺失”与悬空链接，
+                            // 不能因为 realpath 的失败便把已有坏链接误判为可创建目录。
+                            std::string candidate = target.path;
+                            while (candidate.size() > 1 && candidate.back() == '/')
+                                candidate.pop_back();
+                            bool checking_target = true;
+                            for (unsigned depth = 0; depth < 64; ++depth) {
+                                if (interrupted()) {
+                                    (void)session->abandon();
+                                    return IsCancelled(cancellation) ? Cancelled() : Unavailable();
+                                }
+                                bool missing = false;
+                                try {
+                                    (void)state->adapter->stat(candidate);
+                                } catch (const transfer::SftpOperationError& error) {
+                                    missing = error.native_code() == LIBSSH2_ERROR_SFTP_PROTOCOL &&
+                                              (error.protocol_code() == LIBSSH2_FX_NO_SUCH_FILE ||
+                                               error.protocol_code() == LIBSSH2_FX_NO_SUCH_PATH);
+                                    if (!missing)
+                                        throw;
+                                }
+                                if (!missing) {
+                                    const auto resolved = state->adapter->realpath(candidate);
+                                    if (!ValidPath(resolved))
+                                        break;
+                                    const auto kind = state->adapter->stat(resolved).kind;
+                                    valid[index] = checking_target
+                                                       ? kind == target.expected_kind ||
+                                                             (target.allow_directory &&
+                                                              kind == transfer::FileKind::Directory)
+                                                       : kind == transfer::FileKind::Directory;
+                                    break;
+                                }
+                                if ((!checking_target &&
+                                     target.requirement == Requirement::ParentDirectory) ||
+                                    candidate == "/")
+                                    break;
+                                const auto slash = candidate.rfind('/');
+                                if (slash == std::string::npos)
+                                    break;
+                                candidate.resize(slash == 0 ? 1 : slash);
+                                while (candidate.size() > 1 && candidate.back() == '/')
+                                    candidate.pop_back();
+                                checking_target = false;
+                            }
+                            continue;
+                        }
                         // realpath 跟随符号链接，避免把链接自身或 /proc 目录误当成可执行文件。
-                        const auto resolved = state->adapter->realpath(targets[index].path);
+                        const auto resolved = state->adapter->realpath(target.path);
                         if (!ValidPath(resolved))
                             continue;
                         if (interrupted()) {
@@ -407,10 +451,9 @@ public:
                         }
                         const auto kind = state->adapter->stat(resolved).kind;
                         valid[index] =
-                            kind == targets[index].expected_kind ||
-                            (targets[index].expected_kind == transfer::FileKind::Regular &&
-                             targets[index].allow_directory &&
-                             kind == transfer::FileKind::Directory);
+                            kind == target.expected_kind ||
+                            (target.expected_kind == transfer::FileKind::Regular &&
+                             target.allow_directory && kind == transfer::FileKind::Directory);
                     } catch (const transfer::SftpOperationError& error) {
                         if (!interrupted() && IsExpectedMetadataRejection(error.native_code(),
                                                                           error.protocol_code())) {
@@ -573,6 +616,7 @@ struct CompletionValidationService::Impl {
         bool stopping{};
         std::uint64_t serial{};
         std::size_t retiring{};
+        std::size_t running_workers{};
         std::shared_ptr<ssh::IUiDispatcher> dispatcher;
         Factory factory;
         Options options;
@@ -584,10 +628,34 @@ struct CompletionValidationService::Impl {
         std::unordered_set<std::string> retiring_keys;
     };
 
+    struct WorkerSignal {
+        std::atomic_bool exiting{}, finished{};
+    };
+    struct WorkerRecord {
+        std::thread thread;
+        std::shared_ptr<WorkerSignal> signal;
+    };
+    struct JoiningThreads {
+        std::array<std::thread, 4> threads;
+        std::size_t count{};
+        ~JoiningThreads() {
+            Join();
+        }
+        void Join() {
+            for (std::size_t index = 0; index < count; ++index)
+                if (threads[index].joinable())
+                    threads[index].join();
+            count = 0;
+        }
+    };
+
+    static inline thread_local State* current_worker_state{};
+    static inline thread_local State* current_shutdown_state{};
+
     std::shared_ptr<State> state;
     std::mutex workers_mutex;
     std::mutex shutdown_mutex;
-    std::vector<std::thread> workers;
+    std::vector<WorkerRecord> workers;
 
     // 仅由后台线程调用。Slot还可能被刚完成的工作线程短暂持有，不能以shared_ptr
     // 从map消失代替连接物理关闭，否则回收计数先下降会瞬时突破四条上限。
@@ -618,11 +686,14 @@ struct CompletionValidationService::Impl {
         : state(std::make_shared<State>()) {
         if (!dispatcher || !factory || options.maximum_connections == 0 ||
             options.maximum_connections > 4 || options.idle_timeout <= 0ms ||
-            options.failure_cooldown < 0ms || options.query_timeout <= 0ms)
+            options.failure_cooldown < 0ms || options.query_timeout <= 0ms ||
+            options.worker_idle_timeout <= 0ms)
             throw std::invalid_argument("Invalid completion validation service options");
         state->dispatcher = std::move(dispatcher);
         state->factory = std::move(factory);
         state->options = options;
+        // 创建std::thread之后不得再因registry扩容失败而析构joinable临时对象。
+        workers.reserve(options.maximum_connections);
     }
 
     static void Deliver(const std::shared_ptr<State>& state,
@@ -654,9 +725,14 @@ struct CompletionValidationService::Impl {
         }
     }
 
-    static void WorkerLoop(const std::shared_ptr<State>& state) {
+    static void WorkerLoop(const std::shared_ptr<State>& state,
+                           const std::shared_ptr<WorkerSignal>& signal) {
+        auto last_work = Clock::now();
         while (true) {
             std::shared_ptr<RequestState> request;
+            // 候选的最后一个强引用必须比队列锁活得更久；入容器分配失败时，
+            // Completion捕获析构仍可重入服务而不会在state->mutex内自锁。
+            std::shared_ptr<RequestState> candidate;
             std::shared_ptr<Slot> slot;
             std::vector<std::shared_ptr<Slot>> retired;
             std::vector<std::shared_ptr<RequestState>> discarded_requests;
@@ -670,7 +746,7 @@ struct CompletionValidationService::Impl {
                             (it->second->invalidated ||
                              now - it->second->last_used >= state->options.idle_timeout)) {
                             state->retiring_keys.insert(it->first);
-                            retired.push_back(std::move(it->second));
+                            retired.push_back(it->second);
                             ++state->retiring;
                             it = state->slots.erase(it);
                         } else
@@ -684,15 +760,17 @@ struct CompletionValidationService::Impl {
                     }
                     const auto count = state->pending.size();
                     for (std::size_t index = 0; index < count; ++index) {
-                        auto candidate = std::move(state->pending.front());
+                        candidate = std::move(state->pending.front());
                         state->pending.pop_front();
                         if (candidate->stale->load(std::memory_order_acquire) ||
                             IsCancelled(candidate->cancellation)) {
-                            discarded_requests.push_back(std::move(candidate));
+                            discarded_requests.push_back(candidate);
+                            candidate.reset();
                             continue;
                         }
                         if (state->retiring_keys.contains(candidate->key)) {
-                            state->pending.push_back(std::move(candidate));
+                            state->pending.push_back(candidate);
+                            candidate.reset();
                             continue;
                         }
                         const auto cooldown = state->cooldown.find(candidate->key);
@@ -721,7 +799,7 @@ struct CompletionValidationService::Impl {
                                         oldest = it;
                                 if (oldest != state->slots.end()) {
                                     state->retiring_keys.insert(oldest->first);
-                                    retired.push_back(std::move(oldest->second));
+                                    retired.push_back(oldest->second);
                                     ++state->retiring;
                                     state->slots.erase(oldest);
                                 }
@@ -738,7 +816,8 @@ struct CompletionValidationService::Impl {
                                 break;
                             }
                         }
-                        state->pending.push_back(std::move(candidate));
+                        state->pending.push_back(candidate);
+                        candidate.reset();
                     }
                     if (!request) {
                         // 只有真正需要析构时才解锁，且重新加锁后必须重扫。空列表也
@@ -757,6 +836,18 @@ struct CompletionValidationService::Impl {
                             continue;
                         }
                         if (!state->stopping) {
+                            const auto worker_deadline =
+                                last_work + state->options.worker_idle_timeout;
+                            const bool can_exit = state->running_workers > 1 ||
+                                                  (state->slots.empty() && state->retiring == 0);
+                            if (can_exit && Clock::now() >= worker_deadline) {
+                                // 在队列锁内发布退出意图，Request不能把即将退出的线程
+                                // 当成仍会消费新请求的worker而漏掉重启。
+                                signal->exiting.store(true, std::memory_order_release);
+                                --state->running_workers;
+                                state->changed.notify_all();
+                                return;
+                            }
                             auto idle_deadline = Clock::time_point::max();
                             for (const auto& [key, waiting] : state->slots) {
                                 (void)key;
@@ -765,6 +856,8 @@ struct CompletionValidationService::Impl {
                                                                waiting->last_used +
                                                                    state->options.idle_timeout);
                             }
+                            if (can_exit)
+                                idle_deadline = (std::min)(idle_deadline, worker_deadline);
                             if (idle_deadline == Clock::time_point::max())
                                 state->changed.wait(lock);
                             else
@@ -851,7 +944,7 @@ struct CompletionValidationService::Impl {
                             if ((*it)->key == request->key && (*it)->targets == request->targets &&
                                 !(*it)->stale->load(std::memory_order_acquire) &&
                                 !IsCancelled((*it)->cancellation)) {
-                                coalesced.push_back(std::move(*it));
+                                coalesced.push_back(*it);
                                 it = state->pending.erase(it);
                             } else
                                 ++it;
@@ -872,12 +965,16 @@ struct CompletionValidationService::Impl {
                 Deliver(state, other, std::move(duplicate));
             }
             Deliver(state, request, std::move(result));
+            last_work = Clock::now();
         }
     }
 
-    static void Worker(const std::shared_ptr<State>& state) noexcept {
+    static void Worker(const std::shared_ptr<State>& state,
+                       const std::shared_ptr<WorkerSignal>& signal) noexcept {
+        const auto previous_worker = current_worker_state;
+        current_worker_state = state.get();
         try {
-            WorkerLoop(state);
+            WorkerLoop(state, signal);
         } catch (...) {
             // 队列/连接分配失败不能穿出 std::thread 造成整应用 terminate。
             // 当前服务保守停用，终端输入和其他文件会话完全不受影响。
@@ -894,61 +991,191 @@ struct CompletionValidationService::Impl {
             OutputDebugStringW(
                 L"SLink: completion metadata service stopped after resource failure.\n");
         }
+        // 最后一个异常/主动停止的worker顺带释放剩余资源；不需要常驻reaper。
+        bool last_stopping_worker{};
+        {
+            std::scoped_lock lock(state->mutex);
+            if (!signal->exiting.load(std::memory_order_acquire)) {
+                last_stopping_worker = state->stopping && state->running_workers == 1;
+                signal->exiting.store(true, std::memory_order_release);
+                --state->running_workers;
+            }
+        }
+        if (last_stopping_worker) {
+            DrainPending(state);
+            DrainSlots(state);
+        }
+        current_worker_state = previous_worker;
+        signal->finished.store(true, std::memory_order_release);
+        state->changed.notify_all();
     }
 
-    void StartWorkers() {
-        std::scoped_lock lock(workers_mutex);
-        if (!workers.empty())
-            return;
-        {
+    static std::size_t DesiredWorkers(const State& state) noexcept {
+        std::array<std::string_view, 4> identities;
+        std::size_t count{};
+        const auto add = [&](std::string_view key) {
+            for (std::size_t index = 0; index < count; ++index)
+                if (identities[index] == key)
+                    return;
+            if (count < state.options.maximum_connections)
+                identities[count++] = key;
+        };
+        for (const auto& [key, slot] : state.slots)
+            if (slot->busy)
+                add(key);
+        bool pending{};
+        const auto now = Clock::now();
+        for (const auto& request : state.pending) {
+            if (request->stale->load(std::memory_order_acquire) ||
+                IsCancelled(request->cancellation))
+                continue;
+            pending = true;
+            const auto cooldown = state.cooldown.find(request->key);
+            if (!state.retiring_keys.contains(request->key) &&
+                (cooldown == state.cooldown.end() || cooldown->second <= now))
+                add(request->key);
+        }
+        return count == 0 && pending ? 1 : count;
+    }
+
+    bool EnsureWorkers() {
+        for (;;) {
+            JoiningThreads joining;
+            {
+                std::scoped_lock lock(workers_mutex);
+                for (auto it = workers.begin(); it != workers.end();) {
+                    if (it->signal->exiting.load(std::memory_order_acquire) &&
+                        it->thread.get_id() != std::this_thread::get_id()) {
+                        joining.threads[joining.count++] = std::move(it->thread);
+                        it = workers.erase(it);
+                    } else
+                        ++it;
+                }
+            }
+            // exiting在队列锁内发布；正常空闲退出之后不再操作网络或销毁用户捕获。
+            // join时既不持registry锁也不持队列锁，重入Request不会形成锁环。
+            joining.Join();
+            std::scoped_lock lock(workers_mutex);
             std::scoped_lock state_lock(state->mutex);
             if (state->stopping)
-                return;
-        }
-        try {
-            for (std::size_t index = 0; index < state->options.maximum_connections; ++index)
-                workers.emplace_back([shared = state] {
-                    Worker(shared);
-                });
-        } catch (...) {
-            // 至少一条已启动线程仍可处理所有请求；完全无工作线程时由 Request 返回 false。
+                return false;
+            // 回收锁释放期间另一个worker也可能刚宣布退出，不能把它计入消费能力。
+            if (std::ranges::any_of(workers, [](const auto& worker) {
+                    return worker.signal->exiting.load(std::memory_order_acquire) &&
+                           worker.thread.get_id() != std::this_thread::get_id();
+                }))
+                continue;
+            const auto desired = DesiredWorkers(*state);
+            try {
+                while (workers.size() < desired) {
+                    auto signal = std::make_shared<WorkerSignal>();
+                    ++state->running_workers;
+                    try {
+                        std::thread thread([shared = state, signal] {
+                            Worker(shared, signal);
+                        });
+                        workers.push_back({std::move(thread), std::move(signal)});
+                    } catch (...) {
+                        --state->running_workers;
+                        throw;
+                    }
+                }
+            } catch (...) {
+                // 保留已经创建的worker；完全无法创建时Request撤回本次入队，不遗留loading。
+            }
+            // 请求可能已被现有worker完成/合并；此时没有待处理任务并不表示拒绝入队。
+            return state->running_workers != 0 || desired == 0;
         }
     }
 
-    void Shutdown() noexcept {
-        std::scoped_lock shutdown_lock(shutdown_mutex);
-        std::deque<std::shared_ptr<RequestState>> discarded_requests;
-        std::vector<std::thread> joining;
-        {
-            std::scoped_lock workers_lock(workers_mutex);
+    static void DrainPending(const std::shared_ptr<State>& state) noexcept {
+        for (;;) {
+            std::shared_ptr<RequestState> discarded;
             {
                 std::scoped_lock lock(state->mutex);
-                state->stopping = true;
-                for (const auto& [key, slot] : state->slots) {
-                    (void)key;
-                    if (slot->active_cancellation)
-                        slot->active_cancellation->store(true, std::memory_order_release);
-                }
-                discarded_requests.swap(state->pending);
-                state->latest.clear();
-                state->clients.clear();
+                if (state->pending.empty())
+                    break;
+                discarded = std::move(state->pending.front());
+                state->pending.pop_front();
             }
-            joining.swap(workers);
+            discarded.reset(); // 无分配且锁外释放用户Completion；允许重入所有停止接口。
+        }
+    }
+
+    static void DrainSlots(const std::shared_ptr<State>& state) noexcept {
+        for (;;) {
+            decltype(state->slots)::node_type retired;
+            {
+                std::scoped_lock lock(state->mutex);
+                if (state->slots.empty())
+                    break;
+                retired = state->slots.extract(state->slots.begin());
+            }
+            // 默认node_handle及extract都不分配内存，OOM时也能在锁外关闭真实连接。
+            retired.mapped()->connection.reset();
+        }
+        std::scoped_lock lock(state->mutex);
+        state->latest.clear();
+        state->clients.clear();
+        state->cooldown.clear();
+        state->retiring_keys.clear();
+        // 仅在最后一个停止中的worker或owner已join后执行。OOM可能跳过中途的
+        // 退役计数递减，此时所有真实连接已关闭，不保留虚假的占用统计。
+        state->retiring = 0;
+    }
+
+    void RequestStop() noexcept {
+        std::scoped_lock lock(state->mutex);
+        state->stopping = true;
+        for (const auto& [key, slot] : state->slots) {
+            (void)key;
+            if (slot->active_cancellation)
+                slot->active_cancellation->store(true, std::memory_order_release);
+        }
+        state->latest.clear();
+        state->clients.clear();
+    }
+
+    void Shutdown(bool wait_for_other = false) noexcept {
+        // worker捕获析构以及同线程退出回调可重入；这里只发停止信号，禁止自join。
+        // 服务对象本身仍须由其所有者线程销毁，所有者稍后的Shutdown会收齐thread句柄。
+        if (current_worker_state == state.get() || current_shutdown_state == state.get()) {
+            RequestStop();
+            state->changed.notify_all();
+            return;
+        }
+        std::unique_lock shutdown_lock(shutdown_mutex, std::defer_lock);
+        if (wait_for_other)
+            shutdown_lock.lock();
+        else if (!shutdown_lock.try_lock()) {
+            // 捕获析构可能同步等待另一个线程调用Shutdown；并发调用不能反过来
+            // 等待持有此捕获的关闭者。公开重入只发停止，真正析构必须等待join。
+            RequestStop();
+            state->changed.notify_all();
+            return;
+        }
+        struct ShutdownScope {
+            State* previous;
+            ~ShutdownScope() {
+                current_shutdown_state = previous;
+            }
+        } scope{current_shutdown_state};
+        current_shutdown_state = state.get();
+        JoiningThreads joining;
+        {
+            std::scoped_lock workers_lock(workers_mutex);
+            RequestStop();
+            for (auto& worker : workers)
+                joining.threads[joining.count++] = std::move(worker.thread);
+            workers.clear();
         }
         state->changed.notify_all();
         // 捕获析构可调用Cancel/Request；join也不能持workers_mutex，否则工作线程
         // 在释放过期请求时重入Request会与退出线程互相等待。
-        discarded_requests.clear();
-        for (auto& worker : joining)
-            if (worker.joinable())
-                worker.join();
-        std::unordered_map<std::string, std::shared_ptr<Slot>> retired;
-        {
-            std::scoped_lock lock(state->mutex);
-            retired.swap(state->slots);
-            state->cooldown.clear();
-            state->retiring_keys.clear();
-        }
+        DrainPending(state);
+        joining.Join();
+        DrainPending(state);
+        DrainSlots(state);
     }
 };
 
@@ -961,7 +1188,8 @@ CompletionValidationService::CompletionValidationService(
     : impl_(std::make_unique<Impl>(std::move(dispatcher), std::move(factory), options)) {}
 
 CompletionValidationService::~CompletionValidationService() {
-    Shutdown();
+    if (impl_)
+        impl_->Shutdown(true);
 }
 
 bool CompletionValidationService::Request(std::uint64_t pane_id,
@@ -972,14 +1200,17 @@ bool CompletionValidationService::Request(std::uint64_t pane_id,
         std::ranges::any_of(targets, [](const auto& target) {
             return !ValidPath(target.path) ||
                    (target.expected_kind != transfer::FileKind::Regular &&
-                    target.expected_kind != transfer::FileKind::Directory);
+                    target.expected_kind != transfer::FileKind::Directory) ||
+                   (target.requirement != terminal::CompletionPathRequirement::Existing &&
+                    target.requirement != terminal::CompletionPathRequirement::ParentDirectory &&
+                    target.requirement != terminal::CompletionPathRequirement::ExistingAncestor);
         }))
         return false;
-    impl_->StartWorkers();
+    const auto state = impl_->state;
     {
-        std::scoped_lock worker_lock(impl_->workers_mutex);
-        if (impl_->workers.empty())
-            return false;
+        std::scoped_lock lock(state->mutex);
+        if (state->stopping)
+            return false; // 退出期间捕获析构重入时，不再为新请求分配任何队列载荷。
     }
     auto request = std::make_shared<Impl::RequestState>();
     request->pane = pane_id;
@@ -987,7 +1218,6 @@ bool CompletionValidationService::Request(std::uint64_t pane_id,
     request->identity = std::move(identity);
     request->targets = std::move(targets);
     request->completion = std::move(completion);
-    const auto state = impl_->state;
     std::vector<std::shared_ptr<Impl::RequestState>> discarded_requests;
     {
         std::scoped_lock lock(state->mutex);
@@ -995,7 +1225,7 @@ bool CompletionValidationService::Request(std::uint64_t pane_id,
             return false;
         for (auto it = state->pending.begin(); it != state->pending.end();) {
             if ((*it)->stale->load(std::memory_order_acquire) || IsCancelled((*it)->cancellation)) {
-                discarded_requests.push_back(std::move(*it));
+                discarded_requests.push_back(*it);
                 it = state->pending.erase(it);
             } else
                 ++it;
@@ -1012,10 +1242,42 @@ bool CompletionValidationService::Request(std::uint64_t pane_id,
         state->clients.insert_or_assign(pane_id,
                                         Impl::Client{request->key, request->identity.profile.id});
         state->latest[pane_id] = Impl::Latest{request->id, request->stale, request->cancellation};
-        state->pending.push_back(std::move(request));
+        state->pending.push_back(request);
     }
     state->changed.notify_all();
+    if (!impl_->EnsureWorkers()) {
+        // 线程资源耗尽或退出已开始：撤回自己的请求，且不破坏同时提交的更新请求。
+        {
+            std::scoped_lock lock(state->mutex);
+            request->stale->store(true, std::memory_order_release);
+            request->cancellation->store(true, std::memory_order_release);
+            const auto latest = state->latest.find(pane_id);
+            if (latest != state->latest.end() && latest->second.id == request->id) {
+                state->latest.erase(latest);
+                Impl::ReleaseClient(*state, pane_id);
+            }
+            const auto queued = std::find(state->pending.begin(), state->pending.end(), request);
+            if (queued != state->pending.end())
+                state->pending.erase(queued); // request局部强引用保证用户捕获在锁外析构。
+        }
+        state->changed.notify_all();
+        return false;
+    }
     return true;
+}
+
+CompletionValidationService::Diagnostics CompletionValidationService::DiagnosticsForTests() const {
+    Diagnostics result;
+    std::scoped_lock workers_lock(impl_->workers_mutex);
+    for (const auto& worker : impl_->workers) {
+        ++result.registered_threads;
+        if (!worker.signal->finished.load(std::memory_order_acquire))
+            ++result.running_workers;
+    }
+    std::scoped_lock state_lock(impl_->state->mutex);
+    result.connections = impl_->state->slots.size();
+    result.retiring = impl_->state->retiring;
+    return result;
 }
 
 void CompletionValidationService::Cancel(std::uint64_t pane_id) noexcept {

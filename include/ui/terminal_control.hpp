@@ -54,20 +54,27 @@ public:
     // 只提交一次本地核对后的候选。false 表示未入输入队列，保留原生右方向键。
     // 回调应自行处理提交后的异常；控件捕获未处理异常时吞掉该按键，避免重复输入。
     using CompletionAcceptCallback = std::function<bool(std::uint64_t)>;
+    // 仅主动按 Esc 且候选仍可见时调用；失焦、重绘、换页和按键自动重复不算拒绝。
+    using CompletionRejectCallback = std::function<void(std::uint64_t)>;
     struct CompletionSuggestion {
         std::wstring suffix;
         CompletionAcceptCallback accept;
-        CompletionSuggestion(std::wstring_view text, CompletionAcceptCallback callback)
-            : suffix(text), accept(std::move(callback)) {}
+        CompletionRejectCallback reject;
+        CompletionSuggestion(std::wstring_view text,
+                             CompletionAcceptCallback callback,
+                             CompletionRejectCallback dismissed = {})
+            : suffix(text), accept(std::move(callback)), reject(std::move(dismissed)) {}
         CompletionSuggestion(CompletionSuggestion&& other) noexcept {
             suffix.swap(other.suffix);
             accept = std::move(other.accept);
+            reject = std::move(other.reject);
         }
         CompletionSuggestion& operator=(CompletionSuggestion&& other) noexcept {
             if (this != &other) {
                 Wipe();
                 suffix.swap(other.suffix);
                 accept = std::move(other.accept);
+                reject = std::move(other.reject);
             }
             return *this;
         }
@@ -141,7 +148,8 @@ public:
     bool SetCompletionSuggestion(std::wstring suffix,
                                  std::uint64_t expected_revision,
                                  std::wstring_view expected_prefix,
-                                 CompletionAcceptCallback accept);
+                                 CompletionAcceptCallback accept,
+                                 CompletionRejectCallback reject = {});
     // 默认灰字；Alt+Down 展开最多 5 项。Enter/Tab 始终保留原生终端行为。
     bool SetCompletionSuggestions(std::vector<CompletionSuggestion> candidates,
                                   std::uint64_t expected_revision,

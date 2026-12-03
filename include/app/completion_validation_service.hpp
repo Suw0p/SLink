@@ -2,6 +2,7 @@
 
 #include "app/file_session_controller.hpp"
 #include "terminal/command_history.hpp"
+#include "terminal/working_directory.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -25,6 +26,8 @@ struct CompletionValidationTarget {
     transfer::FileKind expected_kind{transfer::FileKind::Regular};
     // 普通路径参数可指向文件或目录；程序首词保持默认 false，不能把目录当可执行程序。
     bool allow_directory{};
+    // 新建目标不能按“必须存在”过滤；只读检查父目录/最近的已有目录，不创建文件。
+    terminal::CompletionPathRequirement requirement{terminal::CompletionPathRequirement::Existing};
     bool operator==(const CompletionValidationTarget&) const = default;
 };
 
@@ -65,6 +68,8 @@ public:
         std::chrono::milliseconds idle_timeout{60'000};
         std::chrono::milliseconds failure_cooldown{30'000};
         std::chrono::milliseconds query_timeout{1'000};
+        // 内部资源策略，不对应界面设置；最后一个worker须先完成连接物理回收才退出。
+        std::chrono::milliseconds worker_idle_timeout{60'000};
     };
 
     CompletionValidationService(std::shared_ptr<ssh::IUiDispatcher> dispatcher, Factory factory);
@@ -84,9 +89,16 @@ public:
     // 文件可能变化时仅撤销结果，不中断半途SFTP操作或重新认证。
     void InvalidateResults(std::string_view server_id) noexcept;
     void InvalidateServer(std::string_view server_id) noexcept;
+    // 首个外部调用完成join；并发/重入调用只请求停止，析构仍等待完整关闭完成。
+    // 服务须由所有者线程销毁，不能在它自己的Completion捕获析构中销毁服务本身。
     void Shutdown() noexcept;
 
 private:
+    friend struct CompletionValidationServiceTestAccess;
+    struct Diagnostics {
+        std::size_t running_workers{}, registered_threads{}, connections{}, retiring{};
+    };
+    [[nodiscard]] Diagnostics DiagnosticsForTests() const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

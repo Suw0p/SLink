@@ -5,12 +5,14 @@
 #include "app/completion_validation_service.hpp"
 #include "app/local_terminal_session.hpp"
 #include "core/perf_trace.hpp"
+#include "ssh/async_dns.hpp"
 #include "ssh/session.hpp"
 #include "ssh/terminal_ssh_backend.hpp"
 #include "storage/crash_reporter.h"
 #include "terminal/cached_path_completion.hpp"
 #include "terminal/command_catalog.hpp"
 #include "terminal/command_history.hpp"
+#include "terminal/completion_ranking.hpp"
 #include "terminal/terminal_input_queue.hpp"
 #include "terminal/working_directory.hpp"
 #include "ui/terminal_control.hpp"
@@ -109,7 +111,8 @@ struct CompletionCandidateBatch {
     struct Entry {
         std::string command;
         bool from_cache{};
-        std::array<std::optional<std::size_t>, 2> validation_indices{};
+        std::array<std::optional<std::size_t>, 5> validation_indices{};
+        terminal::CompletionRankingFeedback::Token feedback;
     };
     storage::SensitiveDataLease sensitive;
     std::vector<Entry> entries;
@@ -243,33 +246,23 @@ Result<std::shared_ptr<ssh::SshSession>>
 ConnectSession(const ssh::SessionConfig& config,
                ssh::NetworkReactor& reactor,
                const ssh::CancellationToken& cancellation) {
+    // 在持有 SOCKET 前完成可分配的配置复制，接管时只做 noexcept 移动。
+    auto adopted_config = config;
     // DNS 可能返回 IPv4/IPv6 多个候选；在统一截止时间内依次尝试非阻塞 connect，
     // 每次等待同时监听 Reactor 唤醒事件，使关闭窗格可以立即终止连接尝试。
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    addrinfo* addresses = nullptr;
-    const std::string service = std::to_string(config.port);
-    if (getaddrinfo(config.host.c_str(), service.c_str(), &hints, &addresses) != 0) {
-        return Status{ErrorCode::network_error, L"无法解析 SSH 服务器地址。"};
-    }
-    struct AddressGuard {
-        addrinfo* value{};
-        ~AddressGuard() {
-            if (value) {
-                freeaddrinfo(value);
-            }
-        }
-    } guard{addresses};
-
     const auto deadline = std::chrono::steady_clock::now() + config.connect_timeout;
-    for (auto* address = addresses; address != nullptr; address = address->ai_next) {
+    auto addresses = ssh::ResolveSocketAddresses(config.host, config.port, deadline, [&] {
+        return cancellation.is_cancelled();
+    });
+    if (!addresses)
+        return addresses.status();
+    for (const auto& address : addresses.value()) {
         if (cancellation.is_cancelled()) {
             return CancelledStatus();
         }
-        const SOCKET candidate =
-            socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+        const SOCKET candidate = socket(address.family, address.socket_type, address.protocol);
         if (candidate == INVALID_SOCKET) {
             continue;
         }
@@ -279,7 +272,7 @@ ConnectSession(const ssh::SessionConfig& config,
             continue;
         }
         const int connected =
-            ::connect(candidate, address->ai_addr, static_cast<int>(address->ai_addrlen));
+            ::connect(candidate, address.native_address(), address.address_length);
         bool ready = connected == 0;
         if (!ready && WSAGetLastError() == WSAEWOULDBLOCK) {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -301,7 +294,7 @@ ConnectSession(const ssh::SessionConfig& config,
                            &length) == 0 &&
                 socket_error == 0) {
                 return ssh::SshSession::adopt_connected_socket(
-                    static_cast<std::uintptr_t>(candidate), true, config);
+                    static_cast<std::uintptr_t>(candidate), true, std::move(adopted_config));
             }
         }
         closesocket(candidate);
@@ -676,6 +669,7 @@ struct TerminalSessionController::Impl {
     std::shared_ptr<terminal::CommandHistoryService> command_history;
     std::shared_ptr<terminal::CachedPathCompletion> cached_paths;
     std::shared_ptr<CompletionValidationService> completion_validation;
+    terminal::CompletionRankingFeedback completion_feedback;
     std::shared_ptr<int> callback_lifetime{std::make_shared<int>(0)};
     std::vector<std::unique_ptr<PaneSession>> sessions;
     std::vector<std::unique_ptr<LocalTerminalSession>> local_sessions;
@@ -723,6 +717,8 @@ struct TerminalSessionController::Impl {
                     current->state.load(std::memory_order_acquire) ==
                         PaneConnectionState::Connected) {
                     InvalidateRelatedValidation(current->profile.id);
+                    completion_feedback.Accept(completion_feedback.MakeToken(
+                        current->history_context, submitted.directory.path, command));
                     (void)command_history->Record(
                         current->history_context, submitted.directory.path, std::move(command));
                 }
@@ -880,6 +876,7 @@ struct TerminalSessionController::Impl {
                  snapshot,
                  owned_suffix,
                  from_cache = entry.from_cache,
+                 feedback = entry.feedback,
                  cache_revision = batch->cache_revision](std::uint64_t) {
                     if (weak_controller.expired() || weak_pane.expired())
                         return false;
@@ -900,9 +897,42 @@ struct TerminalSessionController::Impl {
                         [input = active->input](std::string_view bytes) {
                             return input->Push(bytes);
                         });
-                    if (accepted)
+                    if (accepted) {
+                        completion_feedback.Accept(feedback);
                         active->task.notify(); // 后缀与紧随的Enter仍走同一FIFO，不等待网络。
+                    }
                     return accepted;
+                },
+                [this,
+                 weak_controller,
+                 weak_pane,
+                 terminal,
+                 generation,
+                 serial,
+                 revision,
+                 validation_generation,
+                 snapshot,
+                 feedback = entry.feedback,
+                 from_cache = entry.from_cache,
+                 cache_revision = batch->cache_revision](std::uint64_t offered) {
+                    if (weak_controller.expired() || weak_pane.expired() ||
+                        offered != snapshot->input_revision)
+                        return;
+                    auto* active = Find(*terminal);
+                    // Esc 已清覆盖层并递增输入代次，不能再以 QueryIsCurrent 检查旧代次。
+                    // 仍必须核对会话、历史/验证代次及目录，迟到或撤销的建议不记拒绝。
+                    if (active && active->generation == generation &&
+                        active->history_query_serial == serial && !active->history_revoked &&
+                        active->validation_generation == validation_generation &&
+                        active->state.load(std::memory_order_acquire) ==
+                            PaneConnectionState::Connected &&
+                        command_history && command_history->preferences().enabled &&
+                        command_history->revision() == revision &&
+                        (!from_cache ||
+                         (cached_paths && cached_paths->revision() == cache_revision)) &&
+                        terminal->completion_working_directory() == snapshot->directory &&
+                        terminal->transport_snapshot().generation == snapshot->transport.generation)
+                        completion_feedback.Reject(feedback);
                 });
         }
         terminal->SetCompletionSuggestions(
@@ -1005,11 +1035,70 @@ struct TerminalSessionController::Impl {
                             cached_candidates.clear();
                         }
                     }
+                    struct RankedInput {
+                        const std::string* command{};
+                        bool from_cache{}, from_history{}, same_directory{};
+                        std::string_view origin_directory;
+                        terminal::CompletionRankingFeedback::Token feedback;
+                        std::uint8_t penalty{}, frequency{};
+                        std::int64_t last_used{};
+                    };
+                    std::vector<RankedInput> inputs;
+                    inputs.reserve(terminal::CommandHistoryService::kMaximumSuggestionCandidates +
+                                   10);
+                    const auto add_input = [&](const std::string& command,
+                                               bool from_cache,
+                                               std::string_view origin,
+                                               bool from_history = false,
+                                               std::uint64_t uses = 1,
+                                               std::int64_t last_used = 0) {
+                        const auto feedback = completion_feedback.MakeToken(
+                            current->history_context, snapshot->directory.path, command);
+                        inputs.push_back({&command,
+                                          from_cache,
+                                          from_history,
+                                          !snapshot->directory.path.empty() &&
+                                              origin == snapshot->directory.path,
+                                          origin,
+                                          feedback,
+                                          completion_feedback.Penalty(feedback),
+                                          terminal::CompletionFrequencyWeight(uses),
+                                          last_used});
+                    };
+                    if (reply->result)
+                        for (const auto& item : reply->result.value())
+                            add_input(item.command,
+                                      std::ranges::find(cached_candidates, item.command) !=
+                                          cached_candidates.end(),
+                                      item.cwd,
+                                      true,
+                                      item.use_count,
+                                      item.last_used);
+                    for (const auto& item : cached_candidates)
+                        add_input(item, true, {});
+                    auto builtins = terminal::CompleteBuiltinCommands(prefix, 5);
+                    CommandCandidatesGuard wipe_builtins{builtins};
+                    for (const auto& item : builtins)
+                        add_input(item, false, {});
+                    // 先对全部来源排序，再分配最多五个元数据目标。否则被拒绝的路径可能
+                    // 先耗尽校验预算，导致权重更高的候选根本没有机会参与本轮查询。
+                    std::stable_sort(
+                        inputs.begin(), inputs.end(), [](const auto& a, const auto& b) {
+                            if (a.penalty != b.penalty)
+                                return a.penalty < b.penalty;
+                            if (a.same_directory != b.same_directory)
+                                return a.same_directory;
+                            if (a.frequency != b.frequency)
+                                return a.frequency > b.frequency;
+                            return a.last_used > b.last_used;
+                        });
                     std::size_t generic_count{};
                     const auto append = [&](const std::string& candidate,
                                             bool from_cache,
                                             std::string_view origin_directory,
-                                            bool from_history = false) {
+                                            bool from_history,
+                                            const terminal::CompletionRankingFeedback::Token&
+                                                feedback) {
                         if (!candidate.starts_with(prefix) || candidate.size() <= prefix.size() ||
                             std::ranges::any_of(batch->entries, [&](const auto& item) {
                                 return item.command == candidate;
@@ -1021,12 +1110,12 @@ struct TerminalSessionController::Impl {
                             return;
                         const auto paths = terminal::AnalyzeCompletionPathTargets(
                             candidate, snapshot->directory, current->completion_home, from_cache);
-                        if (paths.size() > 2 || std::ranges::any_of(paths, [](const auto& path) {
+                        if (paths.size() > 5 || std::ranges::any_of(paths, [](const auto& path) {
                                 return path.kind == terminal::CompletionPathKind::Unsupported ||
                                        path.path.empty();
                             }))
                             return;
-                        std::array<std::optional<std::size_t>, 2> validation_indices{};
+                        std::array<std::optional<std::size_t>, 5> validation_indices{};
                         if (!paths.empty()) {
                             if (batch->targets.size() + paths.size() > 5 ||
                                 (from_history &&
@@ -1048,27 +1137,22 @@ struct TerminalSessionController::Impl {
                                     {path.path,
                                      directory ? transfer::FileKind::Directory
                                                : transfer::FileKind::Regular,
-                                     path.kind == terminal::CompletionPathKind::FileArgument});
+                                     path.kind == terminal::CompletionPathKind::FileArgument,
+                                     path.requirement});
                             }
                         } else if (generic_count >= 5)
                             return;
                         else
                             ++generic_count;
-                        batch->entries.push_back({candidate, from_cache, validation_indices});
+                        batch->entries.push_back(
+                            {candidate, from_cache, validation_indices, feedback});
                     };
-                    if (reply->result)
-                        for (const auto& item : reply->result.value())
-                            append(item.command,
-                                   std::ranges::find(cached_candidates, item.command) !=
-                                       cached_candidates.end(),
-                                   item.cwd,
-                                   true);
-                    for (const auto& item : cached_candidates)
-                        append(item, true, {});
-                    auto builtins = terminal::CompleteBuiltinCommands(prefix, 5);
-                    CommandCandidatesGuard wipe_builtins{builtins};
-                    for (const auto& item : builtins)
-                        append(item, false, {});
+                    for (const auto& item : inputs)
+                        append(*item.command,
+                               item.from_cache,
+                               item.origin_directory,
+                               item.from_history,
+                               item.feedback);
                     if (batch->targets.empty() || !completion_validation) {
                         PublishCandidates(*current,
                                           generation,
@@ -1458,6 +1542,7 @@ void TerminalSessionController::SetStateCallback(StateCallback callback) {
 
 void TerminalSessionController::SetCommandHistoryService(
     std::shared_ptr<terminal::CommandHistoryService> history) {
+    impl_->completion_feedback.Clear();
     impl_->command_history = std::move(history);
     InvalidateCommandSuggestions(true);
 }
@@ -1478,6 +1563,7 @@ void TerminalSessionController::SetCompletionValidationService(
 }
 
 void TerminalSessionController::InvalidateCompletionValidation(std::string_view server_id) {
+    impl_->completion_feedback.RemoveServer(server_id);
     impl_->InvalidateRelatedValidation(server_id);
     for (auto& pane : impl_->sessions) {
         if (pane->profile.id != server_id)
@@ -1490,12 +1576,16 @@ void TerminalSessionController::InvalidateCompletionValidation(std::string_view 
     }
 }
 
-void TerminalSessionController::InvalidateCommandSuggestions(bool) {
+void TerminalSessionController::InvalidateCommandSuggestions(bool history_changed) {
+    if (history_changed || !impl_->command_history ||
+        !impl_->command_history->preferences().enabled)
+        impl_->completion_feedback.Clear();
     for (auto& pane : impl_->sessions)
         impl_->ConfigureClientHistory(*pane);
 }
 
 void TerminalSessionController::RevokeCommandHistory(std::string_view server_id) {
+    impl_->completion_feedback.RemoveServer(server_id);
     for (auto& pane : impl_->sessions) {
         if (pane->profile.id != server_id)
             continue;

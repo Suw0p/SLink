@@ -1,4 +1,5 @@
 #include "terminal/command_history.hpp"
+#include "terminal/completion_ranking.hpp"
 
 #include "storage/crash_reporter.h"
 #include "storage/secure_buffer.h"
@@ -849,6 +850,10 @@ struct CommandHistoryService::Impl {
         const auto better = [&cwd](const CommandHistoryItem& a, const CommandHistoryItem& b) {
             if (!cwd.empty() && (a.cwd == cwd) != (b.cwd == cwd))
                 return a.cwd == cwd;
+            const auto a_frequency = CompletionFrequencyWeight(a.use_count);
+            const auto b_frequency = CompletionFrequencyWeight(b.use_count);
+            if (a_frequency != b_frequency)
+                return a_frequency > b_frequency;
             if (a.last_used != b.last_used)
                 return a.last_used > b.last_used;
             if (a.use_count != b.use_count)

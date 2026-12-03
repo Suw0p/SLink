@@ -76,18 +76,23 @@ enum class MouseMode {
 
 enum class TerminalEventType {
     Osc52ClipboardRequest,
+    WorkingDirectoryReport,
 };
 
 struct TerminalEvent {
     TerminalEventType type{TerminalEventType::Osc52ClipboardRequest};
     std::string selection;
     std::string encoded_data;
+    // OSC 7 的只读声明，不是本地主机文件 URL，更不能改变已验证 SSH 身份。
+    std::string reported_host;
+    std::string reported_directory;
 };
 
 using TerminalEventCallback = std::function<void(const TerminalEvent&)>;
 
 // 有界终端模型。备用解析器只实现安全且常用的 ANSI/CSI 序列，未知或畸形控制序列
-// 直接忽略。OSC 52 仅转为安全事件，本层绝不直接读写系统剪贴板。
+// 直接忽略。OSC 52 仅转为安全事件，OSC 7 仅转为只读目录声明；本层不读写剪贴板、
+// 不访问 file URL 指向的本地或远端文件系统。
 // 行数和字节数同时设限，防止超长宽字符行绕过单纯的行数限制。
 class TerminalBuffer final {
 public:

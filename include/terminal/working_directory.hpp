@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -12,6 +13,7 @@ enum class WorkingDirectoryConfidence : std::uint8_t {
     Unknown,
     Inferred,
     Explicit,
+    Reported,
 };
 
 // 目录只来自终端观察；推测路径不是远端 Shell cwd 的权威证明。revision 还在提交时
@@ -42,10 +44,20 @@ enum class CompletionPathKind : std::uint8_t {
     Unsupported,
 };
 
+enum class CompletionPathRequirement : std::uint8_t {
+    Existing,
+    ParentDirectory,
+    ExistingAncestor,
+};
+
+inline constexpr std::size_t kMaximumCompletionPathTargets = 5;
+
 struct CompletionPathCandidate {
     CompletionPathKind kind{CompletionPathKind::None};
     std::string path;
     bool relative{};
+    // 创建目标不要求自身已存在，但仍必须保留目录隔离与父目录/祖先校验，不能降为None。
+    CompletionPathRequirement requirement{CompletionPathRequirement::Existing};
 };
 
 // 只解析字面路径，绝不执行 Shell 展开。无法解析当前目录时仍返回相应 kind 和空 path，
@@ -57,8 +69,9 @@ AnalyzeCompletionPathCandidate(std::string_view command,
                                const WorkingDirectorySnapshot& directory,
                                std::string_view verified_home = {},
                                bool known_path_argument = false);
-// 最多返回程序首词与末参数两个目标，必须全部通过验证。泛用命令为空；不支持的
-// 语法返回单个 Unsupported。避免“只验证程序”或“只验证文件参数”互相绕过。
+// 白名单 cat/mkdir/touch/cp/mv 识别输入与创建目标（含 -- 及明确支持的选项）；未知
+// 命令保留程序首词/显式末参数语义。最多5个目标，必须全部通过验证；超额/不支持的
+// 语法返回单个 Unsupported。泛用命令为空，不猜任意命令的裸参数。
 [[nodiscard]] std::vector<CompletionPathCandidate>
 AnalyzeCompletionPathTargets(std::string_view command,
                              const WorkingDirectorySnapshot& directory,
@@ -68,6 +81,7 @@ AnalyzeCompletionPathTargets(std::string_view command,
 ResolveCompletionPath(std::string_view path,
                       const WorkingDirectorySnapshot& directory,
                       std::string_view verified_home = {});
+[[nodiscard]] bool IsValidReportedWorkingDirectory(std::string_view path) noexcept;
 
 // 纯客户端目录状态机。只有带真实回显的已提交命令和随后出现的空提示符才能推动 cd
 // 推测；basename 本身绝不建立目录。该对象不访问网络，也不记录诊断正文。
@@ -76,6 +90,8 @@ public:
     ~WorkingDirectoryTracker();
     [[nodiscard]] const WorkingDirectorySnapshot& snapshot() const noexcept;
     void SetVerifiedHomeDirectory(std::string_view home);
+    // 被动接受远端声明；不改变连接身份，也不证明命令执行成功。
+    bool ObserveReportedDirectory(std::string_view path);
     void ObservePrompt(std::string_view prompt_directory,
                        std::optional<std::string_view> submitted_command = {});
     void NotifySubmission() noexcept;
@@ -93,6 +109,8 @@ private:
     std::string symbolic_path_;
     std::string previous_symbolic_path_;
     bool home_anchor_allowed_{true};
+    bool reported_fresh_{};
+    WorkingDirectorySnapshot report_origin_;
 };
 
 } // namespace SLink::terminal

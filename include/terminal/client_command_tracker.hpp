@@ -87,6 +87,9 @@ public:
     [[nodiscard]] std::optional<SubmittedClientCommand> TakeSubmittedCommand();
     [[nodiscard]] const WorkingDirectorySnapshot& working_directory() const noexcept;
     void SetVerifiedHomeDirectory(std::string_view home);
+    // 仅处理当前远端输出中已经存在的OSC7声明，不注入命令。未知身份先暂存，只有
+    // 匹配空prompt才应用；任何报告都不能解除身份锁或使未知输入变为可采集状态。
+    bool ObserveWorkingDirectoryReport(std::string_view host, std::string_view path);
     // 关闭补全期间不观察输出，重新启用前必须作废旧目录，但保留现有身份锁。
     void InvalidateWorkingDirectory() noexcept;
 

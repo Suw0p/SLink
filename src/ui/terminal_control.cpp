@@ -293,6 +293,8 @@ struct TerminalControl::Impl {
     terminal::DefaultTerminalModel model{24, 80};
     terminal::ClientCommandTracker command_tracker;
     bool client_completion_enabled{};
+    bool processing_transport_output{};
+    bool directory_report_source_tainted{};
     bool client_requires_remote_line{};
     std::function<void(std::string)> submitted_command;
     std::function<void(terminal::SubmittedClientCommand)> submitted_command_context;
@@ -307,6 +309,7 @@ struct TerminalControl::Impl {
     std::optional<storage::SensitiveOperationScope> completion_sensitive;
     std::wstring completion_suffix;
     CompletionAcceptCallback completion_accept;
+    CompletionRejectCallback completion_reject;
     std::vector<CompletionSuggestion> completion_candidates;
     std::size_t completion_selected{};
     bool completion_list_open{};
@@ -390,6 +393,7 @@ struct TerminalControl::Impl {
         if (advance)
             ++completion_revision;
         completion_accept = {};
+        completion_reject = {};
         completion_candidates.clear();
         completion_selected = 0;
         completion_list_open = false;
@@ -543,10 +547,12 @@ struct TerminalControl::Impl {
         auto suffix = completion_candidates[index].suffix;
         TemporaryTextWiper wipe{suffix};
         auto accept = completion_candidates[index].accept;
+        auto reject = completion_candidates[index].reject;
         if (!completion_suffix.empty())
             SecureZeroMemory(completion_suffix.data(), completion_suffix.size() * sizeof(wchar_t));
         completion_suffix.swap(suffix);
         completion_accept = std::move(accept);
+        completion_reject = std::move(reject);
         completion_selected = index;
         RECT row{0,
                  static_cast<LONG>(suggestion_cursor.row * cell_height),
@@ -913,7 +919,7 @@ struct TerminalControl::Impl {
             return DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            if (self->OnKeyDown(wparam)) {
+            if (self->OnKeyDown(wparam, (lparam & (LPARAM{1} << 30)) != 0)) {
                 return 0;
             }
             break;
@@ -1552,6 +1558,23 @@ struct TerminalControl::Impl {
     }
 
     void FeedUtf8OnUiThread(std::string_view bytes, bool remote_source = false) {
+        struct SourceScope {
+            Impl& self;
+            bool previous;
+            bool remote;
+            ~SourceScope() {
+                // 控制串可跨多次Feed完成；任一内部片段都污染整帧，不能只根据
+                // 最后一个BEL/ST来自远端就接收。混源piece内其余报告也保守丢弃。
+                if (!self.State().control_sequence_incomplete())
+                    self.directory_report_source_tainted = false;
+                else if (!remote)
+                    self.directory_report_source_tainted = true;
+                self.processing_transport_output = previous;
+            }
+        } source{*this, processing_transport_output, remote_source};
+        if (!remote_source && State().control_sequence_incomplete())
+            directory_report_source_tainted = true;
+        processing_transport_output = remote_source;
         if (!bytes.empty())
             ClearCompletion(false);
         if (!remote_source) {
@@ -1792,12 +1815,13 @@ struct TerminalControl::Impl {
         }
     }
 
-    bool OnKeyDown(WPARAM key) {
+    bool OnKeyDown(WPARAM key, bool repeated = false) {
         suppress_find_character = false;
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        if ((alt && key == VK_DOWN) || (completion_list_open && (key == VK_UP || key == VK_DOWN)))
+        if ((alt && key == VK_DOWN) || (key == VK_ESCAPE && !completion_suffix.empty()) ||
+            (completion_list_open && (key == VK_UP || key == VK_DOWN)))
             ProcessPendingFeeds();
         if (key == VK_DOWN && alt && !control && !shift && HasVisibleSuggestion() &&
             completion_candidates.size() > 1) {
@@ -1836,8 +1860,20 @@ struct TerminalControl::Impl {
             return true;
         }
         if (key == VK_ESCAPE && !completion_suffix.empty() && !control && !alt && !shift) {
+            // 主动拒绝只计当前可见且仍有效的一项。回调先取出，再销毁覆盖层，避免
+            // 回调保留无效候选；失败仅丢反馈，不能让 Esc 落到远端重复执行。
+            auto rejected = !repeated && HasVisibleSuggestion() ? std::move(completion_reject)
+                                                                : CompletionRejectCallback{};
+            const auto revision = suggestion_revision;
             ClearCompletion();
             suppress_find_escape = true;
+            if (rejected) {
+                try {
+                    rejected(revision);
+                } catch (...) {
+                    OutputDebugStringW(L"SLink: completion rejection feedback was skipped.\n");
+                }
+            }
             return true;
         }
         if ((control && shift && key == 'C') || (control && key == VK_INSERT)) {
@@ -2349,6 +2385,24 @@ struct TerminalControl::Impl {
     }
 
     void OnTerminalEvent(const terminal::TerminalEvent& event) {
+        if (event.type == terminal::TerminalEventType::WorkingDirectoryReport) {
+            // 仅来自当前远端传输流；SLink 状态文字不能伪造目录。报告只是被动线索，
+            // 不触发网络命令，也不能越过 tracker 的提示符身份/输入回显安全边界。
+            if (processing_transport_output && !directory_report_source_tainted &&
+                client_completion_enabled && !State().alternate_screen_active()) {
+                try {
+                    if (command_tracker.ObserveWorkingDirectoryReport(event.reported_host,
+                                                                      event.reported_directory))
+                        ClearCompletion();
+                } catch (...) {
+                    command_tracker.InvalidateWorkingDirectory();
+                    command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+                    ClearCompletion();
+                    OutputDebugStringW(L"SLink: passive directory observation was skipped.\n");
+                }
+            }
+            return;
+        }
         if (event.type != terminal::TerminalEventType::Osc52ClipboardRequest ||
             event.encoded_data == "?") {
             return;
@@ -2651,7 +2705,8 @@ bool TerminalControl::TryAcceptClientCompletion(
 bool TerminalControl::SetCompletionSuggestion(std::wstring suffix,
                                               std::uint64_t expected_revision,
                                               std::wstring_view expected_prefix,
-                                              CompletionAcceptCallback accept) {
+                                              CompletionAcceptCallback accept,
+                                              CompletionRejectCallback reject) {
     // 网络输出与查询结果使用不同消息入口；先消费已到达的字节，避免把建议绘制在
     // 旧光标上。输入代次仍必须一致，关闭/切换/继续输入后的旧结果一律丢弃。
     impl_->ProcessPendingFeeds();
@@ -2694,6 +2749,7 @@ bool TerminalControl::SetCompletionSuggestion(std::wstring suffix,
     impl_->suggestion_cursor = impl_->model.cursor();
     impl_->completion_suffix = std::move(suffix);
     impl_->completion_accept = std::move(accept);
+    impl_->completion_reject = std::move(reject);
     const auto cursor = impl_->suggestion_cursor;
     RECT row{0,
              static_cast<LONG>(cursor.row * impl_->cell_height),
@@ -2721,9 +2777,11 @@ bool TerminalControl::SetCompletionSuggestions(std::vector<CompletionSuggestion>
             continue;
         valid.push_back(std::move(candidate));
     }
-    if (valid.empty() ||
-        !SetCompletionSuggestion(
-            valid.front().suffix, expected_revision, expected_prefix, valid.front().accept))
+    if (valid.empty() || !SetCompletionSuggestion(valid.front().suffix,
+                                                  expected_revision,
+                                                  expected_prefix,
+                                                  valid.front().accept,
+                                                  valid.front().reject))
         return false;
     impl_->completion_candidates = std::move(valid);
     return true;

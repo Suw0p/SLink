@@ -319,7 +319,7 @@ struct LibVTermAdapter::Impl {
             // property callback as well.
             self->cursor.visible = value->boolean != 0;
         }
-        // Security-sensitive modes and OSC 52 are intentionally taken from
+        // Security-sensitive modes, OSC 52 and passive OSC 7 reports are taken from
         // TerminalBuffer's bounded parser, not applied by this callback.
         return 1;
     }

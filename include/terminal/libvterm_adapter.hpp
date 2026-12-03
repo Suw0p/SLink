@@ -15,7 +15,8 @@ struct TerminalDamage {
 };
 
 // 启用 libvterm 时的可见屏幕适配器。libvterm 负责 ANSI/VT 状态机和当前屏幕；
-// TerminalBuffer 仍负责有界回滚、OSC 52 安全事件及输入模式，避免维护两套完整解析器。
+// TerminalBuffer 仍负责有界回滚、OSC 52 安全事件、OSC 7 目录声明及输入模式，避免
+// 为目录元数据增加另一套控制序列解析器。
 class LibVTermAdapter final {
 public:
     explicit LibVTermAdapter(std::size_t rows = 24, std::size_t columns = 80);

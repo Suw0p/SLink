@@ -95,6 +95,7 @@ public:
     // 前导空白、控制字符、多行、非法 UTF-8 和超限输入被跳过，不过滤参数内容。
     bool
     Record(HistoryContext context, std::string cwd, std::string command, StatusCallback done = {});
+    // 建议按同目录、已有执行计数的有界频率桶、最近使用排序；仅查询/接受建议不增加计数。
     bool Suggest(HistoryContext context,
                  std::string cwd,
                  std::string prefix,

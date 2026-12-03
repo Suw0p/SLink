@@ -10,6 +10,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "ssh/async_dns.hpp"
 #include "ssh/session.hpp"
 #include "transfer/sftp_endpoint.hpp"
 
@@ -185,37 +186,20 @@ Result<std::shared_ptr<ssh::SshSession>>
 ConnectSession(const ssh::SessionConfig& config,
                ssh::NetworkReactor& reactor,
                const ssh::CancellationToken& cancellation) {
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-
-    addrinfo* addresses = nullptr;
-    const std::string service = std::to_string(config.port);
-    const int lookup = getaddrinfo(config.host.c_str(), service.c_str(), &hints, &addresses);
-    if (lookup != 0) {
-        return Status{ErrorCode::network_error, L"Cannot resolve the SSH server address."};
-    }
-    struct AddressGuard final {
-        addrinfo* addresses{};
-        ~AddressGuard() {
-            if (addresses != nullptr) {
-                freeaddrinfo(addresses);
-            }
-        }
-    } address_guard{addresses};
-
+    auto adopted_config = config;
     const auto deadline = std::chrono::steady_clock::now() + config.connect_timeout;
-    for (auto* address = addresses; address != nullptr; address = address->ai_next) {
+    auto addresses = ssh::ResolveSocketAddresses(config.host, config.port, deadline, [&] {
+        return cancellation.is_cancelled();
+    });
+    if (!addresses)
+        return addresses.status();
+    for (const auto& address : addresses.value()) {
         if (cancellation.is_cancelled()) {
             return CancelledStatus();
         }
-        if (address->ai_addrlen > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
-            continue;
-        }
-
-        const SOCKET candidate =
-            socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (std::chrono::steady_clock::now() >= deadline)
+            break;
+        const SOCKET candidate = socket(address.family, address.socket_type, address.protocol);
         if (candidate == INVALID_SOCKET) {
             continue;
         }
@@ -226,7 +210,7 @@ ConnectSession(const ssh::SessionConfig& config,
         }
 
         const int connected =
-            ::connect(candidate, address->ai_addr, static_cast<int>(address->ai_addrlen));
+            ::connect(candidate, address.native_address(), address.address_length);
         bool ready = connected == 0;
         if (!ready && WSAGetLastError() == WSAEWOULDBLOCK) {
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -248,7 +232,7 @@ ConnectSession(const ssh::SessionConfig& config,
                            &length) == 0 &&
                 socket_error == 0) {
                 return ssh::SshSession::adopt_connected_socket(
-                    static_cast<std::uintptr_t>(candidate), true, config);
+                    static_cast<std::uintptr_t>(candidate), true, std::move(adopted_config));
             }
         }
         closesocket(candidate);

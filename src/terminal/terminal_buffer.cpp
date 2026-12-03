@@ -13,6 +13,103 @@ namespace {
 
 constexpr std::size_t kMaximumControlSequenceBytes = 64 * 1024;
 
+bool SafeCwdUtf8(std::string_view text) noexcept {
+    for (std::size_t i = 0; i < text.size();) {
+        const auto first = static_cast<unsigned char>(text[i++]);
+        std::uint32_t scalar = first;
+        std::size_t tails = 0;
+        if (first >= 0xc2 && first <= 0xdf) {
+            scalar &= 0x1f;
+            tails = 1;
+        } else if (first >= 0xe0 && first <= 0xef) {
+            scalar &= 0x0f;
+            tails = 2;
+        } else if (first >= 0xf0 && first <= 0xf4) {
+            scalar &= 0x07;
+            tails = 3;
+        } else if (first >= 0x80)
+            return false;
+        const auto count = tails;
+        if (tails > text.size() - i)
+            return false;
+        while (tails--) {
+            const auto tail = static_cast<unsigned char>(text[i++]);
+            if ((tail & 0xc0) != 0x80)
+                return false;
+            scalar = (scalar << 6) | (tail & 0x3f);
+        }
+        if ((count == 1 && scalar < 0x80) || (count == 2 && scalar < 0x800) ||
+            (count == 3 && scalar < 0x10000) || scalar > 0x10ffff ||
+            (scalar >= 0xd800 && scalar <= 0xdfff) || scalar < 0x20 ||
+            (scalar >= 0x7f && scalar <= 0x9f) || scalar == 0x2028 || scalar == 0x2029 ||
+            scalar == 0x061c || scalar == 0x200e || scalar == 0x200f ||
+            (scalar >= 0x202a && scalar <= 0x202e) || (scalar >= 0x2066 && scalar <= 0x2069))
+            return false;
+    }
+    return true;
+}
+
+bool ParseWorkingDirectoryReport(std::string_view url, TerminalEvent& event) {
+    // iTerm2 OSC 7 使用 file://hostname/path；仅接收声明，从不打开本地 URL。
+    // UTF-8 百分号编码依据 RFC 8089 §4；拒绝 userinfo、port、query、fragment
+    // 以及没有可与现有 prompt 身份核对的 hostname 的变体。
+    constexpr std::string_view scheme = "file://";
+    if (url.size() <= scheme.size())
+        return false;
+    for (std::size_t i = 0; i < scheme.size(); ++i) {
+        auto ch = url[i];
+        if (ch >= 'A' && ch <= 'Z')
+            ch += 'a' - 'A';
+        if (ch != scheme[i])
+            return false;
+    }
+    url.remove_prefix(scheme.size());
+    const auto slash = url.find('/');
+    if (!slash || slash == url.npos || slash > 253)
+        return false;
+    const auto host = url.substr(0, slash);
+    if (!std::all_of(host.begin(), host.end(), [](unsigned char ch) {
+            return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                   (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_';
+        }))
+        return false;
+    const auto encoded = url.substr(slash);
+    if (encoded.find_first_of("?#\\ \t\r\n") != encoded.npos)
+        return false;
+    std::string path;
+    path.reserve((std::min)(encoded.size(), std::size_t{32768}));
+    const auto hex = [](unsigned char ch) {
+        return ch >= '0' && ch <= '9'   ? ch - '0'
+               : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+               : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10
+                                        : -1;
+    };
+    for (std::size_t i = 0; i < encoded.size(); ++i) {
+        auto ch = static_cast<unsigned char>(encoded[i]);
+        if (ch == '%') {
+            if (i + 2 >= encoded.size())
+                return false;
+            const auto high = hex(static_cast<unsigned char>(encoded[i + 1]));
+            const auto low = hex(static_cast<unsigned char>(encoded[i + 2]));
+            if (high < 0 || low < 0)
+                return false;
+            ch = static_cast<unsigned char>((high << 4) | low);
+            i += 2;
+            if (ch == '/')
+                return false; // 不猜被编码的路径分隔符。
+        }
+        if (path.size() == 32768)
+            return false;
+        path.push_back(static_cast<char>(ch));
+    }
+    if (path.empty() || path.front() != '/' || path.starts_with("//") || !SafeCwdUtf8(path))
+        return false;
+    event.type = TerminalEventType::WorkingDirectoryReport;
+    event.reported_host.assign(host);
+    event.reported_directory = std::move(path);
+    return true;
+}
+
 std::size_t CodepointWidth(char32_t codepoint) noexcept {
     if (codepoint == 0) {
         return 0;
@@ -749,6 +846,16 @@ struct TerminalBuffer::Impl {
     }
 
     void HandleOsc(std::string_view value) {
+        if (value.starts_with("7;")) {
+            try {
+                if (event_callback) {
+                    TerminalEvent event;
+                    if (ParseWorkingDirectoryReport(value.substr(2), event))
+                        event_callback(event);
+                }
+            } catch (...) {} // 可选元数据失败不得阻止OSC收尾或穿出后续libvterm回调边界。
+            return;
+        }
         if (!value.starts_with("52;")) {
             return;
         }

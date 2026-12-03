@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(SLink
-    VERSION 1.2.1
+    VERSION 1.2.2
     DESCRIPTION "SLink"
     LANGUAGES C CXX RC)
 
@@ -133,6 +133,7 @@ add_library(swb_storage STATIC
     src/storage/state_store.cpp
     src/storage/vault.cpp
     src/terminal/command_history.cpp
+    src/terminal/completion_ranking.cpp
     src/terminal/cached_path_completion.cpp
     src/terminal/command_catalog.cpp)
 target_include_directories(swb_storage
@@ -146,7 +147,7 @@ target_link_libraries(swb_storage
     PRIVATE
         "${SWB_LIBSQLITE}"
         "${SWB_LIBSODIUM}"
-        dbghelp)
+        dbghelp bcrypt)
 if(MSVC)
     set_source_files_properties(src/storage/crash_reporter.cpp
         PROPERTIES COMPILE_OPTIONS /WX)
@@ -212,6 +213,7 @@ target_link_libraries(swb_ui
     PRIVATE swb_storage comctl32 d2d1 dwrite dwmapi uxtheme shlwapi imm32 shell32 ole32)
 
 add_library(swb_ssh STATIC
+    src/ssh/async_dns.cpp
     src/app/completion_validation_service.cpp
     src/ssh/network_reactor.cpp
     src/ssh/reactor_endpoint.cpp

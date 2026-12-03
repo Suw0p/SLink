@@ -1,6 +1,7 @@
 #include "terminal/working_directory.hpp"
 
 #include <array>
+#include <initializer_list>
 #include <utility>
 #include <vector>
 
@@ -33,9 +34,16 @@ bool ValidText(std::string_view text) noexcept {
         if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) ||
             (first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90))
             return false;
+        std::uint32_t scalar = first & (tail == 1 ? 0x1fU : tail == 2 ? 0x0fU : 0x07U);
         for (std::size_t n = 0; n < tail; ++n)
-            if ((static_cast<unsigned char>(text[i++]) & 0xc0) != 0x80)
+            if (const auto byte = static_cast<unsigned char>(text[i++]); (byte & 0xc0) != 0x80)
                 return false;
+            else
+                scalar = (scalar << 6) | (byte & 0x3f);
+        if ((scalar >= 0x80 && scalar <= 0x9f) || scalar == 0x2028 || scalar == 0x2029 ||
+            scalar == 0x061c || scalar == 0x200e || scalar == 0x200f ||
+            (scalar >= 0x202a && scalar <= 0x202e) || (scalar >= 0x2066 && scalar <= 0x2069))
+            return false;
     }
     return true;
 }
@@ -44,10 +52,14 @@ struct LiteralWords {
     // 只需首词、第二词与末词；避免解析长命令时逐参数保留明文副本。
     std::array<std::string, 3> words;
     std::array<bool, 3> expand_home{};
+    std::array<std::string, 32> arguments;
+    std::array<bool, 32> argument_home{};
     std::size_t count{};
     bool valid{true};
     ~LiteralWords() {
         for (auto& word : words)
+            Wipe(word);
+        for (auto& word : arguments)
             Wipe(word);
     }
     [[nodiscard]] std::size_t last() const noexcept {
@@ -55,7 +67,7 @@ struct LiteralWords {
     }
 };
 
-void ParseWords(std::string_view command, LiteralWords& result) {
+void ParseWords(std::string_view command, LiteralWords& result, bool retain_arguments = false) {
     if (command.size() > 8192 || !ValidText(command)) {
         result.valid = false;
         return;
@@ -123,6 +135,10 @@ void ParseWords(std::string_view command, LiteralWords& result) {
         if (quote) {
             result.valid = false;
             return;
+        }
+        if (retain_arguments && result.count <= result.arguments.size()) {
+            result.arguments[result.count - 1] = word;
+            result.argument_home[result.count - 1] = result.expand_home[index];
         }
     }
 }
@@ -295,6 +311,23 @@ std::optional<std::string> ResolveCompletionPath(std::string_view path,
     return Resolve(path, directory, verified_home, true);
 }
 
+bool IsValidReportedWorkingDirectory(std::string_view path) noexcept {
+    if (path.empty() || path.front() != '/' || path.starts_with("//") || !ValidText(path))
+        return false;
+    while (path.size() > 1 && path.back() == '/')
+        path.remove_suffix(1);
+    for (std::size_t begin = 1; begin < path.size();) {
+        const auto end = path.find('/', begin);
+        const auto part = path.substr(begin, end == path.npos ? path.npos : end - begin);
+        if (part.empty() || part == "." || part == "..")
+            return false; // 不词法改写带符号链接的 '..' 来冒充明确目录。
+        if (end == path.npos)
+            break;
+        begin = end + 1;
+    }
+    return true;
+}
+
 namespace {
 
 CompletionPathCandidate AnalyzeParsedPathCandidate(const LiteralWords& words,
@@ -351,6 +384,305 @@ CompletionPathCandidate AnalyzeParsedPathCandidate(const LiteralWords& words,
         relative};
 }
 
+enum class KnownPathCommand {
+    None,
+    Cat,
+    Mkdir,
+    Touch,
+    Copy,
+    Move
+};
+
+KnownPathCommand KnownCommand(std::string_view word) noexcept {
+    if (word.starts_with("/usr/bin/"))
+        word.remove_prefix(9);
+    else if (word.starts_with("/bin/"))
+        word.remove_prefix(5);
+    if (word == "cat")
+        return KnownPathCommand::Cat;
+    if (word == "mkdir")
+        return KnownPathCommand::Mkdir;
+    if (word == "touch")
+        return KnownPathCommand::Touch;
+    if (word == "cp")
+        return KnownPathCommand::Copy;
+    if (word == "mv")
+        return KnownPathCommand::Move;
+    return KnownPathCommand::None;
+}
+
+struct LiteralArgument {
+    std::string_view text;
+    bool expand_home{};
+};
+
+std::vector<CompletionPathCandidate> UnsupportedTargets() {
+    return {{CompletionPathKind::Unsupported, {}, false}};
+}
+
+// 只对白名单中明确支持的选项解释路径角色；未知命令仍走旧的首词/末词规则。
+// 这里只识别元数据需求，不宣称别名、函数、不同 CLI 方言或实际执行一定成功。
+std::optional<std::vector<CompletionPathCandidate>> AnalyzeKnownCommandTargets(
+    const LiteralWords& words, const WorkingDirectorySnapshot& directory, std::string_view home) {
+    const auto command = KnownCommand(words.words[0]);
+    if (command == KnownPathCommand::None)
+        return {};
+    if (words.count > words.arguments.size())
+        return UnsupportedTargets();
+    std::vector<CompletionPathCandidate> targets;
+    targets.reserve(kMaximumCompletionPathTargets);
+    if (words.words[0].find('/') != std::string::npos)
+        targets.push_back(AnalyzeParsedPathCandidate(words, directory, home, false));
+    std::vector<LiteralArgument> operands;
+    operands.reserve(words.count);
+    std::optional<LiteralArgument> reference, target_directory;
+    bool options_ended = false, parents = false, no_create = false;
+    bool no_target_directory = false, informational = false, incomplete = false;
+    const auto arg = [&words](std::size_t index) {
+        return LiteralArgument{words.arguments[index], words.argument_home[index]};
+    };
+    const auto listed = [](std::string_view value, std::initializer_list<std::string_view> list) {
+        for (const auto item : list)
+            if (item == value)
+                return true;
+        return false;
+    };
+    for (std::size_t i = 1; i < words.count; ++i) {
+        const auto word = arg(i);
+        if (!options_ended && word.text == "--") {
+            options_ended = true;
+            continue;
+        }
+        if (options_ended || word.text.size() < 2 || word.text.front() != '-') {
+            if (word.text.empty())
+                return UnsupportedTargets();
+            if (word.text == "-" && command == KnownPathCommand::Cat)
+                continue; // cat 的 '-' 是 stdin，不是名为 '-' 的文件。
+            if (word.text == "-" && command == KnownPathCommand::Touch)
+                return UnsupportedTargets(); // touch '-' 操作 stdout 对应文件，不能映射成 cwd/-。
+            operands.push_back(word);
+            continue;
+        }
+        const auto value = [&](std::string_view attached,
+                               bool has_attached) -> std::optional<LiteralArgument> {
+            if (has_attached)
+                return attached.empty() ? std::optional<LiteralArgument>{}
+                                        : LiteralArgument{attached, false};
+            if (i + 1 == words.count) {
+                incomplete = true; // 选项补全尚未输入值；不把它误当路径。
+                return {};
+            }
+            const auto next = arg(++i);
+            return next.text.empty() ? std::optional<LiteralArgument>{} : next;
+        };
+        if (word.text.starts_with("--")) {
+            const auto equal = word.text.find('=');
+            const auto name =
+                word.text.substr(2, equal == word.text.npos ? word.text.npos : equal - 2);
+            const bool attached = equal != word.text.npos;
+            const auto attached_text = attached ? word.text.substr(equal + 1) : std::string_view{};
+            if (name == "help" || name == "version") {
+                if (attached)
+                    return UnsupportedTargets();
+                informational = true;
+                continue;
+            }
+            if (command == KnownPathCommand::Cat) {
+                if (attached || !listed(name,
+                                        {"show-all",
+                                         "number-nonblank",
+                                         "show-ends",
+                                         "number",
+                                         "squeeze-blank",
+                                         "show-tabs",
+                                         "show-nonprinting",
+                                         "unbuffered"}))
+                    return UnsupportedTargets();
+            } else if (command == KnownPathCommand::Mkdir) {
+                if (name == "parents" && !attached)
+                    parents = true;
+                else if (name == "verbose" && !attached) {
+                } else if (name == "context") {
+                } // 可选值仅允许 =VALUE，不消费下一个目录名。
+                else if (name == "mode") {
+                    if (!value(attached_text, attached) && !incomplete)
+                        return UnsupportedTargets();
+                } else
+                    return UnsupportedTargets();
+            } else if (command == KnownPathCommand::Touch) {
+                if (name == "no-create" && !attached)
+                    no_create = true;
+                else if (name == "no-dereference" && !attached) {
+                } else if (name == "reference") {
+                    auto resolved = value(attached_text, attached);
+                    if (!resolved && !incomplete)
+                        return UnsupportedTargets();
+                    if (resolved)
+                        reference = *resolved;
+                } else if (listed(name, {"date", "time"})) {
+                    if (!value(attached_text, attached) && !incomplete)
+                        return UnsupportedTargets();
+                } else
+                    return UnsupportedTargets();
+            } else {
+                if (name == "target-directory") {
+                    auto resolved = value(attached_text, attached);
+                    if (!resolved && !incomplete)
+                        return UnsupportedTargets();
+                    if (resolved)
+                        target_directory = *resolved;
+                } else if (name == "no-target-directory" && !attached)
+                    no_target_directory = true;
+                else if (name == "parents" && command == KnownPathCommand::Copy && !attached)
+                    parents = true;
+                else if (listed(name, {"suffix", "sparse", "no-preserve"})) {
+                    if (command == KnownPathCommand::Move && name != "suffix")
+                        return UnsupportedTargets();
+                    if (!value(attached_text, attached) && !incomplete)
+                        return UnsupportedTargets();
+                } else if (listed(name, {"backup", "update", "context"})) {
+                } else if (command == KnownPathCommand::Copy &&
+                           listed(name, {"preserve", "reflink"})) {
+                } else if (attached ||
+                           !listed(name, {"force", "interactive", "no-clobber", "verbose"})) {
+                    if (command != KnownPathCommand::Copy || attached ||
+                        !listed(name,
+                                {"archive",
+                                 "recursive",
+                                 "no-dereference",
+                                 "dereference",
+                                 "link",
+                                 "symbolic-link",
+                                 "one-file-system",
+                                 "copy-contents",
+                                 "remove-destination",
+                                 "attributes-only"}))
+                        return UnsupportedTargets();
+                }
+            }
+        } else {
+            for (std::size_t offset = 1; offset < word.text.size(); ++offset) {
+                const char option = word.text[offset];
+                bool takes_value = false, path_value = false;
+                if (command == KnownPathCommand::Cat) {
+                    if (std::string_view("AbenstuvET").find(option) == std::string_view::npos)
+                        return UnsupportedTargets();
+                } else if (command == KnownPathCommand::Mkdir) {
+                    if (option == 'p')
+                        parents = true;
+                    else if (option == 'm')
+                        takes_value = true;
+                    else if (option != 'v' && option != 'Z')
+                        return UnsupportedTargets();
+                } else if (command == KnownPathCommand::Touch) {
+                    if (option == 'c')
+                        no_create = true;
+                    else if (option == 'r')
+                        takes_value = path_value = true;
+                    else if (option == 'd' || option == 't')
+                        takes_value = true;
+                    else if (std::string_view("amh").find(option) == std::string_view::npos)
+                        return UnsupportedTargets();
+                } else if (option == 't') {
+                    takes_value = path_value = true;
+                } else if (option == 'T') {
+                    no_target_directory = true;
+                } else if (option == 'S') {
+                    takes_value = true;
+                } else {
+                    const auto allowed = command == KnownPathCommand::Copy
+                                             ? std::string_view("abdfHilLnPprRsuvxZ")
+                                             : std::string_view("bfinuvZ");
+                    if (allowed.find(option) == allowed.npos)
+                        return UnsupportedTargets();
+                }
+                if (takes_value) {
+                    const bool attached = offset + 1 < word.text.size();
+                    auto resolved = value(
+                        attached ? word.text.substr(offset + 1) : std::string_view{}, attached);
+                    if (!resolved && !incomplete)
+                        return UnsupportedTargets();
+                    if (resolved && path_value) {
+                        if (command == KnownPathCommand::Touch)
+                            reference = *resolved;
+                        else
+                            target_directory = *resolved;
+                    }
+                    break;
+                }
+            }
+        }
+        if (incomplete)
+            break;
+    }
+    if (informational)
+        return targets;
+    const auto add = [&](LiteralArgument word,
+                         CompletionPathKind kind,
+                         CompletionPathRequirement requirement) {
+        if (targets.size() == kMaximumCompletionPathTargets)
+            return false;
+        const bool relative =
+            word.text.front() != '/' && !(word.expand_home && word.text.front() == '~');
+        auto path = Resolve(word.text, directory, home, word.expand_home).value_or(std::string{});
+        const auto leaf = Basename(word.text);
+        if (leaf == "." || leaf == ".." || word.text == "/") {
+            kind = CompletionPathKind::Directory;
+            requirement = CompletionPathRequirement::Existing;
+        } else if (word.text.ends_with('/') && command != KnownPathCommand::Mkdir) {
+            kind = CompletionPathKind::Directory;
+            requirement = CompletionPathRequirement::Existing;
+        }
+        targets.push_back({kind, std::move(path), relative, requirement});
+        return true;
+    };
+    if (reference &&
+        !add(*reference, CompletionPathKind::FileArgument, CompletionPathRequirement::Existing))
+        return UnsupportedTargets();
+    if (command == KnownPathCommand::Copy || command == KnownPathCommand::Move) {
+        if (no_target_directory && (target_directory || operands.size() > 2 || parents))
+            return UnsupportedTargets();
+        if (target_directory) {
+            for (const auto source : operands)
+                if (!add(source,
+                         CompletionPathKind::FileArgument,
+                         CompletionPathRequirement::Existing))
+                    return UnsupportedTargets();
+            if (!add(*target_directory,
+                     CompletionPathKind::Directory,
+                     CompletionPathRequirement::Existing))
+                return UnsupportedTargets();
+        } else {
+            for (std::size_t i = 0; i < operands.size(); ++i) {
+                const bool destination = i + 1 == operands.size() && operands.size() > 1;
+                const bool directory_destination = destination && (operands.size() > 2 || parents);
+                if (!add(operands[i],
+                         directory_destination ? CompletionPathKind::Directory
+                                               : CompletionPathKind::FileArgument,
+                         destination && !directory_destination
+                             ? CompletionPathRequirement::ParentDirectory
+                             : CompletionPathRequirement::Existing))
+                    return UnsupportedTargets();
+            }
+        }
+    } else {
+        for (const auto operand : operands) {
+            const auto requirement = command == KnownPathCommand::Mkdir
+                                         ? (parents ? CompletionPathRequirement::ExistingAncestor
+                                                    : CompletionPathRequirement::ParentDirectory)
+                                     : command == KnownPathCommand::Touch && !no_create
+                                         ? CompletionPathRequirement::ParentDirectory
+                                         : CompletionPathRequirement::Existing;
+            if (!add(operand,
+                     command == KnownPathCommand::Mkdir ? CompletionPathKind::Directory
+                                                        : CompletionPathKind::FileArgument,
+                     requirement))
+                return UnsupportedTargets();
+        }
+    }
+    return targets;
+}
+
 } // namespace
 
 CompletionPathCandidate AnalyzeCompletionPathCandidate(std::string_view command,
@@ -368,7 +700,11 @@ AnalyzeCompletionPathTargets(std::string_view command,
                              std::string_view verified_home,
                              bool known_path_argument) {
     LiteralWords words;
-    ParseWords(command, words);
+    ParseWords(command, words, true);
+    if (!words.valid || !words.count || words.words[0].empty())
+        return UnsupportedTargets();
+    if (auto known = AnalyzeKnownCommandTargets(words, directory, verified_home))
+        return std::move(*known);
     auto primary = AnalyzeParsedPathCandidate(words, directory, verified_home, false);
     if (primary.kind == CompletionPathKind::Unsupported ||
         primary.kind == CompletionPathKind::Directory)
@@ -436,10 +772,51 @@ void WorkingDirectoryTracker::SetVerifiedHomeDirectory(std::string_view home) {
     }
 }
 
+bool WorkingDirectoryTracker::ObserveReportedDirectory(std::string_view path) {
+    if (!IsValidReportedWorkingDirectory(path))
+        return false;
+    while (path.size() > 1 && path.back() == '/')
+        path.remove_suffix(1);
+    if (!reported_fresh_)
+        report_origin_ = current_;
+    if (current_.path != path) {
+        Wipe(previous_path_);
+        Wipe(previous_symbolic_path_);
+    }
+    SetSymbolic({}); // 后续SFTP home迟到不能改写已经上报的完整目录。
+    Set(std::string(path), WorkingDirectoryConfidence::Reported);
+    reported_fresh_ = true;
+    return true;
+}
+
 void WorkingDirectoryTracker::ObservePrompt(std::string_view prompt_directory,
                                             std::optional<std::string_view> submitted_command) {
     if (prompt_directory.empty() || !ValidText(prompt_directory)) {
         Invalidate();
+        return;
+    }
+    if (reported_fresh_) {
+        // 报告可能位于命令输出与新prompt之间，不能再从已经更新的cwd重演一次cd。
+        // 只有后来的完整绝对prompt可覆盖矛盾报告；basename/~简写不覆盖完整报告。
+        if (prompt_directory.front() == '/') {
+            if (auto explicit_path = LogicalPath(prompt_directory);
+                explicit_path && *explicit_path != current_.path)
+                Set(std::move(*explicit_path), WorkingDirectoryConfidence::Explicit);
+        }
+        if (submitted_command && report_origin_.usable() && report_origin_.path != current_.path) {
+            LiteralWords words;
+            ParseWords(*submitted_command, words);
+            if (words.valid && words.count && words.words[0] == "cd" &&
+                AnalyzeParsedPathCandidate(words, report_origin_, home_, false).kind ==
+                    CompletionPathKind::Directory) {
+                Wipe(previous_path_);
+                previous_path_ = report_origin_.path;
+            }
+        }
+        Wipe(report_origin_.path);
+        reported_fresh_ = false;
+        Wipe(prompt_directory_);
+        prompt_directory_.assign(prompt_directory);
         return;
     }
     const auto previous = current_;
@@ -470,6 +847,9 @@ void WorkingDirectoryTracker::ObservePrompt(std::string_view prompt_directory,
     }
     if (invalidate)
         Invalidate();
+    if (!invalidate && !is_cd && current_.confidence == WorkingDirectoryConfidence::Reported &&
+        prompt_directory == prompt_directory_)
+        return; // 同一简写prompt下的普通命令不会把声明目录降回SFTP home猜测。
     home_anchor_allowed_ = !invalidate;
     auto prompt_symbolic =
         !invalidate ? SymbolicPath(prompt_directory) : std::optional<std::string>{};
@@ -526,6 +906,8 @@ void WorkingDirectoryTracker::ObservePrompt(std::string_view prompt_directory,
 }
 
 void WorkingDirectoryTracker::NotifySubmission() noexcept {
+    reported_fresh_ = false;
+    Wipe(report_origin_.path);
     ++current_.revision;
 }
 
@@ -535,6 +917,8 @@ void WorkingDirectoryTracker::Invalidate() noexcept {
     Wipe(previous_path_);
     Wipe(symbolic_path_);
     Wipe(previous_symbolic_path_);
+    Wipe(report_origin_.path);
+    reported_fresh_ = false;
     ++current_.revision;
 }
 
