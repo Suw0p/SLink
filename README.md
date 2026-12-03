@@ -279,15 +279,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 .\build.ps1 -Configuration Release
 ```
 
-`out/build` 保存 CMake 缓存、测试程序和调试符号；可交付的三个文件位于 `out/bin`。
+`out/build` 保存 CMake 缓存和调试符号；可交付的三个文件位于 `out/bin`。
 `-Clean` 只清理 `out/build`，不会删除 `out/bin` 中的便携数据与凭据。
 Windows 文件属性中的版本与设置页右上角的 `V1.2.2` 均来自 CMake 项目版本。
 
 ## 第三方组件
 
 项目使用 libssh2、OpenSSL、libsodium、SQLite、zlib、libvterm、Scintilla 和
-Lexilla。libvterm 0.3.3 由项目内源码构建；libssh2 1.11.1 从随附、固定 SHA-256 的官方
-源码包离线构建，来源和许可证见 [`3rd/sources/libssh2-SOURCE.md`](3rd/sources/libssh2-SOURCE.md)。
+Lexilla。libvterm 0.3.3 由项目内源码构建；libssh2 使用
+[`Suw0p/libssh2`](https://github.com/Suw0p/libssh2) 的固定 `master` 快照（源码版本
+`1.11.2_DEV`），其中包含 CVE-2026-66032/66033/66034/66035 的上游修复。SLink
+离线构建只使用随附的静态库与公开头文件；配置及每次构建均校验其 SHA-256。
+独立重建方法和来源见 [`cmake/libssh2_prebuilt/README.md`](cmake/libssh2_prebuilt/README.md)。
 其余预编译依赖随项目提供。
 完整许可文本位于 `3rd/include/LICENSES`，汇总见
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

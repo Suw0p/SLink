@@ -1,4 +1,4 @@
-/* 固定 libssh2 1.11.1 的小范围扩展，必须与上游源码同目标、同配置编译。
+/* 固定 Suw0p/libssh2 master 快照的小范围扩展，必须与上游源码同目标、同配置编译。
  * 不修改上游公开接口；静态完整数据包保证 EAGAIN 续调时指针和长度稳定。 */
 #include "ssh/libssh2_extensions.h"
 
@@ -7,19 +7,19 @@
 #include "transport.h"
 #include <libssh2_sftp.h>
 
-#if LIBSSH2_VERSION_NUM != 0x010B01
-#error "SLink local finalization ownership is audited only for libssh2 1.11.1."
+#if LIBSSH2_VERSION_NUM != 0x010B01 || !defined(SLINK_LIBSSH2_FORK_2310526)
+#error "SLink local finalization ownership requires the audited Suw0p/libssh2 snapshot."
 #endif
 
-/* 1.11.1 中唯一设置 channel.close_cb 的原生实现；这是纯内存析构，
+/* 当前快照中唯一设置 channel.close_cb 的原生实现；这是纯内存析构，
  * 不发协议包。不能把未知的未来 callback 当成同样安全的本地操作。 */
-LIBSSH2_CHANNEL_CLOSE_FUNC(libssh2_sftp_dtor);
+LIBSSH2_CHANNEL_CLOSE_FUNC(sftp_dtor);
 
 static void release_sftp_buffer(LIBSSH2_SESSION* session, unsigned char** buffer) {
     if (*buffer) {
         unsigned char* owned = *buffer;
         *buffer = NULL;
-        LIBSSH2_FREE(session, owned);
+        SSH2_FREE(session, owned);
     }
 }
 
@@ -28,34 +28,34 @@ static void release_sftp_buffer(LIBSSH2_SESSION* session, unsigned char** buffer
  * partial_packet/readdir_packet 和 SFTP 本体留给原始 close callback。 */
 static void release_sftp_owned(LIBSSH2_SESSION* session, LIBSSH2_SFTP* sftp) {
     LIBSSH2_SFTP_HANDLE* handle;
-    LIBSSH2_SFTP_PACKET* packet;
+    struct sftp_packet* packet;
     struct sftp_zombie_requests* zombie;
-    while ((handle = _libssh2_list_first(&sftp->sftp_handles)) != NULL) {
+    while ((handle = ssh2_list_first(&sftp->sftp_handles)) != NULL) {
         struct sftp_pipeline_chunk* chunk;
-        _libssh2_list_remove(&handle->node);
-        while ((chunk = _libssh2_list_first(&handle->packet_list)) != NULL) {
-            _libssh2_list_remove(&chunk->node);
+        ssh2_list_remove(&handle->node);
+        while ((chunk = ssh2_list_first(&handle->packet_list)) != NULL) {
+            ssh2_list_remove(&chunk->node);
             /* chunk.packet 是本次分配内嵌的尾部，不能再单独 free。 */
-            LIBSSH2_FREE(session, chunk);
+            SSH2_FREE(session, chunk);
         }
         if (handle->handle_type == LIBSSH2_SFTP_HANDLE_FILE) {
             release_sftp_buffer(session, &handle->u.file.data);
         } else if (handle->handle_type == LIBSSH2_SFTP_HANDLE_DIR && handle->u.dir.names_left) {
             /* names_left==0 时 upstream 已 free，但 names_packet 可能仍是旧地址。 */
-            LIBSSH2_FREE(session, handle->u.dir.names_packet);
+            SSH2_FREE(session, handle->u.dir.names_packet);
             handle->u.dir.names_packet = NULL;
         }
         release_sftp_buffer(session, &handle->close_packet);
-        LIBSSH2_FREE(session, handle);
+        SSH2_FREE(session, handle);
     }
-    while ((packet = _libssh2_list_first(&sftp->packets)) != NULL) {
-        _libssh2_list_remove(&packet->node);
-        LIBSSH2_FREE(session, packet->data);
-        LIBSSH2_FREE(session, packet);
+    while ((packet = ssh2_list_first(&sftp->packets)) != NULL) {
+        ssh2_list_remove(&packet->node);
+        SSH2_FREE(session, packet->data);
+        SSH2_FREE(session, packet);
     }
-    while ((zombie = _libssh2_list_first(&sftp->zombie_requests)) != NULL) {
-        _libssh2_list_remove(&zombie->node);
-        LIBSSH2_FREE(session, zombie);
+    while ((zombie = ssh2_list_first(&sftp->zombie_requests)) != NULL) {
+        ssh2_list_remove(&zombie->node);
+        SSH2_FREE(session, zombie);
     }
     release_sftp_buffer(session, &sftp->open_packet);
     release_sftp_buffer(session, &sftp->fstat_packet);
@@ -66,7 +66,7 @@ static void release_sftp_owned(LIBSSH2_SESSION* session, LIBSSH2_SFTP* sftp) {
     release_sftp_buffer(session, &sftp->fstatvfs_packet);
     release_sftp_buffer(session, &sftp->statvfs_packet);
     /* mkdir 的 short/hard 分支可能留下已 free 的旧指针，只在 created 时拥有它。 */
-    if (sftp->mkdir_state == libssh2_NB_state_created)
+    if (sftp->mkdir_state == ssh2_NB_state_created)
         release_sftp_buffer(session, &sftp->mkdir_packet);
     sftp->mkdir_packet = NULL;
     release_sftp_buffer(session, &sftp->rmdir_packet);
@@ -91,7 +91,7 @@ static LIBSSH2_CHANNEL_CLOSE_FUNC(sftp_local_dtor) {
        传入，不把即将释放的地址重新挂回 channel。它不访问 local.close。 */
     {
         void* local = sftp;
-        libssh2_sftp_dtor(session, session_abstract, channel, &local);
+        sftp_dtor(session, session_abstract, channel, &local);
     }
 }
 
@@ -101,11 +101,11 @@ int slink_ssh_sftp_track(LIBSSH2_SFTP* sftp) {
     LIBSSH2_SESSION* session;
     if (!sftp || !(channel = sftp->channel) || !(session = channel->session) ||
         channel->abstract != sftp || channel->local.close ||
-        (channel->close_cb != libssh2_sftp_dtor && channel->close_cb != sftp_local_dtor))
+        (channel->close_cb != sftp_dtor && channel->close_cb != sftp_local_dtor))
         return LIBSSH2_ERROR_BAD_USE;
     /* 只接受真实 session 管理的活 channel；不改写未完成 init 的临时对象。 */
-    for (member = _libssh2_list_first(&session->channels); member;
-         member = _libssh2_list_next(&member->node)) {
+    for (member = ssh2_list_first(&session->channels); member;
+         member = ssh2_list_next(&member->node)) {
         if (member == channel) {
             channel->close_cb = sftp_local_dtor;
             return 0;
@@ -119,13 +119,13 @@ int slink_ssh_keepalive_step(LIBSSH2_SESSION* session,
                              int* seconds_to_next) {
     static const unsigned char no_reply[] = "\x50\x00\x00\x00\x15keepalive@libssh2.org\x00";
     static const unsigned char reply[] = "\x50\x00\x00\x00\x15keepalive@libssh2.org\x01";
-    time_t now;
+    ssh2_time_t now;
     int result;
     int want_reply;
     const unsigned char* packet;
     if (!session || !pending_want_reply || *pending_want_reply < -1 || *pending_want_reply > 1)
         return LIBSSH2_ERROR_BAD_USE;
-    now = time(NULL);
+    now = ssh2_now();
     want_reply = session->keepalive_want_reply ? 1 : 0;
     if (*pending_want_reply >= 0) {
         /* 已经进入发送的包必须继续完成；时钟回退或间隔变化不能跳过它。 */
@@ -139,14 +139,15 @@ int slink_ssh_keepalive_step(LIBSSH2_SESSION* session,
         }
         if (session->keepalive_last_sent + session->keepalive_interval > now) {
             if (seconds_to_next)
-                *seconds_to_next =
-                    (int)(session->keepalive_last_sent - now) + session->keepalive_interval;
+                *seconds_to_next = (int)SSH2_MIN(
+                    ssh2_timediff_to_sec(session->keepalive_last_sent +
+                                         session->keepalive_interval - now), INT_MAX);
             return 0;
         }
         *pending_want_reply = want_reply;
     }
     packet = *pending_want_reply ? reply : no_reply;
-    result = _libssh2_transport_send(session, packet, sizeof(no_reply) - 1, NULL, 0);
+    result = ssh2_transport_send(session, packet, sizeof(no_reply) - 1, NULL, 0);
     if (result != 0) {
         if (seconds_to_next)
             *seconds_to_next = 0;
@@ -154,9 +155,10 @@ int slink_ssh_keepalive_step(LIBSSH2_SESSION* session,
         return result;
     }
     *pending_want_reply = -1;
-    session->keepalive_last_sent = time(NULL);
+    session->keepalive_last_sent = ssh2_now();
     if (seconds_to_next)
-        *seconds_to_next = session->keepalive_interval;
+        *seconds_to_next = (int)SSH2_MIN(
+            ssh2_timediff_to_sec(session->keepalive_interval), INT_MAX);
     return 0;
 }
 
@@ -164,19 +166,19 @@ int slink_ssh_session_destroy(LIBSSH2_SESSION* session) {
     LIBSSH2_CHANNEL* channel;
     /* 当前 SLink 只创建会话/直连转发，不创建远端监听器。未来若新增 listener，
        必须先扩展并验证其最终回收流程，不能绕过这个不变量。 */
-    if (!session || _libssh2_list_first(&session->listeners))
+    if (!session || ssh2_list_first(&session->listeners))
         return LIBSSH2_ERROR_BAD_USE;
-    for (channel = _libssh2_list_first(&session->channels); channel;
-         channel = _libssh2_list_next(&channel->node)) {
+    for (channel = ssh2_list_first(&session->channels); channel;
+         channel = ssh2_list_next(&channel->node)) {
         if (channel->close_cb &&
-            ((channel->close_cb != libssh2_sftp_dtor && channel->close_cb != sftp_local_dtor) ||
+            ((channel->close_cb != sftp_dtor && channel->close_cb != sftp_local_dtor) ||
              (!channel->local.close && !channel->abstract)))
             return LIBSSH2_ERROR_BAD_USE;
     }
-    session->socket_state = LIBSSH2_SOCKET_DISCONNECTED;
+    session->socket_state = SSH2_SOCKET_DISCONNECTED;
     libssh2_session_set_blocking(session, 0);
-    for (channel = _libssh2_list_first(&session->channels); channel;
-         channel = _libssh2_list_next(&channel->node)) {
+    for (channel = ssh2_list_first(&session->channels); channel;
+         channel = ssh2_list_next(&channel->node)) {
         if (channel->close_cb) {
             /* local.close 在 upstream 调用 callback 前置位；remote.close 只说明
                收到了服务端关闭包，不能据此判定 SFTP 本地对象已经析构。 */
@@ -195,7 +197,7 @@ int slink_ssh_session_destroy(LIBSSH2_SESSION* session) {
         release_sftp_owned(session, incomplete);
         release_sftp_buffer(session, &incomplete->partial_packet);
         release_sftp_buffer(session, &incomplete->readdir_packet);
-        LIBSSH2_FREE(session, incomplete);
+        SSH2_FREE(session, incomplete);
     }
     return libssh2_session_free(session);
 }

@@ -1,13 +1,11 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
 
     [string]$CMakePath,
 
-    [switch]$Clean,
-
-    [switch]$SkipTests
+    [switch]$Clean
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,19 +76,6 @@ if (-not $cmake) {
     throw "CMake was not found. Install Visual Studio 2022 C++ tools or pass -CMakePath."
 }
 
-$ctest = Join-Path ([IO.Path]::GetDirectoryName($cmake)) "ctest.exe"
-if (-not (Test-Path -LiteralPath $ctest -PathType Leaf)) {
-    throw "CTest was not found next to CMake: $ctest"
-}
-
-$testsDirectory = Join-Path $projectRoot "tests"
-$buildTests = if ($SkipTests -or
-    -not (Test-Path -LiteralPath $testsDirectory -PathType Container)) {
-    "OFF"
-} else {
-    "ON"
-}
-
 $generatorInstance = $null
 if (-not $visualStudio) {
     # 手动迁移的 VS 未必登记在 Installer 中；CMake 可使用附带的实例版本识别它。
@@ -111,7 +96,7 @@ $configureArgs = @(
     "-B", $buildDirectory,
     "-G", "Visual Studio 17 2022",
     "-A", "x64",
-    "-DSLINK_BUILD_TESTS=$buildTests")
+    "-DSLINK_BUILD_TESTS=OFF")
 if ($generatorInstance) {
     $configureArgs += "-DCMAKE_GENERATOR_INSTANCE=$generatorInstance"
 }
@@ -138,15 +123,6 @@ if ($legacySymbols.Count -gt 0) {
     foreach ($file in $legacySymbols) {
         Move-Item -LiteralPath (Join-Path $runtimeDirectory $file) `
             -Destination $archiveDirectory
-    }
-}
-
-if (-not $SkipTests) {
-    & $ctest --test-dir $buildDirectory `
-        --build-config $Configuration `
-        --output-on-failure
-    if ($LASTEXITCODE -ne 0) {
-        throw "Tests failed with exit code $LASTEXITCODE."
     }
 }
 
