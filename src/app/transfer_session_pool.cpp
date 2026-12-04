@@ -31,6 +31,7 @@ struct ServerPool final {
     std::vector<std::shared_ptr<ConnectionSlot>> slots;
     std::size_t waiters{};
     bool connecting{};
+    std::shared_ptr<std::atomic_bool> connecting_cancellation;
     bool closing{};
     std::size_t connection_failures{};
     std::chrono::steady_clock::time_point retry_after{};
@@ -237,6 +238,8 @@ struct TransferSessionPool::State final
         // 先声明所有权再声明锁：异常展开时先解锁，再析构可能等待 Reactor 的新端点。
         std::shared_ptr<ConnectionSlot> pending_connection;
         std::unique_lock lock(mutex);
+        if (stopping || (cancellation && cancellation->load(std::memory_order_acquire)))
+            throw std::runtime_error("SFTP transfer lease cancelled");
         auto& initial = servers[server_id];
         if (initial.closing)
             initial.closing = false;
@@ -328,17 +331,25 @@ struct TransferSessionPool::State final
                         if (!lock.owns_lock())
                             lock.lock();
                         const auto found = state.servers.find(id);
-                        if (found != state.servers.end())
+                        if (found != state.servers.end()) {
                             found->second.connecting = false;
+                            found->second.connecting_cancellation.reset();
+                        }
                         state.changed.notify_all();
                     }
                 } attempt{*this, server_id, lock};
+                auto attempt_cancellation = std::make_shared<std::atomic_bool>(false);
+                available_pool.connecting_cancellation = attempt_cancellation;
                 available_pool.connecting = true;
+                const auto cancelled = [cancellation, attempt_cancellation] {
+                    return attempt_cancellation->load(std::memory_order_acquire) ||
+                           (cancellation && cancellation->load(std::memory_order_acquire));
+                };
                 lock.unlock();
                 Result<std::shared_ptr<transfer::IFileEndpoint>> opened =
                     Status{ErrorCode::io_error, L"无法创建传输专用 SFTP 连接。"};
                 try {
-                    opened = factory(server_id);
+                    opened = factory(server_id, cancelled);
                 } catch (...) {}
                 if (opened) {
                     try {
@@ -348,8 +359,11 @@ struct TransferSessionPool::State final
                     } catch (...) {
                         lock.lock();
                         const auto current = servers.find(server_id);
-                        if (current != servers.end())
+                        if (current != servers.end()) {
                             current->second.connecting = false;
+                            current->second.connecting_cancellation.reset();
+                        }
+                        attempt.active = false;
                         changed.notify_all();
                         // opened 仍可能持有端点，必须先解锁再让它退出作用域。
                         lock.unlock();
@@ -363,7 +377,18 @@ struct TransferSessionPool::State final
                     current->second.waiters = 1;
                 }
                 current->second.connecting = false;
+                current->second.connecting_cancellation.reset();
                 attempt.active = false;
+                if (cancelled() || stopping || current->second.closing) {
+                    // 工厂即使刚成功也不能把取消后的连接发布为租约；在池锁外关闭它。
+                    if (current->second.waiters != 0)
+                        --current->second.waiters;
+                    waiter.active = false;
+                    changed.notify_all();
+                    lock.unlock();
+                    pending_connection.reset();
+                    throw std::runtime_error("SFTP transfer lease cancelled");
+                }
                 if (!opened) {
                     // 网络/协议错误按 1、2、5、10、30 秒退避；认证和主机密钥错误直接
                     // 返回，不进行无意义重试或重复提示用户。
@@ -386,15 +411,6 @@ struct TransferSessionPool::State final
                 }
                 current->second.connection_failures = 0;
                 current->second.retry_after = {};
-                if (stopping || current->second.closing) {
-                    if (current->second.waiters != 0) {
-                        --current->second.waiters;
-                    }
-                    waiter.active = false;
-                    lock.unlock();
-                    pending_connection.reset();
-                    throw std::runtime_error("SFTP transfer pool is closing");
-                }
                 // 步骤 4：新连接先进入池，再启动维护线程并立即以 RAII 租约返回。
                 // 维护线程负责 60 秒保活和 120 秒空闲回收。
                 ensure_maintenance_locked();
@@ -419,6 +435,7 @@ struct TransferSessionPool::State final
     }
 
     ConnectionFactory factory;
+    std::mutex shutdown_mutex;
     mutable std::mutex mutex;
     std::condition_variable changed;
     bool stopping{};
@@ -440,7 +457,8 @@ TransferSessionPool::Acquire(const transfer::FileUri& uri,
     if (!state_) {
         throw std::runtime_error("SFTP transfer pool is unavailable");
     }
-    return state_->Acquire(uri, cancellation);
+    const auto state = state_;
+    return state->Acquire(uri, cancellation);
 }
 
 void TransferSessionPool::CloseServer(const std::string_view server_id) noexcept {
@@ -453,6 +471,8 @@ void TransferSessionPool::CloseServer(const std::string_view server_id) noexcept
         if (found == state_->servers.end())
             return;
         found->second.closing = true;
+        if (found->second.connecting_cancellation)
+            found->second.connecting_cancellation->store(true, std::memory_order_release);
         for (const auto& slot : found->second.slots) {
             if (slot->leased) {
                 slot->close_on_release = true;
@@ -473,9 +493,11 @@ void TransferSessionPool::CloseServer(const std::string_view server_id) noexcept
 }
 
 void TransferSessionPool::Shutdown() noexcept {
-    auto state = std::move(state_);
+    const auto state = state_;
     if (!state)
         return;
+    // 多次/并发 Shutdown 只能由一个调用方 join 维护线程；不占用连接池数据锁。
+    std::scoped_lock shutdown_lock(state->shutdown_mutex);
     std::vector<std::shared_ptr<transfer::IFileEndpoint>> close;
     {
         std::scoped_lock lock(state->mutex);
@@ -483,6 +505,8 @@ void TransferSessionPool::Shutdown() noexcept {
         for (auto& [id, pool] : state->servers) {
             (void)id;
             pool.closing = true;
+            if (pool.connecting_cancellation)
+                pool.connecting_cancellation->store(true, std::memory_order_release);
             for (const auto& slot : pool.slots) {
                 if (slot->leased) {
                     slot->close_on_release = true;

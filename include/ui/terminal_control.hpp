@@ -97,7 +97,9 @@ public:
         }
     };
     // 只有用户明确同意把解码后的 OSC 52 内容写入 Windows 剪贴板时才返回 true。
-    // 未设置回调时控件自行显示确认框；远端读取剪贴板的请求始终拒绝。
+    // 整批终端字节解析完成后异步确认，同一 UI 线程的不同终端也串行展示。
+    // 未设置回调时控件自行显示确认框。
+    // 回调可继续泵消息或关闭控件；远端读取剪贴板的请求始终拒绝。
     using Osc52PromptCallback = std::function<bool(const terminal::TerminalEvent&)>;
 
     TerminalControl();
@@ -109,6 +111,9 @@ public:
     bool Create(HWND parent, HINSTANCE instance, int control_id);
     void SetBounds(int x, int y, int width, int height);
     void Show(bool visible);
+    // 模块切换只短暂复用原活动画布，返回实际保留字节；普通隐藏标签仍应调用 Show(false)。
+    // 调用方分配总预算，超额或设置回收计时器失败时立即释放，不改变终端模型/连接。
+    [[nodiscard]] std::size_t HideForPageSwitch(std::size_t buffer_budget_bytes);
     void ApplyTheme();
     // 只限制回滚，不修改当前屏幕和 SSH/PTY 尺寸；必须在 UI 线程调用。
     void SetScrollbackByteLimit(std::size_t bytes);

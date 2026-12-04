@@ -719,6 +719,7 @@ struct TerminalSessionController::Impl {
     HostKeyApproval host_key_approval;
     StateCallback state_callback;
     std::shared_ptr<terminal::CommandHistoryService> command_history;
+    std::function<std::shared_ptr<terminal::CommandHistoryService>()> history_provider;
     std::shared_ptr<terminal::CachedPathCompletion> cached_paths;
     std::shared_ptr<CompletionValidationService> completion_validation;
     terminal::CompletionRankingFeedback completion_feedback;
@@ -736,6 +737,16 @@ struct TerminalSessionController::Impl {
 
     // 补全协调 1/4：绑定当前标签的采集/查询能力；会话重建时撤销上一次的所有代次。
     void ConfigureClientHistory(PaneSession& pane) {
+        if (!command_history && history_provider && !pane.history_revoked &&
+            !pane.history_context.server_id.empty() &&
+            pane.state.load(std::memory_order_acquire) == PaneConnectionState::Connected) {
+            try {
+                command_history = history_provider();
+            } catch (...) {
+                // 历史初始化失败不能中断已经连接成功的终端；仅停用本轮补全能力。
+                OutputDebugStringW(L"SLink: lazy command history initialization deferred.\n");
+            }
+        }
         pane.CancelHistoryQuery();
         if (completion_validation)
             completion_validation->Cancel(pane.completion_pane_id);
@@ -1140,23 +1151,39 @@ struct TerminalSessionController::Impl {
                     };
                     std::vector<RankedInput> inputs;
                     inputs.reserve(terminal::CommandHistoryService::kMaximumSuggestionCandidates +
-                                   10);
+                                   cached_candidates.size() + 5);
                     const auto add_input = [&](const std::string& command,
                                                bool from_cache,
                                                std::string_view origin,
                                                bool from_history = false,
                                                std::uint64_t uses = 1,
                                                std::int64_t last_used = 0) {
-                        const auto feedback = completion_feedback.MakeToken(
-                            current->history_context, snapshot->directory.path, command);
+                        const bool same_directory =
+                            !snapshot->directory.path.empty() && origin == snapshot->directory.path;
+                        const auto existing = std::ranges::find_if(inputs, [&](const auto& item) {
+                            return *item.command == command;
+                        });
+                        // 先合并来源，避免重复命令反复散列/转码。缓存来源仍须保留，
+                        // 不能因另一目录的同名历史排在前面，就丢掉当前目录的有效候选。
+                        if (existing != inputs.end()) {
+                            existing->from_cache |= from_cache;
+                            if (same_directory && !existing->same_directory) {
+                                existing->origin_directory = origin;
+                                existing->from_history = from_history;
+                            }
+                            existing->same_directory |= same_directory;
+                            existing->frequency = std::max(
+                                existing->frequency, terminal::CompletionFrequencyWeight(uses));
+                            existing->last_used = std::max(existing->last_used, last_used);
+                            return;
+                        }
                         inputs.push_back({&command,
                                           from_cache,
                                           from_history,
-                                          !snapshot->directory.path.empty() &&
-                                              origin == snapshot->directory.path,
+                                          same_directory,
                                           origin,
-                                          feedback,
-                                          completion_feedback.Penalty(feedback),
+                                          {},
+                                          0,
                                           terminal::CompletionFrequencyWeight(uses),
                                           last_used});
                     };
@@ -1175,6 +1202,17 @@ struct TerminalSessionController::Impl {
                     CommandCandidatesGuard wipe_builtins{builtins};
                     for (const auto& item : builtins)
                         add_input(item, false, {});
+                    std::vector<std::string_view> ranking_commands;
+                    ranking_commands.reserve(inputs.size());
+                    for (const auto& item : inputs)
+                        ranking_commands.emplace_back(*item.command);
+                    const auto feedback = completion_feedback.EvaluateBatch(
+                        current->history_context, snapshot->directory.path, ranking_commands);
+                    if (feedback.size() == inputs.size())
+                        for (std::size_t index = 0; index < inputs.size(); ++index) {
+                            inputs[index].feedback = feedback[index].token;
+                            inputs[index].penalty = feedback[index].penalty;
+                        }
                     // 先对全部来源排序，再分配最多五个元数据目标。否则被拒绝的路径可能
                     // 先耗尽校验预算，导致权重更高的候选根本没有机会参与本轮查询。
                     std::stable_sort(
@@ -1221,7 +1259,7 @@ struct TerminalSessionController::Impl {
                             return;
                         std::array<std::optional<std::size_t>, 5> validation_indices{};
                         if (!paths.empty()) {
-                            if (from_history &&
+                            if (from_history && !from_cache &&
                                 std::ranges::any_of(paths,
                                                     [](const auto& path) {
                                                         return path.relative;
@@ -1652,6 +1690,12 @@ void TerminalSessionController::SetCommandHistoryService(
     impl_->completion_feedback.Clear();
     impl_->command_history = std::move(history);
     InvalidateCommandSuggestions(true);
+}
+
+void TerminalSessionController::SetCommandHistoryServiceProvider(
+    std::function<std::shared_ptr<terminal::CommandHistoryService>()> provider) {
+    impl_->history_provider = std::move(provider);
+    InvalidateCommandSuggestions();
 }
 
 void TerminalSessionController::SetCachedPathCompletion(

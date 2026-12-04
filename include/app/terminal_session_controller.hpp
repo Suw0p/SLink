@@ -69,6 +69,9 @@ public:
     void Shutdown();
     void SetStateCallback(StateCallback callback);
     void SetCommandHistoryService(std::shared_ptr<terminal::CommandHistoryService> history);
+    // 首个已验证 POSIX 会话才请求历史能力；仅打开本地主机/设置页不创建历史库。
+    void SetCommandHistoryServiceProvider(
+        std::function<std::shared_ptr<terminal::CommandHistoryService>()> provider);
     void SetCachedPathCompletion(std::shared_ptr<terminal::CachedPathCompletion> cache);
     void SetCompletionValidationService(std::shared_ptr<CompletionValidationService> service);
     void InvalidateCompletionValidation(std::string_view server_id);

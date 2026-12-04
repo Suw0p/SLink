@@ -18,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -60,8 +61,136 @@ struct EncryptedRecord {
     std::vector<unsigned char> ciphertext;
 };
 
+// 独占锁必须跟随 Vault 的完整生命周期，而不是只保护一次写入；否则另一个实例
+// 仍可持有过期的整库快照，并在下一次保存时覆盖本实例已更新的凭据或历史密钥。
+struct VaultHandle {
+    HANDLE value{INVALID_HANDLE_VALUE};
+    VaultHandle() = default;
+    explicit VaultHandle(HANDLE handle) noexcept : value(handle) {}
+    ~VaultHandle() {
+        if (value != INVALID_HANDLE_VALUE)
+            CloseHandle(value);
+    }
+    VaultHandle(VaultHandle&& other) noexcept
+        : value(std::exchange(other.value, INVALID_HANDLE_VALUE)) {}
+    VaultHandle& operator=(VaultHandle&& other) noexcept {
+        if (this != &other) {
+            if (value != INVALID_HANDLE_VALUE)
+                CloseHandle(value);
+            value = std::exchange(other.value, INVALID_HANDLE_VALUE);
+        }
+        return *this;
+    }
+    VaultHandle(const VaultHandle&) = delete;
+    VaultHandle& operator=(const VaultHandle&) = delete;
+};
+
 std::wstring WinError(const wchar_t* operation, DWORD error) {
     return std::wstring(operation) + L" (Windows error " + std::to_wstring(error) + L")";
+}
+
+StorageResult<std::filesystem::path> FinalPath(HANDLE file) {
+    std::vector<wchar_t> buffer(512);
+    for (;;) {
+        const DWORD length = GetFinalPathNameByHandleW(file,
+                                                       buffer.data(),
+                                                       static_cast<DWORD>(buffer.size()),
+                                                       FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (length == 0) {
+            return StorageResult<std::filesystem::path>::Failure(StorageStatus::Error(
+                StorageErrc::io_error, WinError(L"无法规范化凭据库路径", GetLastError())));
+        }
+        if (length < buffer.size())
+            return StorageResult<std::filesystem::path>::Success(
+                std::filesystem::path(std::wstring_view(buffer.data(), length)));
+        buffer.resize(static_cast<std::size_t>(length) + 1);
+    }
+}
+
+StorageResult<std::filesystem::path> NormalizeVaultParent(const std::filesystem::path& path) {
+    // 先规范化目录并锁定请求路径，重复启动无需触碰正在原子替换的 vault.db。
+    VaultHandle parent(CreateFileW(path.parent_path().c_str(),
+                                   FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr,
+                                   OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS,
+                                   nullptr));
+    if (parent.value == INVALID_HANDLE_VALUE) {
+        return StorageResult<std::filesystem::path>::Failure(StorageStatus::Error(
+            StorageErrc::io_error, WinError(L"无法打开凭据库目录", GetLastError())));
+    }
+    auto resolved = FinalPath(parent.value);
+    if (!resolved)
+        return resolved;
+    return StorageResult<std::filesystem::path>::Success(resolved.value() / path.filename());
+}
+
+StorageResult<std::filesystem::path> NormalizeVaultPath(const std::filesystem::path& path) {
+    constexpr DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    VaultHandle file(CreateFileW(path.c_str(),
+                                 FILE_READ_ATTRIBUTES,
+                                 sharing,
+                                 nullptr,
+                                 OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL,
+                                 nullptr));
+    if (file.value != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION information{};
+        if (!GetFileInformationByHandle(file.value, &information)) {
+            return StorageResult<std::filesystem::path>::Failure(StorageStatus::Error(
+                StorageErrc::io_error, WinError(L"无法检查凭据库文件", GetLastError())));
+        }
+        // 硬链接没有唯一规范文件名；两个目录下的链接会产生不同的旁路锁文件。
+        // 明确拒绝此特殊存储方式，避免貌似已加锁却仍允许两个快照并行写入。
+        if (information.nNumberOfLinks > 1) {
+            return StorageResult<std::filesystem::path>::Failure(
+                StorageStatus::Error(StorageErrc::invalid_argument,
+                                     L"凭据库不能使用多硬链接文件，请改用独立的普通文件后重试。"));
+        }
+        return FinalPath(file.value);
+    }
+    const DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND) {
+        return StorageResult<std::filesystem::path>::Failure(
+            StorageStatus::Error(StorageErrc::io_error, WinError(L"无法检查凭据库路径", error)));
+    }
+    // 尚无数据库时，调用方已经按真实目录取得生命周期锁；不创建数据库/密钥。
+    return StorageResult<std::filesystem::path>::Success(path);
+}
+
+StorageStatus AcquireVaultLock(const std::filesystem::path& path, VaultHandle& lifetime_lock) {
+    auto marker = path;
+    marker += L".lock";
+    VaultHandle opened(CreateFileW(marker.c_str(),
+                                   GENERIC_READ | GENERIC_WRITE,
+                                   0,
+                                   nullptr,
+                                   OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
+                                   nullptr));
+    if (opened.value == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) {
+            return StorageStatus::Error(StorageErrc::already_exists,
+                                        L"凭据库正在被另一个 SLink 实例使用，请关闭该实例后重试。");
+        }
+        return StorageStatus::Error(StorageErrc::io_error,
+                                    WinError(L"无法独占打开凭据库锁文件", error));
+    }
+    BY_HANDLE_FILE_INFORMATION information{};
+    if (!GetFileInformationByHandle(opened.value, &information)) {
+        return StorageStatus::Error(StorageErrc::io_error,
+                                    WinError(L"无法检查凭据库锁文件", GetLastError()));
+    }
+    if (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        return StorageStatus::Error(StorageErrc::invalid_argument,
+                                    L"凭据库锁文件不能是符号链接或其它重解析点。");
+    }
+    // 空 marker 不含秘密，也不依赖“文件存在”判断占用；正常退出或崩溃后由系统
+    // 释放独占句柄，遗留的零字节文件不会阻止后续打开。
+    lifetime_lock = std::move(opened);
+    return StorageStatus::Ok();
 }
 
 template <typename UInt> void AppendUnsigned(std::vector<std::byte>& output, UInt value) {
@@ -95,14 +224,14 @@ std::uint64_t Fnv1a(std::span<const std::byte> bytes) {
 }
 
 StorageResult<std::vector<std::byte>> ReadVaultFile(const std::filesystem::path& path) {
-    HANDLE file = CreateFileW(path.c_str(),
-                              GENERIC_READ,
-                              FILE_SHARE_READ,
-                              nullptr,
-                              OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL,
-                              nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+    VaultHandle file(CreateFileW(path.c_str(),
+                                 GENERIC_READ,
+                                 FILE_SHARE_READ,
+                                 nullptr,
+                                 OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL,
+                                 nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
         return StorageResult<std::vector<std::byte>>::Failure(StorageStatus::Error(
             error == ERROR_FILE_NOT_FOUND ? StorageErrc::not_found : StorageErrc::io_error,
@@ -110,10 +239,9 @@ StorageResult<std::vector<std::byte>> ReadVaultFile(const std::filesystem::path&
                                           : WinError(L"Cannot open vault", error)));
     }
     LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
+    if (!GetFileSizeEx(file.value, &size) || size.QuadPart < 0 ||
         static_cast<unsigned long long>(size.QuadPart) > kMaxVaultBytes) {
         const DWORD error = GetLastError();
-        CloseHandle(file);
         return StorageResult<std::vector<std::byte>>::Failure(StorageStatus::Error(
             StorageErrc::corrupt_data,
             error == ERROR_SUCCESS ? L"Vault file is too large"
@@ -125,15 +253,13 @@ StorageResult<std::vector<std::byte>> ReadVaultFile(const std::filesystem::path&
         const DWORD chunk = static_cast<DWORD>(
             (std::min<std::size_t>)(bytes.size() - offset, std::numeric_limits<DWORD>::max()));
         DWORD read = 0;
-        if (!::ReadFile(file, bytes.data() + offset, chunk, &read, nullptr) || read == 0) {
+        if (!::ReadFile(file.value, bytes.data() + offset, chunk, &read, nullptr) || read == 0) {
             const DWORD error = GetLastError();
-            CloseHandle(file);
             return StorageResult<std::vector<std::byte>>::Failure(
                 StorageStatus::Error(StorageErrc::io_error, WinError(L"Cannot read vault", error)));
         }
         offset += read;
     }
-    CloseHandle(file);
     return StorageResult<std::vector<std::byte>>::Success(std::move(bytes));
 }
 
@@ -141,33 +267,53 @@ StorageStatus WriteVaultAtomically(const std::filesystem::path& path,
                                    std::span<const std::byte> bytes) {
     auto pending = path;
     pending += L".pending";
-    HANDLE file = CreateFileW(
-        pending.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+    // OPEN_ALWAYS 不先截断：先以“不跟随重解析点”取得独占句柄，验证文件身份后才
+    // 清空。预先放置的 .pending 符号链接/硬链接不能借本程序覆盖树外的其它文件。
+    VaultHandle file(CreateFileW(pending.c_str(),
+                                 GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                                 0,
+                                 nullptr,
+                                 OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
+                                 nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) {
         return StorageStatus::Error(StorageErrc::io_error,
                                     WinError(L"Cannot create pending vault", GetLastError()));
     }
+    BY_HANDLE_FILE_INFORMATION information{};
+    if (!GetFileInformationByHandle(file.value, &information))
+        return StorageStatus::Error(StorageErrc::io_error,
+                                    WinError(L"Cannot inspect pending vault", GetLastError()));
+    if ((information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        information.nNumberOfLinks > 1)
+        return StorageStatus::Error(StorageErrc::invalid_argument,
+                                    L"Pending vault file cannot be a reparse point or hard link");
+    LARGE_INTEGER beginning{};
+    if (!SetFilePointerEx(file.value, beginning, nullptr, FILE_BEGIN) || !SetEndOfFile(file.value))
+        return StorageStatus::Error(StorageErrc::io_error,
+                                    WinError(L"Cannot truncate pending vault", GetLastError()));
     std::size_t offset = 0;
     while (offset < bytes.size()) {
         const DWORD chunk = static_cast<DWORD>(
             (std::min<std::size_t>)(bytes.size() - offset, std::numeric_limits<DWORD>::max()));
         DWORD written = 0;
-        if (!WriteFile(file, bytes.data() + offset, chunk, &written, nullptr) || written == 0) {
+        if (!WriteFile(file.value, bytes.data() + offset, chunk, &written, nullptr) ||
+            written == 0) {
             const DWORD error = GetLastError();
-            CloseHandle(file);
+            file = VaultHandle{};
             DeleteFileW(pending.c_str());
             return StorageStatus::Error(StorageErrc::io_error,
                                         WinError(L"Cannot write vault", error));
         }
         offset += written;
     }
-    if (!FlushFileBuffers(file)) {
+    if (!FlushFileBuffers(file.value)) {
         const DWORD error = GetLastError();
-        CloseHandle(file);
+        file = VaultHandle{};
         DeleteFileW(pending.c_str());
         return StorageStatus::Error(StorageErrc::io_error, WinError(L"Cannot flush vault", error));
     }
-    CloseHandle(file);
+    file = VaultHandle{};
     if (!MoveFileExW(
             pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD error = GetLastError();
@@ -178,35 +324,42 @@ StorageStatus WriteVaultAtomically(const std::filesystem::path& path,
     return StorageStatus::Ok();
 }
 
-StorageResult<std::array<std::byte, kPortableKeyBytes>>
-ReadPortableKey(const std::filesystem::path& path) {
-    std::array<std::byte, kPortableKeyBytes> key{};
-    HANDLE file = CreateFileW(path.c_str(),
-                              GENERIC_READ,
-                              FILE_SHARE_READ,
-                              nullptr,
-                              OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL,
-                              nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+StorageResult<SecureBuffer> ReadPortableKey(const std::filesystem::path& path) {
+    VaultHandle file(CreateFileW(path.c_str(),
+                                 GENERIC_READ,
+                                 FILE_SHARE_READ,
+                                 nullptr,
+                                 OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                                 nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        return StorageResult<decltype(key)>::Failure(StorageStatus::Error(
+        return StorageResult<SecureBuffer>::Failure(StorageStatus::Error(
             error == ERROR_FILE_NOT_FOUND ? StorageErrc::not_found : StorageErrc::io_error,
             error == ERROR_FILE_NOT_FOUND ? L"Portable vault key does not exist"
                                           : WinError(L"Cannot open portable vault key", error)));
     }
+    BY_HANDLE_FILE_INFORMATION information{};
+    if (!GetFileInformationByHandle(file.value, &information))
+        return StorageResult<SecureBuffer>::Failure(StorageStatus::Error(
+            StorageErrc::io_error, WinError(L"Cannot inspect portable vault key", GetLastError())));
+    if (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        return StorageResult<SecureBuffer>::Failure(StorageStatus::Error(
+            StorageErrc::invalid_argument, L"Portable vault key cannot be a reparse point"));
+    // 只移动锁页缓冲的所有权；std::array 的“移动”仍会留下普通栈内存密钥副本。
+    // 分配、读取、返回或解锁任一步失败时，RAII 都会清零缓冲并释放文件句柄。
+    SecureBuffer key(kPortableKeyBytes);
     DWORD read = 0;
-    const BOOL ok = ReadFile(file, key.data(), static_cast<DWORD>(key.size()), &read, nullptr);
+    const BOOL ok =
+        ReadFile(file.value, key.bytes().data(), static_cast<DWORD>(key.size()), &read, nullptr);
     LARGE_INTEGER size{};
-    const BOOL size_ok = GetFileSizeEx(file, &size);
-    CloseHandle(file);
+    const BOOL size_ok = GetFileSizeEx(file.value, &size);
     if (!ok || !size_ok || read != key.size() ||
         size.QuadPart != static_cast<LONGLONG>(key.size())) {
-        sodium_memzero(key.data(), key.size());
-        return StorageResult<decltype(key)>::Failure(StorageStatus::Error(
+        return StorageResult<SecureBuffer>::Failure(StorageStatus::Error(
             StorageErrc::corrupt_data, L"Portable vault key has an invalid size"));
     }
-    return StorageResult<decltype(key)>::Success(std::move(key));
+    return StorageResult<SecureBuffer>::Success(std::move(key));
 }
 
 StorageStatus WritePortableKey(const std::filesystem::path& path, std::span<const std::byte> key) {
@@ -246,6 +399,10 @@ StorageStatus ValidateVaultKey(const std::string& key) {
 struct Vault::Impl {
     explicit Impl(std::filesystem::path vault_path) : path(std::move(vault_path)) {}
     std::filesystem::path path;
+#if defined(SLINK_USE_LIBSODIUM)
+    // 声明早于密钥与密文成员，逆序析构保证清零主密钥之后才释放跨实例锁。
+    VaultHandle lifetime_lock;
+#endif
     mutable std::mutex mutex;
 
 #if defined(SLINK_USE_LIBSODIUM)
@@ -470,6 +627,22 @@ template <typename VaultImpl> StorageStatus SaveVault(const VaultImpl& impl) {
     return WriteVaultAtomically(impl.path, bytes);
 }
 
+// 保存会分配序列化缓冲，也可能在打开临时文件前抛异常。旧节点必须一直保留到提交
+// 成功；node_type 的恢复不分配内存，因此 OOM 回滚本身不会再次依赖分配器。
+template <typename Records> struct RecordRollback {
+    Records& records;
+    const std::string& key;
+    typename Records::node_type previous;
+    bool committed{};
+    ~RecordRollback() {
+        if (committed)
+            return;
+        records.erase(key);
+        if (!previous.empty())
+            records.insert(std::move(previous));
+    }
+};
+
 } // namespace
 #endif
 
@@ -499,7 +672,7 @@ StorageResult<std::unique_ptr<Vault>> Vault::Open(const std::filesystem::path& v
         return StorageResult<std::unique_ptr<Vault>>::Failure(
             StorageStatus::Error(StorageErrc::backend_error, L"libsodium initialization failed"));
     }
-    if (vault_path.empty() || !vault_path.is_absolute()) {
+    if (vault_path.empty() || !vault_path.is_absolute() || vault_path.filename().empty()) {
         return StorageResult<std::unique_ptr<Vault>>::Failure(
             StorageStatus::Error(StorageErrc::invalid_argument, L"Vault path must be absolute"));
     }
@@ -508,7 +681,27 @@ StorageResult<std::unique_ptr<Vault>> Vault::Open(const std::filesystem::path& v
         return StorageResult<std::unique_ptr<Vault>>::Failure(
             StorageStatus::Error(StorageErrc::io_error, L"Vault parent directory does not exist"));
     }
-    auto impl = std::make_unique<Impl>(vault_path.lexically_normal());
+    auto requested = NormalizeVaultParent(vault_path.lexically_normal());
+    if (!requested)
+        return StorageResult<std::unique_ptr<Vault>>::Failure(requested.status());
+    auto impl = std::make_unique<Impl>(std::move(requested).value());
+    if (auto status = AcquireVaultLock(impl->path, impl->lifetime_lock); !status)
+        return StorageResult<std::unique_ptr<Vault>>::Failure(std::move(status));
+    auto normalized = NormalizeVaultPath(impl->path);
+    if (!normalized)
+        return StorageResult<std::unique_ptr<Vault>>::Failure(normalized.status());
+    const auto same_path =
+        CompareStringOrdinal(impl->path.c_str(), -1, normalized.value().c_str(), -1, TRUE) ==
+        CSTR_EQUAL;
+    if (!same_path) {
+        // 文件符号链接或短文件名还可能指向另一个目标名。先拿目标锁再释放过渡锁，
+        // 全程非阻塞，既不留未保护窗口，也不会因两个别名的竞争形成等待死锁。
+        VaultHandle target_lock;
+        if (auto status = AcquireVaultLock(normalized.value(), target_lock); !status)
+            return StorageResult<std::unique_ptr<Vault>>::Failure(std::move(status));
+        impl->lifetime_lock = std::move(target_lock);
+    }
+    impl->path = std::move(normalized).value();
     auto bytes = ReadVaultFile(impl->path);
     if (bytes) {
         if (auto status = DeserializeVault(bytes.value(), *impl); !status) {
@@ -549,12 +742,19 @@ StorageStatus Vault::Initialize(std::span<const std::byte> master_password) {
     impl_->verifier = std::move(verifier).value();
     impl_->master_key = std::move(key).value();
     impl_->initialized = true;
+    struct InitializeRollback {
+        Impl& impl;
+        bool committed{};
+        ~InitializeRollback() {
+            if (!committed) {
+                impl.master_key = {};
+                impl.verifier = {};
+                impl.initialized = false;
+            }
+        }
+    } rollback{*impl_};
     auto status = SaveVault(*impl_);
-    if (!status) {
-        impl_->master_key = {};
-        impl_->verifier = {};
-        impl_->initialized = false;
-    }
+    rollback.committed = status.ok();
     return status;
 #endif
 }
@@ -601,26 +801,23 @@ StorageStatus Vault::UnlockPortable() {
     }
 
     if (!portable_key) {
-        std::array<std::byte, kPortableKeyBytes> generated{};
-        randombytes_buf(generated.data(), generated.size());
-        if (auto status = WritePortableKey(key_path, generated); !status) {
-            sodium_memzero(generated.data(), generated.size());
+        SecureBuffer generated(kPortableKeyBytes);
+        randombytes_buf(generated.bytes().data(), generated.size());
+        if (auto status = WritePortableKey(key_path, generated.bytes()); !status) {
             return status;
         }
-        portable_key = StorageResult<decltype(generated)>::Success(std::move(generated));
+        portable_key = StorageResult<SecureBuffer>::Success(std::move(generated));
     }
 
     // 步骤 2：已有 vault.db 用密钥校验 verifier，新库则用同一密钥初始化。无论结果
-    // 如何，栈上的 portable_key 都在返回前清零，只保留锁页 master_key 副本。
+    // 如何，portable_key 都由 RAII 在正常返回和异常展开时清零，只保留锁页 master_key。
     bool initialized = false;
     {
         std::scoped_lock lock(impl_->mutex);
         initialized = impl_->initialized;
     }
-    auto& bytes = portable_key.value();
-    StorageStatus status = initialized ? Unlock(bytes) : Initialize(bytes);
-    sodium_memzero(bytes.data(), bytes.size());
-    return status;
+    const auto bytes = portable_key.value().bytes();
+    return initialized ? Unlock(bytes) : Initialize(bytes);
 #endif
 }
 
@@ -667,15 +864,10 @@ StorageStatus Vault::Put(std::string key, std::span<const std::byte> secret) {
     if (!encrypted) {
         return encrypted.status();
     }
-    auto old = impl_->records.extract(key);
+    RecordRollback rollback{impl_->records, key, impl_->records.extract(key)};
     impl_->records.emplace(key, std::move(encrypted).value());
     auto status = SaveVault(*impl_);
-    if (!status) {
-        impl_->records.erase(key);
-        if (!old.empty()) {
-            impl_->records.insert(std::move(old));
-        }
-    }
+    rollback.committed = status.ok();
     return status;
 #endif
 }
@@ -720,10 +912,9 @@ StorageStatus Vault::Remove(const std::string& key) {
     if (old.empty()) {
         return StorageStatus::Error(StorageErrc::not_found, L"Secret does not exist");
     }
+    RecordRollback rollback{impl_->records, key, std::move(old)};
     auto status = SaveVault(*impl_);
-    if (!status) {
-        impl_->records.insert(std::move(old));
-    }
+    rollback.committed = status.ok();
     return status;
 #endif
 }

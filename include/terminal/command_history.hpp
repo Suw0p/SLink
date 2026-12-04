@@ -61,7 +61,9 @@ struct CommandHistoryPage {
 };
 
 // 完成回调在唯一历史工作线程执行。调用方必须通过 UI dispatcher 投递且校验窗格代次，
-// 不得在回调中直接访问 HWND，也不得在工作线程调用 Shutdown。
+// 不得在回调中直接访问 HWND；worker/TLS调用Shutdown仅请求停止，真正join由所有者线程完成。
+// Windows DLL_THREAD_DETACH 中不能阻塞或调用可能创建线程的复杂API；该限制同样适用于TLS析构。
+// 服务本身须由所有者线程销毁，不能在其自己的回调或TLS析构中销毁最后一个引用。
 // 异步方法返回 true 表示已接收并会回调（若提供 done）；false 表示队列已满/停止，
 // 没有回调，UI 必须自行结束 loading。已接收的过期查询回调失败但绝不附带旧正文。
 // 查询文本载荷自行管理擦除，排队拒绝、拥挤降级及消费者异常也不会跳过释放。
@@ -87,6 +89,8 @@ public:
     // 仅打开独立历史库，获取一次专用密钥后不再持有 Vault 引用。密钥缺失且库已有记录
     // 时安全失败，绝不换一个新密钥覆盖旧记录。实例由应用级 shared_ptr 共用。
     // persist_key 只在创建/轮换历史密钥时调用；回调宿主须活到 Shutdown 完成。
+    // 打开不启动线程；首次入队按需启动，空闲5秒且无待写/清理任务时回收线程与pager缓存。
+    // 退场不丢弃运行期密文，后续请求可重新启动；真正销毁只发生在Shutdown。
     static storage::StorageResult<std::shared_ptr<CommandHistoryService>>
     Open(const std::filesystem::path& path, storage::Vault& vault, KeyPersistence persist_key = {});
     ~CommandHistoryService();

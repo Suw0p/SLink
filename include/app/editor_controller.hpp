@@ -86,6 +86,11 @@ struct EditorControllerTestAccess {
     static void Reopen(EditorController& controller, transfer::FileUri uri);
     static std::size_t PendingUiTasks(const EditorController& controller);
     static bool RetryScheduled(const EditorController& controller);
+    static void FailWorkerStarts(EditorController& controller, unsigned count);
+    static void FailTaskCaptures(EditorController& controller, unsigned count);
+    static void FailShutdownUiUpdate(EditorController& controller, unsigned update);
+    static std::size_t WorkerCount(const EditorController& controller);
+    static void RequestDiff(EditorController& controller, ui::EditorDocumentId id);
 };
 #endif
 

@@ -220,6 +220,47 @@ std::uint8_t CompletionRankingFeedback::Penalty(const Token& token) const noexce
     }
 }
 
+std::vector<CompletionRankingFeedback::Evaluation> CompletionRankingFeedback::EvaluateBatch(
+    const HistoryContext& context,
+    std::string_view cwd,
+    std::span<const std::string_view> commands) const noexcept {
+    try {
+        // 三个来源最多69项。API仍显式有界，不能被误用于整库批量保留令牌。
+        if (!impl_ || commands.size() > 128)
+            return {};
+        std::vector<Evaluation> result(commands.size());
+        if (commands.empty() || !ValidInputs(context, cwd, "probe"))
+            return result;
+        std::scoped_lock lock(impl_->mutex);
+        const auto server = impl_->Hash("completion-server-v1", {context.server_id});
+        const auto scope =
+            impl_->Hash("completion-scope-v1",
+                        {context.server_id, context.username, context.target_identity, cwd});
+        if (!server || !scope)
+            return {};
+        impl_->Prune(impl_->clock());
+        const auto scope_bytes =
+            std::string_view(reinterpret_cast<const char*>(scope->data()), scope->size());
+        for (std::size_t index = 0; index < commands.size(); ++index) {
+            const auto command = commands[index];
+            if (command.empty() || command.size() > CommandHistoryService::kMaximumCommandBytes)
+                continue;
+            const auto candidate = impl_->Hash("completion-candidate-v1", {scope_bytes, command});
+            if (!candidate)
+                continue;
+            auto& evaluated = result[index];
+            evaluated.token = {*server, *scope, *candidate, true};
+            const auto found = impl_->entries.find(*candidate);
+            if (found != impl_->entries.end() && found->second.server == *server &&
+                found->second.scope == *scope)
+                evaluated.penalty = found->second.level;
+        }
+        return result;
+    } catch (...) {
+        return {};
+    }
+}
+
 void CompletionRankingFeedback::Reject(const Token& token) noexcept {
     try {
         if (!impl_ || !impl_->algorithm || !token.valid)

@@ -1,10 +1,11 @@
 #include "terminal/cached_path_completion.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -300,6 +301,125 @@ std::optional<std::string> LookupDirectory(std::string_view base, std::string_vi
     }
     return result;
 }
+// 连续有界 top-k：最大堆根部为当前最差名称，开放寻址表仅保存堆下标。
+// 不为每个枚举项分配树/哈希节点，临时空间最多8192视图和16384个32位索引。
+class BoundedNameSelection final {
+public:
+    struct Name {
+        std::string_view text;
+        std::uint32_t bucket{};
+        bool directory{};
+    };
+    explicit BoundedNameSelection(std::size_t input_count)
+        : limit_((std::min)(input_count, CachedPathCompletion::kMaximumEntries)),
+          table_(std::bit_ceil((std::max)(std::size_t{2}, limit_ * 2)), empty) {
+        names_.reserve(limit_);
+    }
+    void Add(std::string_view text, bool directory) {
+        if (!limit_)
+            return;
+        const bool full = names_.size() == limit_;
+        Name candidate{text, 0, directory};
+        if (full && !Less(candidate, names_.front()))
+            return; // 已不可能进入前 k；同名目录升级也一定优于文件，因而不会被误跳过。
+        if (deleted_ >= (std::max)(std::size_t{1}, limit_ / 2))
+            Reindex();
+        const auto bucket = Find(text);
+        if (table_[bucket] != empty && table_[bucket] != deleted) {
+            const auto index = table_[bucket];
+            if (directory && !names_[index].directory) {
+                names_[index].directory = true;
+                Down(index);
+            }
+            return;
+        }
+        candidate.bucket = static_cast<std::uint32_t>(bucket);
+        if (full) {
+            table_[names_.front().bucket] = deleted;
+            ++deleted_;
+            names_.front() = candidate;
+            if (table_[bucket] == deleted)
+                --deleted_;
+            table_[bucket] = 0;
+            Down(0);
+        } else {
+            const auto index = names_.size();
+            names_.push_back(candidate);
+            if (table_[bucket] == deleted)
+                --deleted_;
+            table_[bucket] = static_cast<std::uint32_t>(index);
+            Up(index);
+        }
+    }
+    const std::vector<Name>& Finish() {
+        std::sort(names_.begin(), names_.end(), Less);
+        return names_; // 选择结束后不再访问下标索引。
+    }
+
+private:
+    enum : std::uint32_t {
+        empty = UINT32_MAX,
+        deleted = UINT32_MAX - 1
+    };
+    static bool Less(const Name& a, const Name& b) noexcept {
+        return a.directory != b.directory ? a.directory > b.directory : a.text < b.text;
+    }
+    std::size_t Find(std::string_view text) const noexcept {
+        const auto mask = table_.size() - 1;
+        auto bucket = std::hash<std::string_view>{}(text)&mask;
+        auto reusable = table_.size();
+        for (;;) {
+            const auto index = table_[bucket];
+            if (index == empty)
+                return reusable == table_.size() ? bucket : reusable;
+            if (index == deleted) {
+                if (reusable == table_.size())
+                    reusable = bucket;
+            } else if (names_[index].text == text)
+                return bucket;
+            bucket = (bucket + 1) & mask;
+        }
+    }
+    void Reindex() {
+        std::fill(table_.begin(), table_.end(), empty);
+        deleted_ = 0;
+        for (std::size_t index = 0; index < names_.size(); ++index) {
+            const auto bucket = Find(names_[index].text);
+            names_[index].bucket = static_cast<std::uint32_t>(bucket);
+            table_[bucket] = static_cast<std::uint32_t>(index);
+        }
+    }
+    void Swap(std::size_t a, std::size_t b) noexcept {
+        std::swap(names_[a], names_[b]);
+        table_[names_[a].bucket] = static_cast<std::uint32_t>(a);
+        table_[names_[b].bucket] = static_cast<std::uint32_t>(b);
+    }
+    void Up(std::size_t index) noexcept {
+        while (index) {
+            const auto parent = (index - 1) / 2;
+            if (!Less(names_[parent], names_[index]))
+                return;
+            Swap(parent, index);
+            index = parent;
+        }
+    }
+    void Down(std::size_t index) noexcept {
+        for (;;) {
+            auto child = index * 2 + 1;
+            if (child >= names_.size())
+                return;
+            if (child + 1 < names_.size() && Less(names_[child], names_[child + 1]))
+                ++child;
+            if (!Less(names_[index], names_[child]))
+                return;
+            Swap(index, child);
+            index = child;
+        }
+    }
+    std::size_t limit_, deleted_{};
+    std::vector<Name> names_;
+    std::vector<std::uint32_t> table_;
+};
 } // namespace
 
 struct CachedPathCompletion::Impl {
@@ -309,8 +429,29 @@ struct CachedPathCompletion::Impl {
     };
     struct Snapshot {
         std::vector<Name> names;
+        std::size_t directory_count{};
         TimePoint updated;
         std::size_t bytes{};
+
+        std::array<std::span<const Name>, 2>
+        PrefixRanges(std::string_view prefix, bool directories = true, bool files = true) const {
+            std::array<std::span<const Name>, 2> result{};
+            const auto fill = [&](std::size_t slot, auto first, auto last) {
+                first = std::lower_bound(first, last, prefix, [](const Name& name, auto value) {
+                    return name.text < value;
+                });
+                last = std::partition_point(first, last, [&](const Name& name) {
+                    return name.text.starts_with(prefix);
+                });
+                result[slot] = {first, last};
+            };
+            const auto middle = names.begin() + static_cast<std::ptrdiff_t>(directory_count);
+            if (directories)
+                fill(0, names.begin(), middle);
+            if (files)
+                fill(1, middle, names.end());
+            return result;
+        }
     };
     struct Session {
         std::string server_id, home;
@@ -323,6 +464,8 @@ struct CachedPathCompletion::Impl {
     Clock clock;
     std::uint64_t next_generation{};
     mutable std::uint64_t revision{1};
+    std::shared_ptr<ExpiryCallback> expiry_callback;
+    std::shared_ptr<const int> lifetime = std::make_shared<const int>(0);
 
     explicit Impl(Clock value) : clock(std::move(value)) {
         if (!clock)
@@ -356,6 +499,20 @@ struct CachedPathCompletion::Impl {
         }
     }
 
+    std::optional<TimePoint> NextExpiry() const noexcept {
+        std::optional<TimePoint> result;
+        for (const auto& [key, session] : sessions) {
+            (void)key;
+            for (const auto& [path, snapshot] : session.directories) {
+                (void)path;
+                const auto expiry = snapshot->updated + kLifetime;
+                if (!result || expiry < *result)
+                    result = expiry;
+            }
+        }
+        return result;
+    }
+
     bool EvictOldestDirectory() const {
         Session* oldest_session{};
         std::string_view oldest_path;
@@ -375,6 +532,13 @@ struct CachedPathCompletion::Impl {
         ++revision;
         return true;
     }
+};
+
+struct CachedPathCompletion::PreparedDirectory {
+    std::weak_ptr<const int> owner;
+    std::string key, path;
+    std::uint64_t generation{};
+    std::shared_ptr<const Impl::Snapshot> snapshot;
 };
 
 CachedPathCompletion::CachedPathCompletion(Clock clock)
@@ -452,75 +616,156 @@ void CachedPathCompletion::Clear() noexcept {
     } catch (...) {}
 }
 
-void CachedPathCompletion::StoreDirectory(
-    const HistoryContext& identity,
-    std::uint64_t generation,
-    const transfer::FileUri& directory,
-    std::span<const transfer::DirectoryEntry> entries) noexcept {
+void CachedPathCompletion::SetExpiryCallback(ExpiryCallback callback) {
+    auto replacement = callback ? std::make_shared<ExpiryCallback>(std::move(callback)) : nullptr;
+    std::shared_ptr<ExpiryCallback> previous;
+    std::optional<TimePoint> expiry;
+    {
+        std::scoped_lock lock(impl_->mutex);
+        previous = std::exchange(impl_->expiry_callback, replacement);
+        expiry = impl_->NextExpiry();
+    }
+    // 回调及其捕获的析构都在锁外，允许宿主重入 Clear/next_expiry。
+    if (replacement && expiry)
+        try {
+            (*replacement)(*expiry);
+        } catch (...) {}
+}
+
+void CachedPathCompletion::CollectExpired() noexcept {
+    try {
+        const auto now = impl_->clock();
+        std::scoped_lock lock(impl_->mutex);
+        impl_->Prune(now);
+    } catch (...) {}
+}
+
+std::optional<CachedPathCompletion::TimePoint> CachedPathCompletion::next_expiry() const noexcept {
+    try {
+        std::scoped_lock lock(impl_->mutex);
+        return impl_->NextExpiry();
+    } catch (...) {
+        return {};
+    }
+}
+
+CachedPathCompletion::PreparedDirectoryPtr
+CachedPathCompletion::PrepareDirectory(const HistoryContext& identity,
+                                       std::uint64_t generation,
+                                       const transfer::FileUri& directory,
+                                       std::span<const transfer::DirectoryEntry> entries,
+                                       const Cancellation& cancelled) const noexcept {
     try {
         auto path = DirectoryPath(directory.path());
         if (!generation || !ValidIdentity(identity) || !directory.is_sftp() ||
             directory.authority() != identity.server_id || !path)
-            return;
+            return {};
+        if (cancelled && cancelled())
+            return {};
+        const auto key = IdentityKey(identity);
+        {
+            std::scoped_lock lock(impl_->mutex);
+            const auto found = impl_->sessions.find(key);
+            if (found == impl_->sessions.end() || found->second.generation != generation)
+                return {};
+        }
         auto snapshot = std::make_shared<Impl::Snapshot>();
         snapshot->updated = impl_->clock();
         snapshot->bytes = path->size();
-        // 仅保存已有枚举结果的有界视图，先按确定顺序挑选，再复制明文名称。即使远端
-        // 枚举顺序变化，超过预算时也保留相同条目；8000项目录不再截断在前512项。
-        struct NameView {
-            std::string_view text;
-            bool directory{};
-        };
-        const auto order = [](const NameView& a, const NameView& b) {
-            return a.directory != b.directory ? a.directory > b.directory : a.text < b.text;
-        };
-        std::set<NameView, decltype(order)> selected(order);
+        BoundedNameSelection selection(entries.size());
+        auto child_prefix = *path;
+        if (child_prefix.back() != '/')
+            child_prefix += '/';
+        std::size_t inspected{};
         for (const auto& entry : entries) {
+            if ((inspected++ % 256) == 0 && cancelled && cancelled())
+                return {};
             if (!SafeName(entry.name) ||
                 (entry.stat.kind != transfer::FileKind::Directory &&
                  entry.stat.kind != transfer::FileKind::Regular) ||
                 !entry.uri.is_sftp() || entry.uri.authority() != identity.server_id)
                 continue;
-            const auto slash = entry.uri.path().rfind('/');
-            const auto parent = DirectoryPath(entry.uri.path().substr(0, slash == 0 ? 1 : slash));
-            if (!parent || *parent != *path || entry.uri.path().substr(slash + 1) != entry.name)
+            const std::string_view entry_path = entry.uri.path();
+            if (entry_path.size() != child_prefix.size() + entry.name.size() ||
+                !entry_path.starts_with(child_prefix) ||
+                entry_path.substr(child_prefix.size()) != entry.name)
                 continue;
             const bool is_directory = entry.stat.kind == transfer::FileKind::Directory;
-            const auto duplicate = selected.find({entry.name, !is_directory});
-            if (duplicate != selected.end()) {
-                if (!is_directory)
-                    continue;
-                selected.erase(duplicate); // 异常重复名称按既有规则优先保留目录。
-            }
-            selected.insert({entry.name, is_directory});
-            if (selected.size() > kMaximumEntries)
-                selected.erase(std::prev(selected.end()));
+            selection.Add(entry.name, is_directory);
         }
+        const auto& selected = selection.Finish();
         snapshot->names.reserve(selected.size());
         for (const auto& name : selected) {
             if (name.text.size() > kMaximumPayloadBytes - snapshot->bytes)
                 continue;
             snapshot->bytes += name.text.size();
             snapshot->names.push_back({std::string(name.text), name.directory});
+            if (name.directory)
+                ++snapshot->directory_count;
         }
-        const auto key = IdentityKey(identity);
-        std::scoped_lock lock(impl_->mutex);
-        impl_->Prune(snapshot->updated);
-        auto found = impl_->sessions.find(key);
-        if (found == impl_->sessions.end() || found->second.generation != generation)
-            return;
-        ++impl_->revision;
-        found->second.directories.erase(*path);
-        auto total = impl_->Stats();
-        while (total.directories >= kMaximumDirectories ||
-               total.entries + snapshot->names.size() > kMaximumEntries ||
-               total.payload_bytes + snapshot->bytes > kMaximumPayloadBytes) {
-            if (!impl_->EvictOldestDirectory())
+        if (cancelled && cancelled())
+            return {};
+        auto prepared = std::make_shared<PreparedDirectory>();
+        prepared->owner = impl_->lifetime;
+        prepared->key = key;
+        prepared->path = std::move(*path);
+        prepared->generation = generation;
+        prepared->snapshot = std::move(snapshot);
+        return prepared;
+    } catch (...) {
+        return {};
+    }
+}
+
+void CachedPathCompletion::PublishDirectory(PreparedDirectoryPtr prepared) noexcept {
+    if (!prepared || prepared->owner.lock() != impl_->lifetime)
+        return;
+    try {
+        std::shared_ptr<ExpiryCallback> notify;
+        std::optional<TimePoint> expiry;
+        {
+            std::scoped_lock lock(impl_->mutex);
+            const auto now = impl_->clock();
+            impl_->Prune(now);
+            if (now - prepared->snapshot->updated >= kLifetime)
                 return;
-            total = impl_->Stats();
+            auto found = impl_->sessions.find(prepared->key);
+            if (found == impl_->sessions.end() || found->second.generation != prepared->generation)
+                return;
+            ++impl_->revision;
+            found->second.directories.erase(prepared->path);
+            auto total = impl_->Stats();
+            while (total.directories >= kMaximumDirectories ||
+                   total.entries + prepared->snapshot->names.size() > kMaximumEntries ||
+                   total.payload_bytes + prepared->snapshot->bytes > kMaximumPayloadBytes) {
+                if (!impl_->EvictOldestDirectory())
+                    return;
+                total = impl_->Stats();
+            }
+            found->second.directories.emplace(prepared->path, prepared->snapshot);
+            notify = impl_->expiry_callback;
+            expiry = impl_->NextExpiry();
         }
-        found->second.directories.emplace(std::move(*path), std::move(snapshot));
+        if (notify && expiry)
+            try {
+                (*notify)(*expiry);
+            } catch (...) {}
     } catch (...) {}
+}
+
+void CachedPathCompletion::StoreDirectory(const HistoryContext& identity,
+                                          std::uint64_t generation,
+                                          const transfer::FileUri& directory,
+                                          std::span<const transfer::DirectoryEntry> entries,
+                                          const Cancellation& cancelled) noexcept {
+    auto prepared = PrepareDirectory(identity, generation, directory, entries, cancelled);
+    try {
+        if (cancelled && cancelled())
+            return;
+    } catch (...) {
+        return;
+    }
+    PublishDirectory(std::move(prepared));
 }
 
 std::vector<std::string> CachedPathCompletion::Suggest(const HistoryContext& identity,
@@ -567,27 +812,31 @@ std::vector<std::string> CachedPathCompletion::Suggest(const HistoryContext& ide
         SuggestionsWiper wipe_results{result};
         limit = (std::min)(limit, kMaximumSuggestionCandidates);
         result.reserve(limit);
-        for (const auto& name : snapshot->names) {
-            if ((directories_only && !name.directory) || !name.text.starts_with(name_prefix) ||
-                (name.text.starts_with('.') && !name_prefix.starts_with('.')))
-                continue;
-            auto escaped_name = EscapeName(name.text);
-            TextWiper wipe_name{escaped_name};
-            const auto command_size =
-                begin + directory_prefix.size() + escaped_name.size() + (name.directory ? 1 : 0);
-            if (command_size > CommandHistoryService::kMaximumCommandBytes)
-                continue;
-            std::string command;
-            TextWiper wipe_command{command};
-            command.reserve(command_size);
-            command.append(prefix.substr(0, begin));
-            command += directory_prefix;
-            command += escaped_name;
-            if (name.directory)
-                command += '/';
-            if (command.size() > prefix.size() && command.starts_with(prefix) &&
-                command.size() <= CommandHistoryService::kMaximumCommandBytes)
-                result.push_back(command);
+        for (const auto range : snapshot->PrefixRanges(name_prefix, true, !directories_only)) {
+            for (const auto& name : range) {
+                if ((directories_only && !name.directory) ||
+                    (name.text.starts_with('.') && !name_prefix.starts_with('.')))
+                    continue;
+                auto escaped_name = EscapeName(name.text);
+                TextWiper wipe_name{escaped_name};
+                const auto command_size = begin + directory_prefix.size() + escaped_name.size() +
+                                          (name.directory ? 1 : 0);
+                if (command_size > CommandHistoryService::kMaximumCommandBytes)
+                    continue;
+                std::string command;
+                TextWiper wipe_command{command};
+                command.reserve(command_size);
+                command.append(prefix.substr(0, begin));
+                command += directory_prefix;
+                command += escaped_name;
+                if (name.directory)
+                    command += '/';
+                if (command.size() > prefix.size() && command.starts_with(prefix) &&
+                    command.size() <= CommandHistoryService::kMaximumCommandBytes)
+                    result.push_back(command);
+                if (result.size() == limit)
+                    break;
+            }
             if (result.size() == limit)
                 break;
         }
@@ -654,29 +903,34 @@ std::vector<std::string> CachedPathCompletion::Suggest(const HistoryContext& ide
         SuggestionsWiper wipe_results{result};
         limit = (std::min)(limit, kMaximumSuggestionCandidates);
         result.reserve(limit);
-        for (const auto& name : snapshot->names) {
-            if ((directories_only && !name.directory) || (program && name.directory) ||
-                (!program && (token.starts_with('-') ||
-                              (directory_prefix.empty() && name.text.starts_with('-')))) ||
-                !name.text.starts_with(name_prefix) ||
-                (name.text.starts_with('.') && !name_prefix.starts_with('.')))
-                continue;
-            std::string suffix = name.text.substr(name_prefix.size());
-            TextWiper wipe_suffix{suffix};
-            if (name.directory)
-                suffix += '/';
-            auto escaped_suffix = EscapeLiteralSuffix(suffix, word.open_quote);
-            TextWiper wipe_escaped{escaped_suffix};
-            if (prefix.size() + escaped_suffix.size() > CommandHistoryService::kMaximumCommandBytes)
-                continue;
-            std::string command;
-            TextWiper wipe_command{command};
-            command.reserve(prefix.size() + escaped_suffix.size());
-            command.append(prefix);
-            command += escaped_suffix;
-            if (command.size() > prefix.size() &&
-                command.size() <= CommandHistoryService::kMaximumCommandBytes)
-                result.push_back(command);
+        for (const auto range : snapshot->PrefixRanges(name_prefix, !program, !directories_only)) {
+            for (const auto& name : range) {
+                if ((directories_only && !name.directory) || (program && name.directory) ||
+                    (!program && (token.starts_with('-') ||
+                                  (directory_prefix.empty() && name.text.starts_with('-')))) ||
+                    !name.text.starts_with(name_prefix) ||
+                    (name.text.starts_with('.') && !name_prefix.starts_with('.')))
+                    continue;
+                std::string suffix = name.text.substr(name_prefix.size());
+                TextWiper wipe_suffix{suffix};
+                if (name.directory)
+                    suffix += '/';
+                auto escaped_suffix = EscapeLiteralSuffix(suffix, word.open_quote);
+                TextWiper wipe_escaped{escaped_suffix};
+                if (prefix.size() + escaped_suffix.size() >
+                    CommandHistoryService::kMaximumCommandBytes)
+                    continue;
+                std::string command;
+                TextWiper wipe_command{command};
+                command.reserve(prefix.size() + escaped_suffix.size());
+                command.append(prefix);
+                command += escaped_suffix;
+                if (command.size() > prefix.size() &&
+                    command.size() <= CommandHistoryService::kMaximumCommandBytes)
+                    result.push_back(command);
+                if (result.size() == limit)
+                    break;
+            }
             if (result.size() == limit)
                 break;
         }

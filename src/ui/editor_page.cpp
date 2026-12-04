@@ -388,8 +388,8 @@ LRESULT CALLBACK ChangesViewProc(HWND window, UINT message, WPARAM wparam, LPARA
         return 1;
     if (message == WM_PAINT || message == WM_PRINTCLIENT) {
         PAINTSTRUCT paint{};
-        const auto dc = message == WM_PAINT ? BeginPaint(window, &paint)
-                                            : reinterpret_cast<HDC>(wparam);
+        const auto dc =
+            message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(wparam);
         RECT bounds{};
         GetClientRect(window, &bounds);
         const auto fill = CreateSolidBrush(theme::kPanelColor);
@@ -935,6 +935,7 @@ struct EditorPage::Impl {
     HWND encoding_selector{};
     HWND file_list{};
     HWND editor{};
+    bool editor_initialization_attempted{};
     detail::FindBar find_bar;
     bool batch_replacing{};
     bool word_wrap{};
@@ -1973,6 +1974,61 @@ struct EditorPage::Impl {
         }
     }
 
+    bool EnsureEditorControl() {
+        if (editor_initialization_attempted)
+            return scintilla_available;
+        editor_initialization_attempted = true;
+        struct InitializationGuard {
+            bool& flag;
+            bool previous;
+            ~InitializationGuard() {
+                flag = previous;
+            }
+        } guard{loading_document, std::exchange(loading_document, true)};
+        // 原生编辑内核与语法库直到真正进入编辑页/打开文档才加载。
+        // 其他页面的空闲运行不创建 Scintilla HWND、字体缓存或 Lexilla 静态对象。
+        LoadEditorModules();
+        if (!scintilla_module)
+            return false;
+        editor = CreateWindowExW(0,
+                                 L"Scintilla",
+                                 L"",
+                                 WS_CHILD | WS_TABSTOP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                 0,
+                                 0,
+                                 0,
+                                 0,
+                                 hwnd,
+                                 nullptr,
+                                 instance,
+                                 nullptr);
+        if (!editor)
+            return false;
+        ConfigureScintilla();
+        editor_horizontal_scrollbar = CreateWindowExW(
+            0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, editor, nullptr, instance, nullptr);
+        editor_vertical_scrollbar = CreateWindowExW(
+            0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, editor, nullptr, instance, nullptr);
+        if (!editor_horizontal_scrollbar || !editor_vertical_scrollbar) {
+            DestroyWindow(editor);
+            editor = editor_horizontal_scrollbar = editor_vertical_scrollbar = nullptr;
+            return false;
+        }
+        SetWindowSubclass(editor_horizontal_scrollbar,
+                          &Impl::EditorScrollbarSubclassProc,
+                          2,
+                          reinterpret_cast<DWORD_PTR>(this));
+        SetWindowSubclass(editor_vertical_scrollbar,
+                          &Impl::EditorScrollbarSubclassProc,
+                          3,
+                          reinterpret_cast<DWORD_PTR>(this));
+        detail::ApplySelfDrawnTheme(editor);
+        detail::SetControlFont(editor, font);
+        Subclass(editor);
+        scintilla_available = true;
+        return true;
+    }
+
     EditorScrollMetrics EditorScrollLayout() const {
         EditorScrollMetrics metrics;
         if (!editor || !IsWindow(editor) || !active_id) {
@@ -2558,6 +2614,9 @@ struct EditorPage::Impl {
     }
 
     void LoadActiveDocument() {
+        if (active_id && !editor_initialization_attempted &&
+            (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0)
+            (void)EnsureEditorControl();
         pending_wrap_viewport.reset();
         find_bar_top.reset();
         last_search_document.reset();
@@ -2687,11 +2746,13 @@ struct EditorPage::Impl {
 
     EditorSaveRequest BuildSaveRequest(DocumentState& document) {
         const bool active = active_id && *active_id == document.id;
+        const bool native_owns_text =
+            active && scintilla_available && editor && document.kind == EditorDocumentKind::Text;
         if (active) {
             SyncActiveContent();
         }
         return {document.id,
-                active ? std::move(document.content) : document.content,
+                native_owns_text ? std::move(document.content) : document.content,
                 document.encoding,
                 document.eol};
     }
@@ -2789,17 +2850,20 @@ struct EditorPage::Impl {
             RequestSave();
             return true;
         case kDiffId:
-            if (const auto* document = ActiveDocument()) {
+            if (const auto* document = ActiveDocument();
+                document && !document->saving && !document->closing) {
                 InvokeSafely(diff_requested, document->id);
             }
             return true;
         case kOverwriteId:
-            if (auto* document = ActiveDocument()) {
+            if (auto* document = ActiveDocument();
+                document && !document->saving && !document->closing) {
                 InvokeSafely(overwrite_requested, BuildSaveRequest(*document));
             }
             return true;
         case kSaveAsId:
-            if (auto* document = ActiveDocument()) {
+            if (auto* document = ActiveDocument();
+                document && !document->saving && !document->closing) {
                 InvokeSafely(save_as_requested, BuildSaveRequest(*document));
             }
             return true;
@@ -3416,6 +3480,7 @@ struct EditorPage::Impl {
                                              static_cast<float>(action_y + row)),
                     .text = conflict_labels[index],
                     .alignment = detail::UiTextAlign::center,
+                    .enabled = document && !document->saving && !document->closing,
                 });
                 action_x += action_width + gap;
             }
@@ -3738,44 +3803,6 @@ bool EditorPage::Create(HWND parent, HINSTANCE instance) {
         return page->FileIcon(row);
     });
 
-    impl_->LoadEditorModules();
-    if (impl_->scintilla_module) {
-        impl_->editor = CreateWindowExW(0,
-                                        L"Scintilla",
-                                        L"",
-                                        WS_CHILD | WS_TABSTOP,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        impl_->hwnd,
-                                        nullptr,
-                                        instance,
-                                        nullptr);
-        impl_->scintilla_available = impl_->editor != nullptr;
-    }
-    if (impl_->editor) {
-        SetWindowLongPtrW(impl_->editor,
-                          GWL_STYLE,
-                          GetWindowLongPtrW(impl_->editor, GWL_STYLE) | WS_CLIPCHILDREN |
-                              WS_CLIPSIBLINGS);
-        impl_->ConfigureScintilla();
-        impl_->editor_horizontal_scrollbar = CreateWindowExW(
-            0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, impl_->editor, nullptr, instance, nullptr);
-        impl_->editor_vertical_scrollbar = CreateWindowExW(
-            0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, impl_->editor, nullptr, instance, nullptr);
-        if (!impl_->editor_horizontal_scrollbar || !impl_->editor_vertical_scrollbar) {
-            return false;
-        }
-        SetWindowSubclass(impl_->editor_horizontal_scrollbar,
-                          &Impl::EditorScrollbarSubclassProc,
-                          2,
-                          reinterpret_cast<DWORD_PTR>(impl_.get()));
-        SetWindowSubclass(impl_->editor_vertical_scrollbar,
-                          &Impl::EditorScrollbarSubclassProc,
-                          3,
-                          reinterpret_cast<DWORD_PTR>(impl_.get()));
-    }
     impl_->preview = CreateWindowExW(
         0,
         L"EDIT",
@@ -3896,6 +3923,10 @@ void EditorPage::Show(bool visible) {
     if (!visible) {
         ShowWindow(impl_->hwnd, SW_HIDE);
         return;
+    }
+    if (!impl_->editor_initialization_attempted) {
+        (void)impl_->EnsureEditorControl();
+        impl_->LoadActiveDocument();
     }
     ShowWindow(impl_->hwnd, SW_SHOWNOACTIVATE);
     SetWindowPos(impl_->hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -4177,7 +4208,7 @@ EditorDocumentId EditorPage::OpenBinaryDocument(EditorDocumentDescriptor documen
 bool EditorPage::OpenDocument(std::wstring tab_title,
                               const std::string& utf8_text,
                               bool read_only) {
-    if (!impl_->scintilla_available) {
+    if (impl_->editor_initialization_attempted && !impl_->scintilla_available) {
         return false;
     }
     EditorDocumentDescriptor document;
@@ -4276,7 +4307,10 @@ void EditorPage::MarkDocumentSaved(EditorDocumentId id) {
             SendMessageW(impl_->editor, kSciSetSavePoint, 0, 0);
             impl_->loading_document = false;
         }
-        std::string{}.swap(document->content);
+        // 延迟加载时正文仍只在DocumentState中；只有原生活动缓冲拥有正文才可释放副本。
+        if (impl_->scintilla_available && impl_->editor &&
+            document->kind == EditorDocumentKind::Text)
+            std::string{}.swap(document->content);
     }
     document->dirty = false;
     document->saving = false;

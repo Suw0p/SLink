@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(SLink
-    VERSION 1.2.3
+    VERSION 1.2.4
     DESCRIPTION "SLink"
     LANGUAGES C CXX RC)
 
@@ -93,7 +93,8 @@ if(SLINK_ENABLE_ADDRESS_SANITIZER)
         message(FATAL_ERROR "SLINK_ENABLE_ADDRESS_SANITIZER currently supports MSVC only.")
     endif()
     target_compile_options(swb_options INTERFACE /fsanitize=address)
-    target_link_options(swb_options INTERFACE /INFERASANLIBS /INCREMENTAL:NO)
+    # 检测构建保留符号，便于定位异常；普通 Release 的三文件交付不受影响。
+    target_link_options(swb_options INTERFACE /INFERASANLIBS /INCREMENTAL:NO /DEBUG)
 endif()
 
 # libssh2 由独立源码仓库构建，SLink 只链接经摘要校验的静态库。

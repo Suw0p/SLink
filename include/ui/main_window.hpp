@@ -3,6 +3,7 @@
 #include "ui/theme.hpp"
 
 #include <windows.h>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -75,6 +76,10 @@ public:
                             std::function<bool(theme::Mode)> changed_callback);
     // 线程安全 UI 投递。回调所有权转移给窗口，并始终通过 PostMessage 在窗口线程执行。
     bool PostUiTask(std::function<void()> callback);
+    // 仅在确有到期资源时安排一次维护；不增加空闲轮询或后台线程。
+    void SetIdleMaintenance(
+        std::function<std::optional<std::chrono::steady_clock::time_point>()> callback);
+    void ScheduleIdleMaintenance(std::chrono::steady_clock::time_point deadline);
 
     TerminalPage& terminal_page() noexcept;
     TransferPage& transfer_page() noexcept;

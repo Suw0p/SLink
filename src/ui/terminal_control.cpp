@@ -43,12 +43,18 @@ namespace {
 
 constexpr wchar_t kTerminalControlClass[] = L"SLink.TerminalControl";
 constexpr UINT kFeedMessage = WM_APP + 0x351;
+constexpr UINT kPaintFeedMessage = WM_APP + 0x352;
+constexpr UINT kOsc52ConfirmationMessage = WM_APP + 0x353;
 constexpr UINT_PTR kResizeCommitTimerId = 1;
 constexpr UINT_PTR kCompletionTimerId = 2;
 constexpr UINT_PTR kCompletionExpiryTimerId = 3;
+constexpr UINT_PTR kHiddenBufferTimerId = 4;
+constexpr UINT kHiddenBufferReuseMs = 2000;
 constexpr UINT kCompletionDelayMs = 150;
 constexpr UINT kResizeCommitDelayMs = 120;
 constexpr std::size_t kMaximumPendingFeedBytes = 2U * 1024U * 1024U;
+constexpr std::size_t kMaximumPendingOsc52Requests = 4;
+constexpr std::size_t kMaximumPendingOsc52Bytes = 256U * 1024U;
 template <class Character> struct TemporaryTextWiper {
     std::basic_string<Character>& text;
     ~TemporaryTextWiper() {
@@ -275,6 +281,16 @@ struct TerminalControl::Impl {
         std::string bytes;
     };
 
+    struct Osc52WaitingControl {
+        Impl* owner{};
+        std::weak_ptr<int> lifetime;
+    };
+    // 一个 UI 线程只运行一个剪贴板确认；不同终端也不能借模态循环嵌套确认框。
+    // 候补宿主同样有界且不持有控件所有权，关闭终端后弱标记会使其自动失效。
+    inline static thread_local bool any_osc52_confirmation_active{};
+    inline static thread_local std::array<Osc52WaitingControl, kMaximumPendingOsc52Requests>
+        osc52_waiting_controls;
+
     HINSTANCE instance{};
     HWND hwnd{};
     DWORD ui_thread{};
@@ -285,6 +301,8 @@ struct TerminalControl::Impl {
     HBITMAP buffer_previous_bitmap{};
     int buffer_width{};
     int buffer_height{};
+    bool feed_paint_posted{};
+    std::chrono::steady_clock::time_point hidden_buffer_deadline{};
     HBRUSH background_brush{CreateSolidBrush(TerminalBackground())};
     HBRUSH caret_brush{CreateSolidBrush(RGB(92, 207, 130))};
     IDWriteTextFormat* mono_formats[2]{};
@@ -320,6 +338,16 @@ struct TerminalControl::Impl {
     bool ime_composing{};
     std::optional<std::pair<std::size_t, std::size_t>> pending_pty_resize;
     Osc52PromptCallback osc52_callback;
+    // OSC 事件来自模型的同步回调；确认框必须等整批 feed 返回后才能打开，不能在
+    // fallback/libvterm 尚未依序消费完字节时泵消息。远端洪泛只丢请求，不丢终端流。
+    // 极少使用且最多四项；vector 空态不预分配 deque 的块/映射，耗尽后立即归还容量。
+    std::vector<terminal::TerminalEvent> pending_osc52;
+    std::size_t pending_osc52_bytes{};
+    bool osc52_confirmation_posted{};
+    bool osc52_confirmation_active{};
+    bool osc52_waiting_for_confirmation{};
+    bool processing_feeds{};
+    std::shared_ptr<int> window_lifetime{std::make_shared<int>(0)};
     std::size_t view_offset{};
     bool selecting{};
     // 选区端点采用“包含首尾单元格”的模型。单字符选区的两个端点相同，因此需要单独
@@ -685,6 +713,9 @@ struct TerminalControl::Impl {
     }
 
     void ReleaseBackBuffer() noexcept {
+        if (hwnd)
+            KillTimer(hwnd, kHiddenBufferTimerId);
+        hidden_buffer_deadline = {};
         if (buffer_dc && buffer_previous_bitmap) {
             SelectObject(buffer_dc, buffer_previous_bitmap);
         }
@@ -701,7 +732,72 @@ struct TerminalControl::Impl {
         buffer_height = 0;
     }
 
+    void ScheduleOsc52Confirmation() noexcept {
+        if (!hwnd || processing_feeds || osc52_confirmation_active || osc52_confirmation_posted ||
+            pending_osc52.empty())
+            return;
+        if (any_osc52_confirmation_active) {
+            if (osc52_waiting_for_confirmation)
+                return;
+            std::size_t count{};
+            for (std::size_t index = 0; index < osc52_waiting_controls.size(); ++index) {
+                auto& waiting = osc52_waiting_controls[index];
+                if (!waiting.owner || waiting.lifetime.expired())
+                    continue;
+                if (count != index)
+                    osc52_waiting_controls[count] = std::move(waiting);
+                ++count;
+            }
+            for (std::size_t index = count; index < osc52_waiting_controls.size(); ++index)
+                osc52_waiting_controls[index] = {};
+            if (count == osc52_waiting_controls.size()) {
+                std::vector<terminal::TerminalEvent>{}.swap(pending_osc52);
+                pending_osc52_bytes = 0;
+                return;
+            }
+            osc52_waiting_controls[count] = {this, window_lifetime};
+            osc52_waiting_for_confirmation = true;
+            return;
+        }
+        osc52_confirmation_posted = PostMessageW(hwnd, kOsc52ConfirmationMessage, 0, 0) != FALSE;
+        if (!osc52_confirmation_posted) {
+            // 资源耗尽时安全拒绝，不能让下一次无关输入突然弹出旧确认。
+            std::vector<terminal::TerminalEvent>{}.swap(pending_osc52);
+            pending_osc52_bytes = 0;
+            OutputDebugStringW(L"SLink: clipboard confirmation notification was not accepted.\n");
+        }
+    }
+
+    void FinishProcessingFeeds() noexcept {
+        processing_feeds = false;
+        bool more_feeds{};
+        {
+            std::scoped_lock lock(feed_mutex);
+            more_feeds = !pending_feeds.empty() || pending_feed_overflow;
+        }
+        // 若其他 UI 回调曾泵消息，重入的 feed 消息可能已被取走；重新投递保证后到
+        // 的字节不会遗留在队列里。重复通知无害，ProcessPendingFeeds 只取实际数据。
+        if (more_feeds && hwnd && !PostMessageW(hwnd, kFeedMessage, 0, 0)) {
+            std::scoped_lock lock(feed_mutex);
+            pending_feeds.clear();
+            pending_feed_bytes = 0;
+            pending_feed_overflow = true;
+        }
+        ScheduleOsc52Confirmation();
+    }
+
     void ProcessPendingFeeds() {
+        if (processing_feeds)
+            return;
+        processing_feeds = true;
+        struct FeedScope {
+            Impl* self;
+            std::weak_ptr<int> lifetime;
+            ~FeedScope() {
+                if (!lifetime.expired())
+                    self->FinishProcessingFeeds();
+            }
+        } scope{this, window_lifetime};
         std::deque<PendingFeed> pending;
         bool overflow{};
         {
@@ -718,9 +814,7 @@ struct TerminalControl::Impl {
             FeedUtf8OnUiThread("\r\n[SLink：终端输出过快，"
                                "已丢弃最早的待绘制数据以限制内存占用。]\r\n");
         }
-        std::size_t interactive_bytes = 0;
         for (const auto& item : pending) {
-            interactive_bytes += item.bytes.size();
             if (item.kind == FeedKind::encoding_switch) {
                 ClearCompletion();
                 command_tracker.Suspend();
@@ -748,10 +842,10 @@ struct TerminalControl::Impl {
             command_tracker.queryable())
             ScheduleCompletion();
 
-        constexpr std::size_t kImmediateInteractivePaintBytes = 4096;
-        if (interactive_bytes != 0 && interactive_bytes <= kImmediateInteractivePaintBytes &&
-            hwnd && IsWindowVisible(hwnd)) {
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+        // FeedUtf8OnUiThread 已累加真实 damage。只排一个普通优先级的绘制消息，既不
+        // 把单字符回显升级为整窗重绘，也不会在持续网络消息下让低优先级 WM_PAINT 饥饿。
+        if (!feed_paint_posted && hwnd && IsWindowVisible(hwnd)) {
+            feed_paint_posted = PostMessageW(hwnd, kPaintFeedMessage, 0, 0) != FALSE;
         }
     }
 
@@ -939,6 +1033,15 @@ struct TerminalControl::Impl {
             return DefWindowProcW(window, message, wparam, lparam);
         }
         switch (message) {
+        case kOsc52ConfirmationMessage:
+            self->ProcessOsc52Confirmation();
+            return 0;
+        case kPaintFeedMessage:
+            self->feed_paint_posted = false;
+            if (IsWindowVisible(window) && !IsIconic(GetAncestor(window, GA_ROOT)) &&
+                GetUpdateRect(window, nullptr, FALSE))
+                UpdateWindow(window); // 不额外失效，直接消费已合并的脏行。
+            return 0;
         case WM_CREATE:
             self->RecreateFont();
             return 0;
@@ -947,6 +1050,17 @@ struct TerminalControl::Impl {
             self->PlaceFindBar();
             return 0;
         case WM_TIMER:
+            if (wparam == kHiddenBufferTimerId) {
+                // KillTimer 不移除已排队消息；旧回收消息不能释放刚重新显示/续租的画布。
+                if (self->hidden_buffer_deadline != std::chrono::steady_clock::time_point{} &&
+                    std::chrono::steady_clock::now() >= self->hidden_buffer_deadline) {
+                    KillTimer(window, kHiddenBufferTimerId);
+                    self->hidden_buffer_deadline = {};
+                    if ((GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) == 0)
+                        self->ReleaseBackBuffer();
+                }
+                return 0;
+            }
             if (wparam == kCompletionExpiryTimerId) {
                 // 只撤销过期覆盖层，不在用户闲置时持续联网重验；下次输入再查询。
                 self->ExpireCompletionCandidates();
@@ -1106,7 +1220,15 @@ struct TerminalControl::Impl {
             return 0;
         }
         case WM_NCDESTROY:
+            self->window_lifetime.reset();
+            std::vector<terminal::TerminalEvent>{}.swap(self->pending_osc52);
+            self->pending_osc52_bytes = 0;
+            self->osc52_confirmation_posted = false;
+            self->osc52_callback = {};
             KillTimer(window, kResizeCommitTimerId);
+            KillTimer(window, kHiddenBufferTimerId);
+            self->hidden_buffer_deadline = {};
+            self->feed_paint_posted = false;
             self->ClearCompletion();
             self->completion_query = {};
             self->pending_pty_resize.reset();
@@ -2444,6 +2566,75 @@ struct TerminalControl::Impl {
         EmitUserBytes(payload, true, normalized);
     }
 
+    static void FinishOsc52Confirmation(Impl* current,
+                                        const std::weak_ptr<int>& lifetime) noexcept {
+        any_osc52_confirmation_active = false;
+        if (!lifetime.expired())
+            current->osc52_confirmation_active = false;
+        auto waiting = std::move(osc52_waiting_controls);
+        osc52_waiting_controls = {};
+        // 其他终端先取得下一轮机会，防止一个持续发 OSC 的终端饿死已经等候的标签。
+        for (const auto& item : waiting) {
+            if (!item.owner || item.lifetime.expired())
+                continue;
+            item.owner->osc52_waiting_for_confirmation = false;
+            item.owner->ScheduleOsc52Confirmation();
+        }
+        if (!lifetime.expired())
+            current->ScheduleOsc52Confirmation();
+    }
+
+    void ProcessOsc52Confirmation() noexcept {
+        osc52_confirmation_posted = false;
+        if (processing_feeds || osc52_confirmation_active || pending_osc52.empty())
+            return;
+        if (any_osc52_confirmation_active) {
+            ScheduleOsc52Confirmation();
+            return;
+        }
+        // 回调可以泵消息，甚至关闭标签/销毁整个控件。只携带局部事件和弱生命标记
+        // 越过确认边界；返回后先检查标记，绝不能再触碰已释放的 Impl。
+        const std::weak_ptr<int> lifetime = window_lifetime;
+        const HWND window = hwnd;
+        osc52_confirmation_active = true;
+        any_osc52_confirmation_active = true;
+        struct ConfirmationScope {
+            Impl* self;
+            std::weak_ptr<int> lifetime;
+            ~ConfirmationScope() {
+                FinishOsc52Confirmation(self, lifetime);
+            }
+        } scope{this, lifetime};
+        try {
+            auto event = std::move(pending_osc52.front());
+            pending_osc52.erase(pending_osc52.begin());
+            pending_osc52_bytes -= event.selection.size() + event.encoded_data.size();
+            if (pending_osc52.empty())
+                std::vector<terminal::TerminalEvent>{}.swap(pending_osc52);
+            auto callback = osc52_callback;
+            bool approved{};
+            if (callback) {
+                approved = callback(event);
+            } else {
+                approved = ::SLink::ui::ShowMessageDialog(
+                               window,
+                               L"远程服务器请求写入 Windows 剪贴板。\r\n是否允许本次操作？",
+                               L"SLink · OSC 52 安全确认",
+                               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+            }
+            if (lifetime.expired())
+                return;
+            if (approved) {
+                const auto decoded = DecodeBase64(event.encoded_data);
+                if (decoded)
+                    WriteUtf8Clipboard(window, *decoded);
+            }
+        } catch (...) {
+            // 单次拒绝/失败不能打断后续终端字节，也不能让异常穿出 Win32 回调。
+            OutputDebugStringW(L"SLink: clipboard confirmation was declined after an error.\n");
+        }
+    }
+
     void OnTerminalEvent(const terminal::TerminalEvent& event) {
         if (event.type == terminal::TerminalEventType::WorkingDirectoryReport) {
             // 仅来自当前远端传输流；SLink 状态文字不能伪造目录。报告只是被动线索，
@@ -2467,24 +2658,18 @@ struct TerminalControl::Impl {
             event.encoded_data == "?") {
             return;
         }
-        bool approved = false;
-        if (osc52_callback) {
-            approved = osc52_callback(event);
-        } else {
-            approved =
-                ::SLink::ui::ShowMessageDialog(hwnd,
-                                               L"远程服务器请求写入 Windows 剪贴板。\r\n"
-                                               L"是否允许本次操作？",
-                                               L"SLink · OSC 52 安全确认",
-                                               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
-        }
-        if (!approved) {
+        const auto bytes = event.selection.size() + event.encoded_data.size();
+        if (pending_osc52.size() >= kMaximumPendingOsc52Requests ||
+            bytes > kMaximumPendingOsc52Bytes - pending_osc52_bytes)
             return;
+        try {
+            pending_osc52.push_back(event);
+            pending_osc52_bytes += bytes;
+        } catch (...) {
+            OutputDebugStringW(L"SLink: clipboard confirmation queue was full.\n");
         }
-        const auto decoded = DecodeBase64(event.encoded_data);
-        if (decoded) {
-            WriteUtf8Clipboard(hwnd, *decoded);
-        }
+        // 此时通常仍在 ProcessPendingFeeds 内；统一由其收尾安排一次独立 UI 消息。
+        ScheduleOsc52Confirmation();
     }
 };
 
@@ -2517,10 +2702,24 @@ bool TerminalControl::Create(HWND parent, HINSTANCE instance, int control_id) {
 }
 
 void TerminalControl::SetBounds(int x, int y, int width, int height) {
+    RECT current{};
+    if (GetWindowRect(impl_->hwnd, &current)) {
+        MapWindowPoints(nullptr, GetParent(impl_->hwnd), reinterpret_cast<POINT*>(&current), 2);
+        if (current.left == x && current.top == y && current.right - current.left == width &&
+            current.bottom - current.top == height)
+            return;
+    }
     MoveWindow(impl_->hwnd, x, y, width, height, TRUE);
 }
 
 void TerminalControl::Show(bool visible) {
+    const bool already_visible = (GetWindowLongPtrW(impl_->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (visible) {
+        KillTimer(impl_->hwnd, kHiddenBufferTimerId);
+        impl_->hidden_buffer_deadline = {};
+        if (already_visible)
+            return;
+    }
     if (!visible) {
         impl_->ClearCompletion();
         impl_->ReleaseBackBuffer();
@@ -2529,6 +2728,27 @@ void TerminalControl::Show(bool visible) {
     if (visible) {
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
     }
+}
+
+std::size_t TerminalControl::HideForPageSwitch(std::size_t buffer_budget_bytes) {
+    const bool was_visible = (GetWindowLongPtrW(impl_->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    impl_->ClearCompletion();
+    // 已隐藏的标签不能因反复切页取得新租期；只保留本次离开的活动画布。
+    const auto width = static_cast<std::size_t>((std::max)(0, impl_->buffer_width));
+    const auto height = static_cast<std::size_t>((std::max)(0, impl_->buffer_height));
+    const bool fits = width && height && width <= buffer_budget_bytes / 4 / height;
+    ShowWindow(impl_->hwnd, SW_HIDE);
+    if (!was_visible || !impl_->buffer_bitmap || !fits) {
+        impl_->ReleaseBackBuffer();
+        return 0;
+    }
+    impl_->hidden_buffer_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kHiddenBufferReuseMs);
+    if (!SetTimer(impl_->hwnd, kHiddenBufferTimerId, kHiddenBufferReuseMs, nullptr)) {
+        impl_->ReleaseBackBuffer();
+        return 0;
+    }
+    return width * height * 4;
 }
 
 void TerminalControl::ApplyTheme() {

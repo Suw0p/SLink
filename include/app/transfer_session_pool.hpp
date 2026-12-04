@@ -19,8 +19,9 @@ class TransferSessionPool final {
 public:
     static constexpr std::size_t kMaximumConnectionsPerServer = 4;
 
-    using ConnectionFactory =
-        std::function<Result<std::shared_ptr<transfer::IFileEndpoint>>(std::string_view server_id)>;
+    // 工厂必须把取消谓词贯穿 DNS、握手、认证和初始目录读取；不得仅在建连前检查。
+    using ConnectionFactory = std::function<Result<std::shared_ptr<transfer::IFileEndpoint>>(
+        std::string_view server_id, ssh::OperationCancelled cancelled)>;
 
     explicit TransferSessionPool(ConnectionFactory factory);
     ~TransferSessionPool();
@@ -43,7 +44,8 @@ public:
 
 private:
     struct State;
-    std::shared_ptr<State> state_;
+    // Shutdown 不撤销这份引用，避免与已进入 Acquire 的线程并发移动 shared_ptr。
+    const std::shared_ptr<State> state_;
 };
 
 } // namespace SLink::app

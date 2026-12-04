@@ -205,6 +205,7 @@ public:
 
     HWND editor_hwnd() const noexcept;
     HWND hwnd() const noexcept;
+    // 首次进入前为 false（尚未初始化），不代表 DLL 缺失；首次显示时按需加载。
     bool scintilla_available() const noexcept;
 
 private:

@@ -128,7 +128,8 @@ public:
     [[nodiscard]] Result<std::shared_ptr<transfer::IFileEndpoint>>
     OpenDedicated(storage::ServerProfile profile,
                   FileSessionAuthentication authentication,
-                  FileHostKeyPolicy host_key_policy);
+                  FileHostKeyPolicy host_key_policy,
+                  ssh::OperationCancelled cancelled = {});
 
     // 目录枚举在 NetworkReactor 上执行，只把不可变结果快照投递给 UI，因此 UI 线程
     // 不会直接接触 libssh2 句柄。

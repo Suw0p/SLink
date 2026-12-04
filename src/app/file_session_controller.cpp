@@ -166,7 +166,10 @@ Status Authenticate(ssh::SshSession& session,
                 SecureWipeString(request.passphrase);
                 return status;
             } else if constexpr (std::is_same_v<Authentication, FileAgentAuthentication>) {
-                return session.authenticate(ssh::AgentAuth{profile.username});
+                // Agent 的本地命名管道不经过 socket waiter，必须显式传递同一取消标记。
+                return session.authenticate(ssh::AgentAuth{profile.username}, 15s, [cancellation] {
+                    return cancellation.is_cancelled();
+                });
             } else {
                 if (!value.respond) {
                     return {ErrorCode::invalid_argument,
@@ -279,16 +282,44 @@ Status ExceptionStatus() noexcept {
 }
 
 // 建连等待不依赖UI完成回调。异常保留预先准备的失败Status，不在清理路径分配正文。
+bool DedicatedCancellationRequested(const ssh::OperationCancelled& cancelled) noexcept {
+    try {
+        return cancelled && cancelled();
+    } catch (...) {
+        return true;
+    }
+}
+
 struct DedicatedOpenState {
     std::mutex mutex;
     std::condition_variable changed;
     bool complete{};
+    ssh::ReactorTaskHandle task;
     Status status{ErrorCode::io_error, L"独立 SFTP 连接未完成。"};
-    Status Wait() {
+    Status Wait(const ssh::OperationCancelled& cancelled = {}) {
         std::unique_lock lock(mutex);
-        changed.wait(lock, [this] {
-            return complete;
-        });
+        bool cancellation_requested{};
+        while (!complete) {
+            if (!cancelled) {
+                changed.wait(lock, [this] {
+                    return complete;
+                });
+                break;
+            }
+            lock.unlock();
+            const bool requested = DedicatedCancellationRequested(cancelled);
+            if (requested && !cancellation_requested) {
+                cancellation_requested = true;
+                task.cancel(); // 同时唤醒 Reactor 的 DNS/socket/认证等待。
+            }
+            lock.lock();
+            // 只在有专用连接等待者时轮询；取消后仍等任务清理完成再释放认证材料。
+            changed.wait_for(lock, 20ms, [this] {
+                return complete;
+            });
+        }
+        if (cancellation_requested)
+            return CancelledStatus();
         return std::move(status);
     }
 };
@@ -310,19 +341,20 @@ std::shared_ptr<DedicatedOpenState> StartDedicatedOpen(ssh::NetworkReactor& reac
                                                        ssh::ReactorTask operation) {
     auto opened = std::make_shared<DedicatedOpenState>();
     auto signal = std::make_shared<DedicatedOpenSignal>(opened);
-    (void)reactor.submit([opened, signal = std::move(signal), operation = std::move(operation)](
-                             const ssh::CancellationToken& cancellation) {
-        // 屏障归任务闭包所有：正常、异常及排队后取消未执行，均能释放等待者。
-        (void)signal;
-        try {
-            auto status = operation(cancellation);
-            std::scoped_lock lock(opened->mutex);
-            opened->status = std::move(status);
-        } catch (...) {
-            OutputDebugStringW(L"SLink: dedicated SFTP open failed unexpectedly.\n");
-        }
-        return Status::ok();
-    });
+    opened->task =
+        reactor.submit([opened, signal = std::move(signal), operation = std::move(operation)](
+                           const ssh::CancellationToken& cancellation) {
+            // 屏障归任务闭包所有：正常、异常及排队后取消未执行，均能释放等待者。
+            (void)signal;
+            try {
+                auto status = operation(cancellation);
+                std::scoped_lock lock(opened->mutex);
+                opened->status = std::move(status);
+            } catch (...) {
+                OutputDebugStringW(L"SLink: dedicated SFTP open failed unexpectedly.\n");
+            }
+            return Status::ok();
+        });
     return opened;
 }
 
@@ -374,9 +406,16 @@ struct FileSessionController::Impl {
         std::shared_ptr<terminal::CachedPathCompletion> path_cache;
     };
 
+    struct PreparedPathCache {
+        std::shared_ptr<terminal::CachedPathCompletion> cache;
+        terminal::CachedPathCompletion::PreparedDirectoryPtr snapshot;
+        std::optional<ssh::CancellationToken> cancellation;
+    };
+
     struct ListPayload final {
         std::mutex mutex;
         std::vector<transfer::DirectoryEntry> entries;
+        PreparedPathCache path_cache;
     };
 
     struct Barrier final {
@@ -491,6 +530,59 @@ struct FileSessionController::Impl {
             record.path_cache->EndSession(record.path_identity, record.path_generation);
             record.path_generation = 0;
         }
+    }
+
+    static PreparedPathCache PreparePathCache(const std::shared_ptr<SessionRecord>& record,
+                                              const transfer::FileUri& directory,
+                                              std::span<const transfer::DirectoryEntry> entries,
+                                              const ssh::CancellationToken& cancellation) noexcept {
+        try {
+            PreparedPathCache result;
+            result.cancellation = cancellation;
+            terminal::HistoryContext identity;
+            std::uint64_t generation{};
+            {
+                std::scoped_lock lock(record->mutex);
+                if (record->close_requested || record->path_cache_revoked ||
+                    record->phase != Phase::ready || cancellation.is_cancelled())
+                    return {};
+                identity = record->path_identity;
+                generation = record->path_generation;
+                result.cache = record->path_cache;
+            }
+            // 与已有 list 处于同一 Reactor 工作任务；只处理元数据，不增加远程请求。
+            if (result.cache)
+                result.snapshot = result.cache->PrepareDirectory(
+                    identity, generation, directory, entries, [&cancellation] {
+                        return cancellation.is_cancelled();
+                    });
+            return result;
+        } catch (...) {
+            return {};
+        }
+    }
+
+    static void PublishPathCache(const std::shared_ptr<ControlState>& state,
+                                 const std::shared_ptr<SessionRecord>& record,
+                                 PreparedPathCache prepared) noexcept {
+        if (!prepared.cache || !prepared.snapshot ||
+            (prepared.cancellation && prepared.cancellation->is_cancelled()))
+            return;
+        try {
+            {
+                std::scoped_lock state_lock(state->mutex);
+                const auto found = state->sessions.find(record->profile.id);
+                if (state->shutting_down || found == state->sessions.end() ||
+                    found->second != record)
+                    return;
+                std::scoped_lock record_lock(record->mutex);
+                if (record->close_requested || record->path_cache_revoked ||
+                    record->phase != Phase::ready || record->path_cache != prepared.cache)
+                    return;
+            }
+            // UI 只检查不可复用的会话代次并短锁提交；排序、筛选和名称复制已在后台完成。
+            prepared.cache->PublishDirectory(std::move(prepared.snapshot));
+        } catch (...) {}
     }
 
     static void ReleaseRecordOnReactor(const std::shared_ptr<SessionRecord>& record,
@@ -671,7 +763,18 @@ struct FileSessionController::Impl {
     Result<std::shared_ptr<transfer::IFileEndpoint>>
     OpenDedicated(storage::ServerProfile profile,
                   FileSessionAuthentication authentication,
-                  const FileHostKeyPolicy host_key_policy) {
+                  const FileHostKeyPolicy host_key_policy,
+                  ssh::OperationCancelled cancelled) {
+        cancelled = [controller_state = state, external = std::move(cancelled)] {
+            if (DedicatedCancellationRequested(external))
+                return true;
+            std::scoped_lock lock(controller_state->mutex);
+            return controller_state->shutting_down;
+        };
+        if (DedicatedCancellationRequested(cancelled)) {
+            ClearAuthentication(authentication);
+            return CancelledStatus();
+        }
         std::shared_ptr<ssh::IUiDispatcher> dispatcher;
         {
             std::scoped_lock lock(state->mutex);
@@ -714,7 +817,9 @@ struct FileSessionController::Impl {
             return Status{ErrorCode::io_error, L"无法调度独立 SFTP 连接任务。"};
         }
 
-        Status status = opened->Wait();
+        Status status = opened->Wait(cancelled);
+        if (status && DedicatedCancellationRequested(cancelled))
+            status = CancelledStatus();
         if (!status) {
             auto cleanup = std::make_shared<DedicatedOwner>();
             cleanup->reactor = dedicated_reactor;
@@ -1462,9 +1567,13 @@ struct FileSessionController::Impl {
                     }
                     try {
                         auto entries = endpoint->list(directory);
+                        auto prepared = PreparePathCache(record, directory, entries, cancellation);
+                        if (cancellation.is_cancelled())
+                            return CancelledStatus();
                         {
                             std::scoped_lock lock(payload->mutex);
                             payload->entries = std::move(entries);
+                            payload->path_cache = std::move(prepared);
                         }
                         return Status::ok();
                     } catch (...) {
@@ -1478,11 +1587,16 @@ struct FileSessionController::Impl {
                         return;
                     }
                     FileDirectoryListResult list_result;
+                    PreparedPathCache prepared;
                     list_result.status = std::move(result.status);
                     list_result.directory = std::move(directory);
                     if (list_result.status) {
                         std::scoped_lock lock(payload->mutex);
-                        list_result.entries = std::move(payload->entries);
+                        prepared = std::move(payload->path_cache);
+                        if (prepared.cancellation && prepared.cancellation->is_cancelled())
+                            list_result.status = CancelledStatus();
+                        else
+                            list_result.entries = std::move(payload->entries);
                     }
                     {
                         std::scoped_lock lock(state->mutex);
@@ -1493,29 +1607,7 @@ struct FileSessionController::Impl {
                     // 只缓存实际成功、未取消且仍属于当前浏览连接的目录枚举。
                     // 从不为了补全再发 list/stat；代次会拒绝关闭后才到达的结果。
                     if (list_result.status) {
-                        try {
-                            terminal::HistoryContext identity;
-                            std::uint64_t generation{};
-                            std::shared_ptr<terminal::CachedPathCompletion> cache;
-                            {
-                                std::scoped_lock state_lock(state->mutex);
-                                const auto found = state->sessions.find(record->profile.id);
-                                if (found != state->sessions.end() && found->second == record) {
-                                    std::scoped_lock record_lock(record->mutex);
-                                    if (!record->close_requested && !record->path_cache_revoked &&
-                                        record->phase == Phase::ready) {
-                                        identity = record->path_identity;
-                                        generation = record->path_generation;
-                                        cache = record->path_cache;
-                                    }
-                                }
-                            }
-                            if (cache)
-                                cache->StoreDirectory(identity,
-                                                      generation,
-                                                      list_result.directory,
-                                                      list_result.entries);
-                        } catch (...) {}
+                        PublishPathCache(state, record, std::move(prepared));
                     }
                     try {
                         completion(std::move(list_result));
@@ -1636,8 +1728,10 @@ FileSessionController::EndpointFor(const transfer::FileUri& uri) const {
 Result<std::shared_ptr<transfer::IFileEndpoint>>
 FileSessionController::OpenDedicated(storage::ServerProfile profile,
                                      FileSessionAuthentication authentication,
-                                     const FileHostKeyPolicy host_key_policy) {
-    return impl_->OpenDedicated(std::move(profile), std::move(authentication), host_key_policy);
+                                     const FileHostKeyPolicy host_key_policy,
+                                     ssh::OperationCancelled cancelled) {
+    return impl_->OpenDedicated(
+        std::move(profile), std::move(authentication), host_key_policy, std::move(cancelled));
 }
 
 ssh::ReactorTaskHandle FileSessionController::AsyncList(transfer::FileUri directory,

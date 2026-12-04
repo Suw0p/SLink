@@ -2035,16 +2035,29 @@ bool TerminalPage::Create(HWND parent, HINSTANCE instance) {
 }
 
 void TerminalPage::SetBounds(int x, int y, int width, int height) {
+    RECT current{};
+    if (GetWindowRect(impl_->hwnd, &current)) {
+        MapWindowPoints(nullptr, GetParent(impl_->hwnd), reinterpret_cast<POINT*>(&current), 2);
+        if (current.left == x && current.top == y && current.right - current.left == width &&
+            current.bottom - current.top == height)
+            return;
+    }
     SetWindowPos(
         impl_->hwnd, nullptr, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
 }
 
 void TerminalPage::Show(bool visible) {
+    const bool already_visible = (GetWindowLongPtrW(impl_->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (already_visible == visible)
+        return;
     if (!visible) {
         impl_->CancelDrag();
         impl_->surface.CancelPointer();
+        // 只为切走时的活动1–2个画布提供短租约；隐藏标签不累积位图，4K等超额
+        // 画布直接释放。总预算独立于标签数量，计时到期自动归还，不保留空闲线程。
+        std::size_t remaining_buffer_bytes = 16U * 1024U * 1024U;
         for (const auto& pane : impl_->panes) {
-            pane->Show(false);
+            remaining_buffer_bytes -= pane->HideForPageSwitch(remaining_buffer_bytes);
         }
         ShowWindow(impl_->hwnd, SW_HIDE);
         return;

@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace SLink::terminal {
 
@@ -34,6 +36,10 @@ public:
         std::size_t entries{}, scopes{};
         bool enabled{};
     };
+    struct Evaluation {
+        Token token;
+        std::uint8_t penalty{};
+    };
 
     explicit CompletionRankingFeedback(Clock clock = {}) noexcept;
     ~CompletionRankingFeedback();
@@ -45,6 +51,12 @@ public:
                                   std::string_view cwd,
                                   std::string_view command) const noexcept;
     [[nodiscard]] std::uint8_t Penalty(const Token& token) const noexcept;
+    // 同一轮共享身份/目录摘要，并且只清理一次过期反馈。结果与输入逐项对应；
+    // 无效命令得到 invalid/0，资源不可用时整批返回空，调用方降级为普通排序。
+    [[nodiscard]] std::vector<Evaluation>
+    EvaluateBatch(const HistoryContext& context,
+                  std::string_view cwd,
+                  std::span<const std::string_view> commands) const noexcept;
     // 调用方只在主动、非repeat且有可见建议的Esc上调用。不同候选会断开连续拒绝计数。
     void Reject(const Token& token) noexcept;
     // 接受成功或真实提交观察后调用；只清除本候选惩罚，并中断该目录的连续拒绝序列。

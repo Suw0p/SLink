@@ -236,7 +236,6 @@ std::string WideToUtf8(std::wstring_view input) {
     return result;
 }
 
-
 class ComApartment final {
 public:
     bool Initialize() {
@@ -345,6 +344,7 @@ struct Application::Impl {
     std::shared_ptr<std::atomic_bool> authentication_stopping =
         std::make_shared<std::atomic_bool>(false);
     std::shared_ptr<terminal::CommandHistoryService> command_history;
+    bool command_history_unavailable{};
     std::shared_ptr<terminal::CachedPathCompletion> cached_paths;
     std::shared_ptr<CompletionValidationService> completion_validation;
     terminal::CommandHistoryPreferences command_history_preferences;
@@ -363,7 +363,7 @@ struct Application::Impl {
     std::unordered_map<std::string, std::string> remote_initial_directories;
     std::unordered_map<std::string, storage::ServerProfile> server_profiles;
     mutable std::mutex server_profiles_mutex;
-    std::mutex transfer_authentication_mutex;
+    std::timed_mutex transfer_authentication_mutex;
     std::unordered_map<ui::TransferPaneId, std::string> transfer_pane_servers;
     std::unordered_map<ui::TransferPaneId, bool> transfer_pane_owns_consumer;
     std::unordered_map<ui::TransferPaneId, ssh::ReactorTaskHandle> transfer_directory_tasks;
@@ -389,6 +389,23 @@ struct Application::Impl {
             return false;
         }
         paths = std::make_unique<storage::AppPaths>(std::move(paths_result).value());
+        if (!paths->ContainsInternalPath(paths->vault_database()) ||
+            !paths->ContainsInternalPath(paths->data_dir() / L"vault.key")) {
+            ShowStartupFailure(L"凭据库或密钥路径指向程序目录之外，已停止启动。\r\n\r\n"
+                               L"请检查 data\\vault.db 和 data\\vault.key 的符号链接或目录配置。");
+            return false;
+        }
+        // 先取得便携凭据库的生命周期独占锁。第二实例必须在写日志、初始化数据库
+        // 或解锁密钥之前退出，不能以“没有凭据库”的降级状态继续覆盖同目录数据。
+        auto opened_vault = storage::Vault::Open(paths->vault_database());
+        if (opened_vault) {
+            vault = std::move(opened_vault).value();
+        } else if (storage::Vault::IsSupported() ||
+                   opened_vault.status().code != storage::StorageErrc::unsupported) {
+            ShowStartupFailure(L"无法打开程序目录下的加密凭据库 data\\vault.db。\r\n\r\n" +
+                               opened_vault.status().message);
+            return false;
+        }
         SHChangeNotify(SHCNE_UPDATEITEM,
                        SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
                        paths->executable_path().c_str(),
@@ -451,20 +468,52 @@ struct Application::Impl {
             server_profiles.emplace(profile.id, std::move(profile));
         }
 
-        auto opened_vault = storage::Vault::Open(paths->vault_database());
-        if (opened_vault) {
-            vault = std::move(opened_vault).value();
+        if (vault) {
             if (const auto unlocked = vault->UnlockPortable(); !unlocked) {
                 ShowStartupFailure(L"无法初始化程序目录下的便携凭据库。\r\n\r\n" +
                                    unlocked.message);
                 return false;
             }
-        } else if (opened_vault.status().code != storage::StorageErrc::unsupported) {
-            ShowStartupFailure(L"无法打开程序目录下的加密凭据库 data\\vault.db。\r\n\r\n" +
-                               opened_vault.status().message);
-            return false;
         }
         return true;
+    }
+
+    std::shared_ptr<terminal::CommandHistoryService> EnsureCommandHistory(bool management = false) {
+        if (command_history)
+            return command_history;
+        if (command_history_unavailable || (!management && !command_history_preferences.enabled) ||
+            !vault || !paths || authentication_stopping->load(std::memory_order_acquire) ||
+            !paths->ContainsInternalPath(paths->terminal_history_database()))
+            return {};
+        // 只在首个可采集会话或用户打开历史管理时初始化；空载不加载数据库、密钥和线程。
+        auto opened = terminal::CommandHistoryService::Open(
+            paths->terminal_history_database(),
+            *vault,
+            [this](std::string key, std::span<const std::byte> secret) {
+                return vault->Put(std::move(key), secret);
+            });
+        if (!opened) {
+            command_history_unavailable = true;
+            if (log)
+                (void)log->Write(storage::LogLevel::Warning,
+                                 "Terminal command history unavailable; terminal remains enabled");
+            return {};
+        }
+        command_history = std::move(opened).value();
+        command_history->SetPreferences(command_history_preferences);
+        std::vector<std::string> configured_servers;
+        configured_servers.reserve(server_profiles.size());
+        for (const auto& [id, profile] : server_profiles) {
+            (void)profile;
+            configured_servers.push_back(id);
+        }
+        (void)command_history->PruneServers(std::move(configured_servers), [this](auto status) {
+            if (!status && log)
+                (void)log->Write(
+                    storage::LogLevel::Warning,
+                    "Terminal history orphan cleanup deferred; retry remains scheduled");
+        });
+        return command_history;
     }
 
     std::shared_ptr<transfer::IFileEndpoint> EndpointFor(const transfer::FileUri& uri) const {
@@ -482,7 +531,13 @@ struct Application::Impl {
     }
 
     Result<std::shared_ptr<transfer::IFileEndpoint>>
-    OpenTransferConnection(std::string_view server_id) {
+    OpenTransferConnection(std::string_view server_id, ssh::OperationCancelled cancelled) {
+        const auto should_cancel = [stopping = authentication_stopping,
+                                    cancelled = std::move(cancelled)] {
+            return stopping->load(std::memory_order_acquire) || (cancelled && cancelled());
+        };
+        if (should_cancel())
+            return Status{ErrorCode::cancelled, L"传输连接已取消。"};
         if (!file_sessions) {
             return Status{ErrorCode::unsupported, L"SFTP 文件会话控制器尚未初始化。"};
         }
@@ -498,15 +553,25 @@ struct Application::Impl {
 
         // Vault 访问和未保存密码提示串行执行，防止并行扩容连接时弹出多次认证交互。
         // SecureBuffer 随后移动到独立连接，认证结束即由 FileSessionController 清零。
-        auto authentication = [this, &profile] {
-            std::scoped_lock authentication_lock(transfer_authentication_mutex);
-            return FileAuthenticationFor(profile);
+        auto authentication =
+            [this, &profile, &should_cancel]() -> Result<FileSessionAuthentication> {
+            std::unique_lock authentication_lock(transfer_authentication_mutex, std::defer_lock);
+            // 等其他服务器认证时也要能响应当前文件暂停/取消，不能卡在无期限 mutex 等待。
+            while (!should_cancel()) {
+                if (authentication_lock.try_lock_for(std::chrono::milliseconds(20))) {
+                    if (should_cancel())
+                        break;
+                    return FileAuthenticationFor(profile, true, should_cancel);
+                }
+            }
+            return Status{ErrorCode::cancelled, L"传输认证已取消。"};
         }();
         if (!authentication)
             return authentication.status();
         return file_sessions->OpenDedicated(std::move(profile),
                                             std::move(authentication).value(),
-                                            FileHostKeyPolicy::require_known);
+                                            FileHostKeyPolicy::require_known,
+                                            should_cancel);
     }
 
     void RestoreTransferJobs() {
@@ -626,18 +691,26 @@ struct Application::Impl {
         return Status::ok();
     }
 
-    ssh::KeyboardResponseCallback KeyboardResponder(const storage::ServerProfile& profile) const {
+    ssh::KeyboardResponseCallback
+    KeyboardResponder(const storage::ServerProfile& profile,
+                      ssh::OperationCancelled external_cancelled = {}) const {
         const auto dispatcher = ui_dispatcher;
         const HWND owner = main_window ? main_window->hwnd() : nullptr;
         const std::wstring server_name = Utf8ToWide(profile.name);
         return
-            [dispatcher, owner, server_name, stopping = authentication_stopping](
+            [dispatcher,
+             owner,
+             server_name,
+             stopping = authentication_stopping,
+             external_cancelled = std::move(external_cancelled)](
                 const std::string_view name,
                 const std::string_view instruction,
                 const std::span<const ssh::KeyboardPrompt> prompts,
                 const ssh::AuthenticationCancelled& cancelled) -> Result<std::vector<std::string>> {
-                const auto cancel = [stopping, cancelled] {
-                    return stopping->load(std::memory_order_acquire) || (cancelled && cancelled());
+                const auto cancel = [stopping, cancelled, external_cancelled] {
+                    return stopping->load(std::memory_order_acquire) ||
+                           (cancelled && cancelled()) ||
+                           (external_cancelled && external_cancelled());
                 };
                 if (!dispatcher || !IsWindow(owner) || cancel()) {
                     return Status{ErrorCode::cancelled, L"keyboard-interactive 认证窗口已不可用。"};
@@ -674,13 +747,13 @@ struct Application::Impl {
                             description += Utf8ToWide(prompt.text);
                             auto value =
                                 ui::ShowCredentialPrompt(owner,
-                                                   title,
-                                                   std::move(description),
-                                                   !prompt.echo,
-                                                   {},
-                                                   [state, cancel] {
-                                                       return cancel() || state->abandoned();
-                                                   });
+                                                         title,
+                                                         std::move(description),
+                                                         !prompt.echo,
+                                                         {},
+                                                         [state, cancel] {
+                                                             return cancel() || state->abandoned();
+                                                         });
                             if (!value) {
                                 failure = {ErrorCode::cancelled,
                                            L"用户取消了 keyboard-interactive "
@@ -710,10 +783,13 @@ struct Application::Impl {
     }
 
     Result<TerminalAuthentication> AuthenticationFor(const storage::ServerProfile& profile,
-                                                     bool allow_interaction = true) {
+                                                     bool allow_interaction = true,
+                                                     ssh::OperationCancelled cancelled = {}) {
         // 把 credential_ref 解析为一次性终端认证对象。Vault 解密结果移动进 SecureBuffer，
         // 格式错误或用户取消都在进入 Reactor 前返回。
         TerminalAuthentication result;
+        if (authentication_stopping->load(std::memory_order_acquire) || (cancelled && cancelled()))
+            return Status{ErrorCode::cancelled, L"认证已取消。"};
         result.username = profile.username;
         switch (profile.authentication) {
         case storage::AuthenticationKind::OpenSshAgent:
@@ -723,7 +799,7 @@ struct Application::Impl {
             if (!allow_interaction)
                 return Status{ErrorCode::unsupported, L"后台补全不执行交互认证。"};
             result.mode = TerminalAuthentication::Mode::keyboard_interactive;
-            result.keyboard_respond = KeyboardResponder(profile);
+            result.keyboard_respond = KeyboardResponder(profile, cancelled);
             return std::move(result);
         case storage::AuthenticationKind::Password:
         case storage::AuthenticationKind::PrivateKey:
@@ -780,8 +856,8 @@ struct Application::Impl {
                 L" 的 SSH 密码。\r\n此密码仅用于本次连接，不会保存。",
             true,
             {},
-            [stopping = authentication_stopping] {
-                return stopping->load(std::memory_order_acquire);
+            [stopping = authentication_stopping, cancelled] {
+                return stopping->load(std::memory_order_acquire) || (cancelled && cancelled());
             });
         if (!password) {
             return Status{ErrorCode::cancelled, L"用户取消了密码输入。"};
@@ -806,9 +882,11 @@ struct Application::Impl {
         return std::move(result);
     }
 
-    Result<FileSessionAuthentication> FileAuthenticationFor(const storage::ServerProfile& profile,
-                                                            bool allow_interaction = true) {
-        auto terminal = AuthenticationFor(profile, allow_interaction);
+    Result<FileSessionAuthentication>
+    FileAuthenticationFor(const storage::ServerProfile& profile,
+                          bool allow_interaction = true,
+                          ssh::OperationCancelled cancelled = {}) {
+        auto terminal = AuthenticationFor(profile, allow_interaction, std::move(cancelled));
         if (!terminal) {
             return terminal.status();
         }
@@ -1786,6 +1864,10 @@ struct Application::Impl {
     }
 
     void StopFileProducers() {
+        if (cached_paths)
+            cached_paths->SetExpiryCallback({});
+        if (main_window)
+            main_window->SetIdleMaintenance({});
         if (main_window)
             main_window->transfer_page().ShutdownShellDrags();
         // 先停止会产生新文件/SFTP 工作的上层对象。EditorController 先停止编辑线程，
@@ -2058,42 +2140,6 @@ int Application::Run(HINSTANCE instance, int show_command) {
             *destination = *saved.value() != "false";
         }
     }
-    if (impl_->vault &&
-        impl_->paths->ContainsInternalPath(impl_->paths->terminal_history_database())) {
-        auto history = terminal::CommandHistoryService::Open(
-            impl_->paths->terminal_history_database(),
-            *impl_->vault,
-            [application_state](std::string key, std::span<const std::byte> secret) {
-                // Vault 的 Put 内部串行；回调只用于历史密钥创建/轮换，绝不逐命令写库。
-                // 退出会先 join history，故不会访问已锁定/销毁的 Vault。
-                return application_state->vault->Put(std::move(key), secret);
-            });
-        if (history) {
-            impl_->command_history = std::move(history).value();
-            impl_->command_history->SetPreferences(impl_->command_history_preferences);
-            std::vector<std::string> configured_servers;
-            configured_servers.reserve(impl_->server_profiles.size());
-            for (const auto& [id, profile] : impl_->server_profiles) {
-                (void)profile;
-                configured_servers.push_back(id);
-            }
-            const bool accepted = impl_->command_history->PruneServers(
-                std::move(configured_servers), [application_state](auto status) {
-                    if (!status && application_state->log)
-                        (void)application_state->log->Write(
-                            storage::LogLevel::Warning,
-                            "Terminal history orphan cleanup deferred; retry remains scheduled");
-                });
-            if (!accepted && impl_->log)
-                (void)impl_->log->Write(
-                    storage::LogLevel::Warning,
-                    "Terminal history orphan cleanup queue unavailable; next startup will retry");
-        } else if (impl_->log) {
-            (void)impl_->log->Write(
-                storage::LogLevel::Warning,
-                "Terminal command history unavailable; terminal remains enabled");
-        }
-    }
     impl_->main_window->SetCommandHistoryPreferences(
         impl_->command_history_preferences.enabled,
         impl_->command_history_preferences.persist,
@@ -2112,6 +2158,7 @@ int Application::Run(HINSTANCE instance, int show_command) {
                 return false;
             }
             application_state->command_history_preferences = {enabled, persist};
+            application_state->command_history_unavailable = false;
             if (application_state->command_history)
                 application_state->command_history->SetPreferences({enabled, persist});
             if (application_state->terminal_sessions)
@@ -2119,12 +2166,13 @@ int Application::Run(HINSTANCE instance, int show_command) {
             return true;
         });
     impl_->main_window->SetCommandHistoryManagerCallback([application_state] {
+        auto history = application_state->EnsureCommandHistory(true);
         std::vector<CommandHistoryServerName> servers;
         for (const auto* profile : application_state->SortedProfiles())
             servers.push_back({profile->id, Utf8ToWide(profile->name)});
         ShowCommandHistoryDialog(
             application_state->main_window->hwnd(),
-            application_state->command_history,
+            std::move(history),
             application_state->ui_dispatcher,
             std::move(servers),
             [application_state] {
@@ -2136,11 +2184,26 @@ int Application::Run(HINSTANCE instance, int show_command) {
     // 文件浏览控制器提供共享浏览/编辑会话；传输池通过工厂创建独立连接；终端每窗格
     // 独占 Reactor。这里不主动连接服务器，只注册后续用户操作需要的能力。
     impl_->cached_paths = std::make_shared<terminal::CachedPathCompletion>();
+    impl_->main_window->SetIdleMaintenance([cache = impl_->cached_paths] {
+        cache->CollectExpired();
+        return cache->next_expiry();
+    });
+    impl_->cached_paths->SetExpiryCallback(
+        [application_state,
+         dispatcher = impl_->ui_dispatcher,
+         stopping = impl_->authentication_stopping](auto deadline) {
+            if (stopping->load(std::memory_order_acquire))
+                return;
+            dispatcher->post([application_state, stopping, deadline] {
+                if (!stopping->load(std::memory_order_acquire) && application_state->main_window)
+                    application_state->main_window->ScheduleIdleMaintenance(deadline);
+            });
+        });
     impl_->file_sessions = std::make_unique<FileSessionController>(
         impl_->ui_dispatcher, impl_->paths->known_hosts(), impl_->cached_paths);
-    impl_->transfer_sessions =
-        std::make_unique<TransferSessionPool>([application_state](std::string_view server_id) {
-            return application_state->OpenTransferConnection(server_id);
+    impl_->transfer_sessions = std::make_unique<TransferSessionPool>(
+        [application_state](std::string_view server_id, ssh::OperationCancelled cancelled) {
+            return application_state->OpenTransferConnection(server_id, std::move(cancelled));
         });
     impl_->RefreshProfileViews();
     auto& terminal = impl_->main_window->terminal_page();
@@ -2161,7 +2224,9 @@ int Application::Run(HINSTANCE instance, int show_command) {
                                                                                  std::move(state));
             }
         });
-    impl_->terminal_sessions->SetCommandHistoryService(impl_->command_history);
+    impl_->terminal_sessions->SetCommandHistoryServiceProvider([application_state] {
+        return application_state->EnsureCommandHistory();
+    });
     impl_->terminal_sessions->SetCachedPathCompletion(impl_->cached_paths);
     impl_->completion_validation = std::make_shared<CompletionValidationService>(
         impl_->ui_dispatcher,
@@ -2606,10 +2671,10 @@ int Application::Run(HINSTANCE instance, int show_command) {
                 return std::nullopt;
             }
             auto value = ui::ShowCredentialPrompt(application_state->main_window->hwnd(),
-                                            L"远程另存为",
-                                            L"请输入同一服务器上的完整远程路径：",
-                                            false,
-                                            Utf8ToWide(current.path()));
+                                                  L"远程另存为",
+                                                  L"请输入同一服务器上的完整远程路径：",
+                                                  false,
+                                                  Utf8ToWide(current.path()));
             if (!value || value->empty()) {
                 return std::nullopt;
             }

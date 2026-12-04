@@ -327,16 +327,30 @@ EditorResult<CacheMetadata> DeserializeMetadata(std::span<const std::byte> bytes
     return EditorResult<CacheMetadata>::Success(std::move(metadata));
 }
 
+// 只在本地缓存I/O边界使用扩展路径；对外路径、恢复记录和URI仍保持原有逻辑形式。
+// longPathAware还依赖系统LongPathsEnabled，显式前缀则不需要修改用户注册表。
+std::filesystem::path NativeCachePath(const std::filesystem::path& path) {
+    auto native = path.lexically_normal();
+    native.make_preferred();
+    const auto& text = native.native();
+    if (!native.is_absolute() || text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\"))
+        return native;
+    if (text.starts_with(L"\\\\"))
+        return std::filesystem::path(L"\\\\?\\UNC\\" + text.substr(2));
+    return std::filesystem::path(L"\\\\?\\" + text);
+}
+
 EditorResult<std::vector<std::byte>> ReadLocalFile(const std::filesystem::path& path,
                                                    std::size_t maximum) {
+    const auto native = NativeCachePath(path);
     std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
+    const auto size = std::filesystem::file_size(native, error);
     if (error || size > maximum) {
         return EditorResult<std::vector<std::byte>>::Failure(EditorStatus::Error(
             error ? EditorErrc::IoError : EditorErrc::CorruptCache,
             error ? "Cannot inspect editor cache" : "Editor cache file exceeds its limit"));
     }
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(native, std::ios::binary);
     if (!input) {
         return EditorResult<std::vector<std::byte>>::Failure(IoError("Cannot open editor cache"));
     }
@@ -353,7 +367,8 @@ EditorResult<std::vector<std::byte>> ReadLocalFile(const std::filesystem::path& 
 
 EditorStatus WriteLocalAtomically(const std::filesystem::path& path,
                                   std::span<const std::byte> bytes) {
-    auto pending = path;
+    const auto native = NativeCachePath(path);
+    auto pending = native;
     pending += L".pending";
     {
         std::ofstream output(pending, std::ios::binary | std::ios::trunc);
@@ -373,7 +388,7 @@ EditorStatus WriteLocalAtomically(const std::filesystem::path& path,
         }
     }
     if (!MoveFileExW(
-            pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            pending.c_str(), native.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::error_code ignored;
         std::filesystem::remove(pending, ignored);
         return IoError("Cannot replace editor cache");
@@ -386,7 +401,7 @@ EditorStatus RemoveCacheFile(const std::filesystem::path& path) {
         return EditorStatus::Ok();
     }
     std::error_code error;
-    std::filesystem::remove(path, error);
+    std::filesystem::remove(NativeCachePath(path), error);
     return error ? IoError("Cannot remove editor cache") : EditorStatus::Ok();
 }
 
@@ -407,12 +422,12 @@ std::filesystem::path GenerationContentPath(const std::filesystem::path& metadat
 std::filesystem::path CommittedContentPath(const std::filesystem::path& metadata_path,
                                            const CacheMetadata& metadata) {
     auto path = GenerationContentPath(metadata_path, metadata.content_sha256);
-    if (std::filesystem::exists(path))
+    if (std::filesystem::exists(NativeCachePath(path)))
         return path;
     // 已有的未保存缓存不能丢弃；原布局仍经过内容大小及 SHA-256 验证后读取。
     auto original = metadata_path;
     original.replace_extension(L".content");
-    return std::filesystem::exists(original) ? original : path;
+    return std::filesystem::exists(NativeCachePath(original)) ? original : path;
 }
 
 // 保存校验只需要摘要，固定 64 KiB 缓冲，不再累积整份远端文件。
@@ -822,7 +837,8 @@ struct RemoteDocument::Impl {
         std::error_code content_error;
         const bool content_already_committed =
             next_content == cache_path &&
-            std::filesystem::is_regular_file(next_content, content_error) && !content_error;
+            std::filesystem::is_regular_file(NativeCachePath(next_content), content_error) &&
+            !content_error;
         if (!content_already_committed) {
             if (auto status = WriteLocalAtomically(next_content, content); !status)
                 return status;
@@ -1134,7 +1150,7 @@ EditorResult<SaveResult> RemoteDocument::SaveAs(FileUri target, const bool repla
             EditorErrc::InvalidArgument, "Save As target is already open in another document"));
     }
     const auto target_metadata = impl_->metadata_path.parent_path() / (stem + ".meta");
-    if (std::filesystem::exists(target_metadata)) {
+    if (std::filesystem::exists(NativeCachePath(target_metadata))) {
         auto bytes = ReadLocalFile(target_metadata, kMaxMetadataBytes);
         auto metadata = bytes ? DeserializeMetadata(bytes.value())
                               : EditorResult<CacheMetadata>::Failure(bytes.status());
@@ -1296,7 +1312,7 @@ RemoteEditorService::Open(std::shared_ptr<IFileEndpoint> endpoint, FileUri uri) 
     // 在读取远端前检查，远端文件被删除时仍能取回自己的未保存内容。
     const auto stem = CacheStem(uri);
     const auto metadata_path = cache_dir_ / (stem + ".meta");
-    if (std::filesystem::exists(metadata_path)) {
+    if (std::filesystem::exists(NativeCachePath(metadata_path))) {
         auto bytes = ReadLocalFile(metadata_path, kMaxMetadataBytes);
         if (bytes) {
             auto metadata = DeserializeMetadata(bytes.value());
@@ -1375,7 +1391,7 @@ RemoteEditorService::Open(std::shared_ptr<IFileEndpoint> endpoint, FileUri uri) 
     impl->cache_path = cache_dir_ / (stem + ".content");
     impl->metadata_path = cache_dir_ / (stem + ".meta");
 
-    if (std::filesystem::exists(impl->metadata_path)) {
+    if (std::filesystem::exists(NativeCachePath(impl->metadata_path))) {
         auto existing = ReadLocalFile(impl->metadata_path, kMaxMetadataBytes);
         if (existing) {
             auto metadata = DeserializeMetadata(existing.value());
@@ -1397,7 +1413,8 @@ RemoteEditorService::Open(std::shared_ptr<IFileEndpoint> endpoint, FileUri uri) 
 EditorResult<std::vector<RecoveryEntry>> RemoteEditorService::RecoverableDocuments() const {
     std::vector<RecoveryEntry> result;
     std::error_code error;
-    for (const auto& item : std::filesystem::directory_iterator(cache_dir_, error)) {
+    for (const auto& item :
+         std::filesystem::directory_iterator(NativeCachePath(cache_dir_), error)) {
         if (error) {
             return EditorResult<std::vector<RecoveryEntry>>::Failure(
                 IoError("Cannot enumerate editor recovery cache"));
@@ -1405,10 +1422,12 @@ EditorResult<std::vector<RecoveryEntry>> RemoteEditorService::RecoverableDocumen
         if (!item.is_regular_file() || item.path().extension() != L".meta") {
             continue;
         }
-        auto lease = DocumentCacheLease::Acquire(cache_registry_, item.path().stem().string());
+        // 枚举使用原生前缀，但恢复记录继续返回逻辑目录下的路径，不能改变身份比较。
+        const auto metadata_path = cache_dir_ / item.path().filename();
+        auto lease = DocumentCacheLease::Acquire(cache_registry_, metadata_path.stem().string());
         if (!lease)
             continue; // 正在使用的缓存既不清理，也不重复恢复。
-        auto bytes = ReadLocalFile(item.path(), kMaxMetadataBytes);
+        auto bytes = ReadLocalFile(metadata_path, kMaxMetadataBytes);
         if (!bytes) {
             continue;
         }
@@ -1416,25 +1435,25 @@ EditorResult<std::vector<RecoveryEntry>> RemoteEditorService::RecoverableDocumen
         if (!metadata) {
             continue;
         }
-        auto content_path = CommittedContentPath(item.path(), metadata.value());
+        auto content_path = CommittedContentPath(metadata_path, metadata.value());
         if (!metadata.value().dirty) {
             // 保存后崩溃可能只来得及提交干净 .meta，补清理同一 URI 的原版本指针。
-            auto baseline_path = item.path();
+            auto baseline_path = metadata_path;
             baseline_path.replace_extension(L".baseline");
             if (auto old_bytes = ReadLocalFile(baseline_path, kMaxMetadataBytes); old_bytes) {
                 auto old = DeserializeMetadata(old_bytes.value());
                 if (old && !old.value().dirty && old.value().uri == metadata.value().uri) {
-                    (void)RemoveCacheFile(CommittedContentPath(item.path(), old.value()));
+                    (void)RemoveCacheFile(CommittedContentPath(metadata_path, old.value()));
                     (void)RemoveCacheFile(baseline_path);
                 }
             }
-            std::filesystem::remove(content_path, error);
+            std::filesystem::remove(NativeCachePath(content_path), error);
             error.clear();
-            std::filesystem::remove(item.path(), error);
+            std::filesystem::remove(NativeCachePath(metadata_path), error);
             error.clear();
             continue;
         }
-        if (!std::filesystem::is_regular_file(content_path, error) || error) {
+        if (!std::filesystem::is_regular_file(NativeCachePath(content_path), error) || error) {
             error.clear();
             continue;
         }
@@ -1446,7 +1465,7 @@ EditorResult<std::vector<RecoveryEntry>> RemoteEditorService::RecoverableDocumen
         try {
             result.push_back({FileUri::parse(metadata.value().uri),
                               std::move(content_path),
-                              item.path(),
+                              metadata_path,
                               metadata.value().encoding,
                               metadata.value().eol,
                               metadata.value().revision});

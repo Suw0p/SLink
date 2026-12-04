@@ -51,6 +51,7 @@ constexpr int kCloseWindowId = 1212;
 constexpr UINT kUiTaskMessage = WM_APP + 0x51;
 constexpr UINT_PTR kLayoutTimerId = 1;
 constexpr UINT_PTR kMotionTimerId = 2;
+constexpr UINT_PTR kIdleMaintenanceTimerId = 3;
 constexpr UINT kLayoutIntervalMs = 16;
 constexpr ULONGLONG kNavigationMotionMs = 120;
 constexpr ULONGLONG kSidebarMotionMs = 100;
@@ -117,6 +118,7 @@ struct MainWindow::Impl {
     HINSTANCE instance{};
     HWND hwnd{};
     MainPage active_page{MainPage::Terminal};
+    bool navigation_initialized{};
     int settings_scroll_dip{};
     int settings_scroll_max_dip{};
     detail::UiSurface surface;
@@ -155,6 +157,8 @@ struct MainWindow::Impl {
     bool command_history_persist{true};
     std::function<void(std::function<void(bool)>)> close_request_callback;
     bool close_pending{};
+    std::function<std::optional<std::chrono::steady_clock::time_point>()> idle_maintenance;
+    std::optional<std::chrono::steady_clock::time_point> idle_maintenance_deadline;
     std::function<bool(theme::Mode)> theme_changed_callback;
     theme::Mode selected_theme{theme::CurrentMode()};
     int title_bar_height{};
@@ -269,6 +273,25 @@ struct MainWindow::Impl {
             return 0;
         }
         case WM_TIMER:
+            if (wparam == kIdleMaintenanceTimerId) {
+                KillTimer(window, kIdleMaintenanceTimerId);
+                const auto due = std::exchange(self->idle_maintenance_deadline, std::nullopt);
+                if (!due)
+                    return 0; // 已排队的旧消息不应唤醒已经取消的维护。
+                if (std::chrono::steady_clock::now() < *due) {
+                    self->ScheduleIdleMaintenance(*due);
+                    return 0;
+                }
+                if (self->idle_maintenance) {
+                    try {
+                        if (const auto next = self->idle_maintenance())
+                            self->ScheduleIdleMaintenance(*next);
+                    } catch (...) {
+                        OutputDebugStringW(L"SLink: idle resource maintenance deferred.\n");
+                    }
+                }
+                return 0;
+            }
             if (wparam == kLayoutTimerId) {
                 self->CommitScheduledLayout();
                 return 0;
@@ -1143,18 +1166,44 @@ struct MainWindow::Impl {
     }
 
     void Navigate(MainPage page) {
-        if (page != active_page) {
+        if (navigation_initialized && page == active_page) {
+            // 同页不重建，但窗口刚缩放时仍须提交待处理尺寸，不能丢掉这次布局。
+            if (layout_timer_pending)
+                CommitScheduledLayout();
+            return;
+        }
+        if (page != active_page)
             StartNavigationMotion(page);
+        if (!navigation_initialized) {
+            terminal->Show(false);
+            transfer->Show(false);
+            editor->Show(false);
+            port_forward->Show(false);
+            navigation_initialized = true;
+        } else {
+            // 只隐藏离开的页面。反复隐藏未参与切换的页面会重复清理画布、拖拽与布局状态。
+            switch (active_page) {
+            case MainPage::Terminal:
+                terminal->Show(false);
+                break;
+            case MainPage::Transfer:
+                transfer->Show(false);
+                break;
+            case MainPage::Editor:
+                editor->Show(false);
+                break;
+            case MainPage::PortForward:
+                port_forward->Show(false);
+                break;
+            case MainPage::Settings:
+                break;
+            }
         }
         active_page = page;
-        // Size the destination while all page windows are hidden.  Showing a
+        // Size the destination while it is still hidden. Showing a
         // page before its new bounds were committed left newly exposed areas
         // unpainted, so sibling terminal pixels could remain visible beneath
         // the editor page until the next full repaint.
-        terminal->Show(false);
-        transfer->Show(false);
-        editor->Show(false);
-        port_forward->Show(false);
         CommitLayoutNow();
         switch (page) {
         case MainPage::Terminal:
@@ -1172,6 +1221,26 @@ struct MainWindow::Impl {
         case MainPage::Settings:
             SetFocus(hwnd);
             break;
+        }
+    }
+
+    void ScheduleIdleMaintenance(std::chrono::steady_clock::time_point deadline) {
+        if (!idle_maintenance || deadline == std::chrono::steady_clock::time_point::max())
+            return;
+        // 不同后台会话可先后发布快照；迟到的较晚期限不能推迟较早资源的回收。
+        if (idle_maintenance_deadline && *idle_maintenance_deadline <= deadline)
+            return;
+        KillTimer(hwnd, kIdleMaintenanceTimerId);
+        idle_maintenance_deadline = deadline;
+        const auto delay = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (!SetTimer(hwnd,
+                      kIdleMaintenanceTimerId,
+                      static_cast<UINT>((std::clamp)(delay.count(), 1LL, 0x7fffffffLL)),
+                      nullptr)) {
+            idle_maintenance_deadline.reset();
+            OutputDebugStringW(
+                L"SLink: idle maintenance timer unavailable; retry on next cache update.\n");
         }
     }
 
@@ -1842,6 +1911,17 @@ void MainWindow::SetAccountPasswordsCallback(std::function<void()> callback) {
 
 void MainWindow::SetCommandHistoryManagerCallback(std::function<void()> callback) {
     impl_->command_history_manager_callback = std::move(callback);
+}
+
+void MainWindow::SetIdleMaintenance(
+    std::function<std::optional<std::chrono::steady_clock::time_point>()> callback) {
+    KillTimer(impl_->hwnd, kIdleMaintenanceTimerId);
+    impl_->idle_maintenance_deadline.reset();
+    impl_->idle_maintenance = std::move(callback);
+}
+
+void MainWindow::ScheduleIdleMaintenance(std::chrono::steady_clock::time_point deadline) {
+    impl_->ScheduleIdleMaintenance(deadline);
 }
 
 void MainWindow::SetCommandHistoryPreferences(bool enabled,

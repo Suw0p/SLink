@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -24,6 +25,11 @@
 #include <utility>
 
 namespace SLink::terminal {
+#ifdef SLINK_HISTORY_TEST_EPILOGUE
+namespace test_hooks {
+void HistoryWorkerEpilogue();
+}
+#endif
 namespace {
 using storage::SecureBuffer;
 using storage::SensitiveOperationScope;
@@ -387,6 +393,38 @@ Decrypt(std::span<const std::byte> key, const Cipher& cipher, std::string_view a
         return {};
     return result;
 }
+// 一次扫描复用一块有界锁页空间；每条记录离开Decode前都会清零，不跨查询缓存明文。
+std::optional<std::span<const std::byte>> DecryptScratch(std::span<const std::byte> key,
+                                                         const Cipher& cipher,
+                                                         std::string_view aad,
+                                                         SecureBuffer& scratch) {
+    if (cipher.bytes.size() < crypto_aead_xchacha20poly1305_ietf_ABYTES ||
+        cipher.bytes.size() > kMaximumPayload + crypto_aead_xchacha20poly1305_ietf_ABYTES)
+        return {};
+    if (scratch.size() < cipher.bytes.size()) {
+        std::size_t capacity = 4096;
+        while (capacity < cipher.bytes.size())
+            capacity *= 2;
+        capacity = std::min(capacity, kMaximumPayload + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+        scratch = SecureBuffer(capacity);
+    }
+    unsigned long long length{};
+    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+            reinterpret_cast<unsigned char*>(scratch.bytes().data()),
+            &length,
+            nullptr,
+            cipher.bytes.data(),
+            cipher.bytes.size(),
+            reinterpret_cast<const unsigned char*>(aad.data()),
+            aad.size(),
+            cipher.nonce.data(),
+            reinterpret_cast<const unsigned char*>(key.data())) != 0)
+        return {};
+    const auto size = cipher.bytes.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (length != size)
+        return {};
+    return scratch.bytes().first(size);
+}
 struct Row {
     std::string id, ns, server;
     std::int64_t last_used{};
@@ -495,7 +533,17 @@ struct CommandHistoryService::Impl {
     std::mutex shutdown_mutex;
     std::condition_variable changed;
     std::deque<std::function<void()>> jobs;
-    std::jthread worker;
+    struct WorkerRecord {
+        std::jthread thread;
+        HANDLE handle{};
+        bool join_claimed{};
+    };
+    // 平凡TLS没有析构动作，Run结束后仍供该线程的其他TLS析构识别所属服务。
+    // 新线程从nullptr初始化，不会把OS复用的线程ID/HANDLE误判为历史worker。
+    static inline thread_local Impl* worker_owner{};
+    // Run返回后仍可能执行线程本地析构。记录保留至真正退出，不能只依据running判断可join。
+    std::list<WorkerRecord> workers;
+    bool worker_running{}; // mutex 保护；idle退场不销毁密钥、运行期密文和数据库。
     bool stopping{};
     bool storage_paused{}; // 仅历史线程读写；提交结果不确定时禁止继续写入错误密钥。
     CommandHistoryPreferences prefs;
@@ -516,13 +564,7 @@ struct CommandHistoryService::Impl {
 
     ~Impl() {
         // 工厂后续分配失败时，也先停止线程，再销毁数据库与密钥。
-        {
-            std::lock_guard lock(mutex);
-            stopping = true;
-        }
-        changed.notify_one();
-        if (worker.joinable())
-            worker.join();
+        JoinAllWorkers();
         if (db)
             sqlite3_close_v2(db);
     }
@@ -536,75 +578,165 @@ struct CommandHistoryService::Impl {
     std::string ContextKey(const HistoryContext& context) const {
         return Namespace(queue_key.bytes(), context);
     }
-    void Start() {
-        worker = std::jthread([this] {
-            for (;;) {
-                std::function<void()> job;
-                {
-                    std::unique_lock lock(mutex);
-                    // 新批次的 500 ms deadline 可能早于先前故障的退避截止时间；
-                    // 等待较晚者，不能在 deadline 已过而尚不可重试时空转。
-                    const auto wake =
-                        std::min(std::max(deadline, retry_not_before), cleanup_deadline);
-                    changed.wait_until(lock, wake, [this] {
-                        return stopping || !jobs.empty();
-                    });
-                    if (!jobs.empty()) {
-                        job = std::move(jobs.front());
-                        jobs.pop_front();
-                    } else if (stopping)
-                        break;
-                }
-                SensitiveOperationScope sensitive;
-                try {
-                    if (job)
-                        job();
-                    const auto now = Clock::now();
-                    if (now >= retry_not_before && (pending.size() >= 20 || now >= deadline))
-                        FlushRows();
-                    if (now >= cleanup_deadline) {
-                        auto cleaned = CleanupOnce();
-                        if (!cleaned)
-                            Diagnostic(std::move(cleaned));
-                    }
-                } catch (...) {
-                    Diagnostic(
-                        Error(StorageErrc::backend_error, L"终端历史操作失败，终端连接不受影响。"));
-                    // 磁盘异常后延迟重试，避免过期 deadline 令后台线程空转。
-                    retry_not_before = Clock::now() + std::chrono::seconds(5);
-                    deadline = retry_not_before;
+    // 调用方持有mutex。这里从不join：旧线程的TLS析构可重新进入公共API。
+    bool EnsureWorkerLocked() {
+        if (worker_running)
+            return true;
+        if (stopping)
+            return false;
+        try {
+            auto& worker = workers.emplace_back();
+            try {
+                worker.thread = std::jthread([this] {
+                    worker_owner = this;
+                    Run();
+#ifdef SLINK_HISTORY_TEST_EPILOGUE
+                    // 测试在Run后、OS loader-lock TLS析构前验证退出期重入。
+                    test_hooks::HistoryWorkerEpilogue();
+#endif
+                });
+            } catch (...) {
+                workers.pop_back();
+                throw;
+            }
+            worker.handle = worker.thread.native_handle();
+            worker_running = true;
+            return true;
+        } catch (...) {
+            worker_running = false;
+            return false;
+        }
+    }
+    bool IsWorkerThreadLocked() const noexcept {
+        return worker_owner == this;
+    }
+    void ReapFinishedWorkers() {
+        std::list<WorkerRecord> completed;
+        {
+            std::lock_guard lock(mutex);
+            for (auto it = workers.begin(); it != workers.end();) {
+                auto current = it++;
+                if (!current->join_claimed &&
+                    WaitForSingleObject(current->handle, 0) == WAIT_OBJECT_0)
+                    completed.splice(completed.end(), workers, current);
+            }
+        }
+        for (auto& worker : completed)
+            worker.thread.join(); // 已确认包括TLS析构都完成；仍在锁外回收线程句柄。
+    }
+    struct WorkerReaper {
+        Impl& owner;
+        ~WorkerReaper() {
+            owner.ReapFinishedWorkers();
+        }
+    };
+    void JoinAllWorkers() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+            for (auto& worker : workers)
+                worker.join_claimed = true;
+        }
+        changed.notify_one();
+        // 停止后没有新节点；其他回收只处理未claim的节点。保持登记表可见，
+        // 被join线程的TLS中若重入Shutdown仍能识别自己，仅请求停止而不反向等待。
+        for (auto& worker : workers)
+            if (worker.thread.joinable())
+                worker.thread.join();
+        std::lock_guard lock(mutex);
+        workers.clear();
+    }
+    void Finalize() {
+        if (!db)
+            return;
+        SensitiveOperationScope sensitive;
+        try {
+            FlushRows();
+        } catch (...) {
+            Diagnostic(Error(StorageErrc::io_error, L"终端历史未能全部保存。"));
+        }
+        // 不等待退避时间，退出时只补偿一次；未完成清理由下次启动 prune 兜底。
+        if (!pending_cleanup_servers.empty() || pending_prune_allowed) {
+            auto cleaned = CleanupOnce();
+            if (!cleaned)
+                Diagnostic(std::move(cleaned));
+        }
+        pending.clear();
+        runtime.clear();
+        runtime_bytes = 0;
+        sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+        sqlite3_close_v2(db);
+        db = nullptr;
+        key = {};
+        queue_key = {};
+    }
+    void Run() {
+        constexpr auto idle_timeout = std::chrono::seconds(5);
+        auto idle_deadline = Clock::now() + idle_timeout;
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock lock(mutex);
+                // 新批次的 500 ms deadline 可能早于先前故障的退避截止时间；
+                // 等待较晚者，不能在 deadline 已过而尚不可重试时空转。
+                const auto work_deadline =
+                    std::min(std::max(deadline, retry_not_before), cleanup_deadline);
+                const bool can_retire =
+                    pending.empty() && cleanup_deadline == Clock::time_point::max();
+                const auto wake =
+                    can_retire ? std::min(work_deadline, idle_deadline) : work_deadline;
+                changed.wait_until(lock, wake, [this] {
+                    return stopping || !jobs.empty();
+                });
+                if (!jobs.empty()) {
+                    job = std::move(jobs.front());
+                    jobs.pop_front();
+                } else if (stopping)
+                    break;
+                else if (can_retire && Clock::now() >= idle_deadline) {
+                    // 只在SQLite唯一所有者线程回收pager；释放之后重新检查队列，
+                    // 与同时到来的请求形成屏障，绝不遗失已接受的工作。
+                    lock.unlock();
+                    sqlite3_exec(db, "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
+                    sqlite3_db_release_memory(db);
+                    lock.lock();
+                    if (!jobs.empty() || stopping)
+                        continue;
+                    worker_running = false;
+                    return;
                 }
             }
             SensitiveOperationScope sensitive;
             try {
-                FlushRows();
+                if (job)
+                    job();
+                const auto now = Clock::now();
+                if (now >= retry_not_before && (pending.size() >= 20 || now >= deadline))
+                    FlushRows();
+                if (now >= cleanup_deadline) {
+                    auto cleaned = CleanupOnce();
+                    if (!cleaned)
+                        Diagnostic(std::move(cleaned));
+                }
             } catch (...) {
-                Diagnostic(Error(StorageErrc::io_error, L"终端历史未能全部保存。"));
+                Diagnostic(
+                    Error(StorageErrc::backend_error, L"终端历史操作失败，终端连接不受影响。"));
+                // 磁盘异常后延迟重试，避免过期 deadline 令后台线程空转。
+                retry_not_before = Clock::now() + std::chrono::seconds(5);
+                deadline = retry_not_before;
             }
-            // 不等待退避时间，退出时只补偿尝试一次；失败的孤儿分区由下次启动 prune 兜底。
-            if (!pending_cleanup_servers.empty() || pending_prune_allowed) {
-                auto cleaned = CleanupOnce();
-                if (!cleaned)
-                    Diagnostic(std::move(cleaned));
-            }
-            pending.clear();
-            runtime.clear();
-            runtime_bytes = 0;
-            if (db) {
-                sqlite3_wal_checkpoint_v2(
-                    db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
-                sqlite3_close_v2(db);
-                db = nullptr;
-            }
-            key = {};
-            queue_key = {};
-        });
+            idle_deadline = Clock::now() + idle_timeout;
+        }
+        Finalize();
+        std::lock_guard lock(mutex);
+        worker_running = false;
     }
     bool Enqueue(std::function<void()> job, std::function<void()> crowded = {}) {
+        WorkerReaper reap{*this};
         {
             std::lock_guard lock(mutex);
             // 读取任务捕获少量查询文本；限制数量，避免大量迟到查询占满明文内存。
-            if (stopping || jobs.size() >= 4096)
+            if (stopping || jobs.size() >= 4096 || !EnsureWorkerLocked())
                 return false;
             if (crowded && jobs.size() >= 64)
                 jobs.push_back(std::move(crowded));
@@ -754,8 +886,15 @@ struct CommandHistoryService::Impl {
             return ReadRow(statement);
         return {};
     }
-    std::optional<CommandHistoryItem> Decode(const Row& row) {
-        auto decoded = Decrypt(key.bytes(), row.cipher, row.aad());
+    std::optional<CommandHistoryItem> Decode(const Row& row, SecureBuffer& scratch) {
+        struct ClearScratch {
+            SecureBuffer& value;
+            std::size_t written{};
+            ~ClearScratch() {
+                storage::SecureZero(value.bytes().first(std::min(written, value.size())));
+            }
+        } clear{scratch, row.cipher.bytes.size()};
+        auto decoded = DecryptScratch(key.bytes(), row.cipher, row.aad(), scratch);
         if (!decoded) {
             Diagnostic(Error(StorageErrc::corrupt_data, L"部分终端历史无法验证，已忽略。"));
             return {};
@@ -763,8 +902,8 @@ struct CommandHistoryService::Impl {
         CommandHistoryItem item;
         ItemWiper item_wiper{item};
         const auto plain_size = row.cipher.bytes.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES;
-        if (!Deserialize(decoded->bytes().first(plain_size), item) ||
-            Dedup(key.bytes(), item) != row.id || Namespace(key.bytes(), item.context) != row.ns ||
+        if (!Deserialize(decoded->first(plain_size), item) || Dedup(key.bytes(), item) != row.id ||
+            Namespace(key.bytes(), item.context) != row.ns ||
             Digest(key.bytes(), "server-v1", {item.context.server_id}) != row.server) {
             Wipe(item);
             Diagnostic(Error(StorageErrc::corrupt_data, L"部分终端历史无法验证，已忽略。"));
@@ -959,6 +1098,7 @@ struct CommandHistoryService::Impl {
                                                 const SuggestionCancellation& cancellation) {
         std::vector<CommandHistoryItem> results;
         ItemsWiper result_wiper{results};
+        SecureBuffer scratch;
         const auto better = [&cwd](const CommandHistoryItem& a, const CommandHistoryItem& b) {
             if (!cwd.empty() && (a.cwd == cwd) != (b.cwd == cwd))
                 return a.cwd == cwd;
@@ -980,7 +1120,7 @@ struct CommandHistoryService::Impl {
                 [&](const Row& row) {
                     if (row.ns != ns || IsCancelled(cancellation))
                         return;
-                    auto item = Decode(row);
+                    auto item = Decode(row, scratch);
                     if (!item)
                         return;
                     ItemWiper item_wiper{*item};
@@ -1033,8 +1173,9 @@ struct CommandHistoryService::Impl {
             std::uint64_t count;
         };
         std::vector<Match> matches;
+        SecureBuffer scratch;
         Each([&](const Row& row) {
-            auto item = Decode(row);
+            auto item = Decode(row, scratch);
             if (!item)
                 return;
             ItemWiper item_wiper{*item};
@@ -1069,7 +1210,7 @@ struct CommandHistoryService::Impl {
             else
                 row = Get(matches[i].id);
             if (row)
-                if (auto item = Decode(*row))
+                if (auto item = Decode(*row, scratch))
                     result.items.push_back(std::move(*item));
         }
         result_wiper.active = false;
@@ -1149,7 +1290,8 @@ StorageResult<std::shared_ptr<CommandHistoryService>> CommandHistoryService::Ope
         sqlite3_busy_timeout(impl->db, 500);
         Sql(impl->db,
             "PRAGMA trusted_schema=OFF;PRAGMA secure_delete=ON;PRAGMA journal_mode=WAL;"
-            "PRAGMA synchronous=FULL;CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value "
+            "PRAGMA synchronous=FULL;PRAGMA cache_size=-256;PRAGMA mmap_size=0;"
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value "
             "BLOB);"
             "CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,ns TEXT NOT NULL,"
             "server TEXT NOT NULL,last_used INTEGER NOT NULL,use_count INTEGER NOT NULL,"
@@ -1214,7 +1356,8 @@ StorageResult<std::shared_ptr<CommandHistoryService>> CommandHistoryService::Ope
         randombytes_buf(impl->queue_key.bytes().data(), impl->queue_key.size());
         auto service =
             std::shared_ptr<CommandHistoryService>(new CommandHistoryService(std::move(impl)));
-        service->impl_->Start();
+        // 打开/校验密钥本身不占用常驻线程；第一次真正入队才创建历史worker。
+        sqlite3_db_release_memory(service->impl_->db);
         return Result::Success(std::move(service));
     } catch (...) {
         return Result::Failure(Error(StorageErrc::io_error, L"终端历史不可用，终端连接不受影响。"));
@@ -1229,7 +1372,8 @@ void CommandHistoryService::SetPreferences(CommandHistoryPreferences preferences
             return;
         impl_->prefs = preferences;
         ++impl_->epoch;
-        if (impl_->jobs.size() < 4096)
+        // 已退场说明没有待落盘批次；关闭功能不应反而创建一个空闲工作线程。
+        if (impl_->worker_running && impl_->jobs.size() < 4096)
             impl_->jobs.emplace_back([impl = impl_.get()] {
                 // 设置只影响之后接收的命令。此前已经确认的命令按原 persist 快照落盘，
                 // 运行期历史也保留；只有显式删除/清空才销毁已有历史。
@@ -1261,12 +1405,17 @@ bool CommandHistoryService::Record(HistoryContext context,
                                    std::string cwd,
                                    std::string command,
                                    StatusCallback done) {
+    Impl::WorkerReaper reap{*impl_};
     SensitiveOperationScope sensitive;
     TextWiper cwd_wiper{cwd}, command_wiper{command};
     if (!ValidContext(context) || cwd.size() > 32768 || !ValidHistoryText(cwd) ||
         !IsRecordable(command)) {
         Wipe(command);
         Wipe(cwd);
+        if (!done) {
+            std::lock_guard lock(impl_->mutex);
+            return !impl_->stopping; // 被过滤的导航命令没有回调，也没有理由唤醒历史worker。
+        }
         return impl_->Enqueue([done = std::move(done)]() mutable {
             Deliver(done, StorageStatus::Ok());
         });
@@ -1297,6 +1446,8 @@ bool CommandHistoryService::Record(HistoryContext context,
             if (impl_->stopping || (done && impl_->jobs.size() >= 4096))
                 return false;
             if (done) {
+                if (!impl_->EnsureWorkerLocked())
+                    return false;
                 impl_->jobs.emplace_back([done = std::move(done)]() mutable {
                     Deliver(done, StorageStatus::Ok());
                 });
@@ -1314,7 +1465,8 @@ bool CommandHistoryService::Record(HistoryContext context,
         packet->cipher = Encrypt(impl_->queue_key.bytes(), plain.bytes(), "queued-history-v1");
         Wipe(item);
         const auto bytes = packet->cipher.bytes.size();
-        if (impl_->jobs.size() >= 4096 || impl_->queued_bytes + bytes > kMaximumCacheBytes) {
+        if (impl_->jobs.size() >= 4096 || impl_->queued_bytes + bytes > kMaximumCacheBytes ||
+            !impl_->EnsureWorkerLocked()) {
             impl_->diagnostic =
                 Error(StorageErrc::backend_error, L"终端历史队列已满，已跳过本条记录。");
             return false;
@@ -1619,9 +1771,10 @@ bool CommandHistoryService::ListPage(CommandHistoryFilter filter,
 }
 
 bool CommandHistoryService::Delete(std::vector<std::string> ids, StatusCallback done) {
+    Impl::WorkerReaper reap{*impl_};
     {
         std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping || impl_->jobs.size() >= 4096)
+        if (impl_->stopping || impl_->jobs.size() >= 4096 || !impl_->EnsureWorkerLocked())
             return false;
         ++impl_->epoch;
         for (const auto& id : ids)
@@ -1672,9 +1825,10 @@ bool CommandHistoryService::Clear(HistorySuggestionScope scope, StatusCallback d
 }
 bool CommandHistoryService::ClearContexts(std::optional<std::vector<HistoryContext>> contexts,
                                           StatusCallback done) {
+    Impl::WorkerReaper reap{*impl_};
     {
         std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping || impl_->jobs.size() >= 4096)
+        if (impl_->stopping || impl_->jobs.size() >= 4096 || !impl_->EnsureWorkerLocked())
             return false;
         ++impl_->epoch;
         if (contexts)
@@ -1731,6 +1885,7 @@ bool CommandHistoryService::ClearContexts(std::optional<std::vector<HistoryConte
     return true;
 }
 bool CommandHistoryService::RemoveServer(std::string server_id, StatusCallback done) {
+    Impl::WorkerReaper reap{*impl_};
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->stopping)
@@ -1739,7 +1894,7 @@ bool CommandHistoryService::RemoveServer(std::string server_id, StatusCallback d
         // 被拒绝的清理，下一次启动 PruneServers 仍会按配置集合补偿。
         impl_->removed_servers.insert(impl_->ServerKey(server_id));
         ++impl_->epoch;
-        if (impl_->jobs.size() >= 4096)
+        if (impl_->jobs.size() >= 4096 || !impl_->EnsureWorkerLocked())
             return false;
         impl_->jobs.emplace_back([impl = impl_.get(),
                                   server_id = std::move(server_id),
@@ -1765,6 +1920,7 @@ bool CommandHistoryService::RemoveServer(std::string server_id, StatusCallback d
 }
 bool CommandHistoryService::PruneServers(std::vector<std::string> valid_server_ids,
                                          StatusCallback done) {
+    Impl::WorkerReaper reap{*impl_};
     for (const auto& id : valid_server_ids)
         if (id.empty() || id.size() > 256 || !ValidUtf8(id)) {
             return impl_->Enqueue([done = std::move(done)]() mutable {
@@ -1773,7 +1929,7 @@ bool CommandHistoryService::PruneServers(std::vector<std::string> valid_server_i
         }
     {
         std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping || impl_->jobs.size() >= 4096)
+        if (impl_->stopping || impl_->jobs.size() >= 4096 || !impl_->EnsureWorkerLocked())
             return false;
         ++impl_->epoch;
         impl_->jobs.emplace_back([impl = impl_.get(),
@@ -1817,14 +1973,23 @@ bool CommandHistoryService::Flush(StatusCallback done) {
 void CommandHistoryService::Shutdown() {
     if (!impl_)
         return;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->IsWorkerThreadLocked()) {
+            impl_->stopping = true;
+            ++impl_->epoch;
+            impl_->changed.notify_one();
+            return; // worker/TLS只请求停止，不能等待正在join自己的所有者线程。
+        }
+    }
     std::lock_guard shutdown_lock(impl_->shutdown_mutex);
     {
         std::lock_guard lock(impl_->mutex);
         impl_->stopping = true;
         ++impl_->epoch;
     }
-    impl_->changed.notify_one();
-    if (impl_->worker.joinable())
-        impl_->worker.join();
+    impl_->JoinAllWorkers();
+    // 从未创建worker，或worker已因空闲退场时，也必须完成数据库/密钥的最终销毁。
+    impl_->Finalize();
 }
 } // namespace SLink::terminal

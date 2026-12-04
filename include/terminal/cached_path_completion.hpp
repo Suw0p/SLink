@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -26,6 +27,10 @@ class CachedPathCompletion final {
 public:
     using TimePoint = std::chrono::steady_clock::time_point;
     using Clock = std::function<TimePoint()>;
+    using Cancellation = std::function<bool()>;
+    using ExpiryCallback = std::function<void(TimePoint)>;
+    struct PreparedDirectory;
+    using PreparedDirectoryPtr = std::shared_ptr<const PreparedDirectory>;
     static constexpr std::size_t kMaximumSessions = 128;
     static constexpr std::size_t kMaximumDirectories = 128;
     static constexpr std::size_t kMaximumEntries = 8192;
@@ -47,11 +52,25 @@ public:
     void EndSession(const HistoryContext& identity, std::uint64_t generation) noexcept;
     void InvalidateServer(std::string_view server_id) noexcept;
     void Clear() noexcept;
+    // 通知只在成功发布目录快照后发出，且不持有缓存锁；宿主用单次计时器调度回收。
+    // 取消通知不会撤回已开始的调用，宿主回调仍需使用自身弱生命周期保护。
+    void SetExpiryCallback(ExpiryCallback callback);
+    void CollectExpired() noexcept;
+    [[nodiscard]] std::optional<TimePoint> next_expiry() const noexcept;
+    // 枚举线程只构建有界不可变快照；UI 在确认请求仍有效后短锁发布，不再扫描目录。
+    [[nodiscard]] PreparedDirectoryPtr
+    PrepareDirectory(const HistoryContext& identity,
+                     std::uint64_t generation,
+                     const transfer::FileUri& directory,
+                     std::span<const transfer::DirectoryEntry> entries,
+                     const Cancellation& cancelled = {}) const noexcept;
+    void PublishDirectory(PreparedDirectoryPtr prepared) noexcept;
     // 单目录可借用全局项数/载荷预算；新快照优先，必要时淘汰旧目录，不固定截断前512项。
     void StoreDirectory(const HistoryContext& identity,
                         std::uint64_t generation,
                         const transfer::FileUri& directory,
-                        std::span<const transfer::DirectoryEntry> entries) noexcept;
+                        std::span<const transfer::DirectoryEntry> entries,
+                        const Cancellation& cancelled = {}) noexcept;
 
     // 返回完整 UTF-8 命令，不执行。只支持未引用的绝对路径和 ~/；后者以 SFTP 初始
     // home 为依据，无法跟随 Shell 后续修改 HOME。没有可靠终端 cwd，
