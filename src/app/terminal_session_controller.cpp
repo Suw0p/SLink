@@ -118,6 +118,43 @@ struct CompletionCandidateBatch {
     std::vector<Entry> entries;
     std::vector<CompletionValidationTarget> targets;
     std::uint64_t cache_revision{};
+    // 同路径且校验语义相同的候选共用一个本轮结果；配额按唯一目标计算，不跨轮缓存。
+    // 配额不足会回滚该候选新增的目标；分配异常由查询入口中止整轮，不继续使用此批次。
+    bool AddTargets(std::span<const terminal::CompletionPathCandidate> paths,
+                    std::array<std::optional<std::size_t>, 5>& indices) {
+        indices = {};
+        if (paths.size() > indices.size())
+            return false;
+        const auto previous_size = targets.size();
+        for (std::size_t index = 0; index < paths.size(); ++index) {
+            const auto& path = paths[index];
+            const bool directory = path.kind == terminal::CompletionPathKind::Directory ||
+                                   (path.kind == terminal::CompletionPathKind::FileArgument &&
+                                    path.path.ends_with('/'));
+            CompletionValidationTarget target{
+                path.path,
+                directory ? transfer::FileKind::Directory : transfer::FileKind::Regular,
+                path.kind == terminal::CompletionPathKind::FileArgument,
+                path.requirement};
+            const auto found = std::find(targets.begin(), targets.end(), target);
+            if (found != targets.end()) {
+                indices[index] = static_cast<std::size_t>(found - targets.begin());
+            } else if (targets.size() < indices.size()) {
+                indices[index] = targets.size();
+                targets.push_back(std::move(target));
+            } else {
+                while (targets.size() > previous_size) {
+                    auto& text = targets.back().path;
+                    if (!text.empty())
+                        SecureZeroMemory(text.data(), text.size());
+                    targets.pop_back();
+                }
+                indices = {};
+                return false;
+            }
+        }
+        return true;
+    }
     ~CompletionCandidateBatch() {
         for (auto& entry : entries)
             if (!entry.command.empty())
@@ -682,6 +719,7 @@ struct TerminalSessionController::Impl {
         return it == sessions.end() ? nullptr : it->get();
     }
 
+    // 补全协调 1/4：绑定当前标签的采集/查询能力；会话重建时撤销上一次的所有代次。
     void ConfigureClientHistory(PaneSession& pane) {
         if (completion_validation)
             completion_validation->Cancel(pane.completion_pane_id);
@@ -771,6 +809,7 @@ struct TerminalSessionController::Impl {
         }
     }
 
+    // 补全协调 2/4：统一新旧结果判定。异步查询、显示与接受均须通过同一会话边界。
     bool QueryIsCurrent(PaneSession& pane,
                         std::uint64_t generation,
                         std::uint64_t serial,
@@ -823,6 +862,7 @@ struct TerminalSessionController::Impl {
             });
     }
 
+    // 补全协调 3/4：发布只读覆盖层；接受时再核对快照，后缀仍走原有终端输入 FIFO。
     void PublishCandidates(PaneSession& pane,
                            std::uint64_t generation,
                            std::uint64_t serial,
@@ -939,6 +979,7 @@ struct TerminalSessionController::Impl {
             std::move(candidates), snapshot->input_revision, snapshot->prefix);
     }
 
+    // 补全协调 4/4：合并历史/目录缓存/内置命令，排序去重后执行本轮元数据校验。
     void QueryHistoryImpl(PaneSession& pane) {
         if (!command_history || !command_history->preferences().enabled || pane.history_revoked ||
             pane.history_context.server_id.empty() ||
@@ -1117,29 +1158,16 @@ struct TerminalSessionController::Impl {
                             return;
                         std::array<std::optional<std::size_t>, 5> validation_indices{};
                         if (!paths.empty()) {
-                            if (batch->targets.size() + paths.size() > 5 ||
-                                (from_history &&
+                            if (from_history &&
                                  std::ranges::any_of(paths,
                                                      [](const auto& path) {
                                                          return path.relative;
                                                      }) &&
                                  (origin_directory.empty() ||
-                                  origin_directory != snapshot->directory.path)))
+                                  origin_directory != snapshot->directory.path))
                                 return;
-                            for (std::size_t index = 0; index < paths.size(); ++index) {
-                                const auto& path = paths[index];
-                                validation_indices[index] = batch->targets.size();
-                                const bool directory =
-                                    path.kind == terminal::CompletionPathKind::Directory ||
-                                    (path.kind == terminal::CompletionPathKind::FileArgument &&
-                                     path.path.ends_with('/'));
-                                batch->targets.push_back(
-                                    {path.path,
-                                     directory ? transfer::FileKind::Directory
-                                               : transfer::FileKind::Regular,
-                                     path.kind == terminal::CompletionPathKind::FileArgument,
-                                     path.requirement});
-                            }
+                            if (!batch->AddTargets(paths, validation_indices))
+                                return;
                         } else if (generic_count >= 5)
                             return;
                         else

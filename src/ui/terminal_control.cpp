@@ -2763,6 +2763,10 @@ bool TerminalControl::SetCompletionSuggestions(std::vector<CompletionSuggestion>
                                                std::uint64_t expected_revision,
                                                std::wstring_view expected_prefix) {
     impl_->ProcessPendingFeeds();
+    // 迟到批次不得清掉新代次的建议；同代次的新批次则完整替换旧显示（包括空结果）。
+    if (expected_revision != impl_->completion_revision)
+        return false;
+    impl_->ClearCompletion(false);
     std::vector<CompletionSuggestion> valid;
     valid.reserve((std::min)(candidates.size(), std::size_t{5}));
     impl_->input_codec.SetEncoding(transport_encoding());

@@ -151,6 +151,7 @@ public:
                                  CompletionAcceptCallback accept,
                                  CompletionRejectCallback reject = {});
     // 默认灰字；Alt+Down 展开最多 5 项。Enter/Tab 始终保留原生终端行为。
+    // 同代次批次完整替换旧建议（空批次也会清除）；旧代次一律忽略，不影响新建议。
     bool SetCompletionSuggestions(std::vector<CompletionSuggestion> candidates,
                                   std::uint64_t expected_revision,
                                   std::wstring_view expected_prefix);

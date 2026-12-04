@@ -215,6 +215,7 @@ target_link_libraries(swb_ui
 add_library(swb_ssh STATIC
     src/ssh/async_dns.cpp
     src/app/completion_validation_service.cpp
+    src/app/completion_metadata_connection.cpp
     src/ssh/network_reactor.cpp
     src/ssh/reactor_endpoint.cpp
     src/ssh/session.cpp)

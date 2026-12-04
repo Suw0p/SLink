@@ -48,6 +48,7 @@ bool ValidText(std::string_view text) noexcept {
     return true;
 }
 
+// 功能一：有界的 Shell 字面参数分析。只生成路径校验需求，绝不执行或扩展 Shell 语法。
 struct LiteralWords {
     // 只需首词、第二词与末词；避免解析长命令时逐参数保留明文副本。
     std::array<std::string, 3> words;
@@ -730,6 +731,7 @@ AnalyzeCompletionPathTargets(std::string_view command,
     return targets;
 }
 
+// 功能二：每标签的工作目录状态机。提示符/OSC7/简单 cd 是线索，不借用文件浏览器路径。
 WorkingDirectoryTracker::~WorkingDirectoryTracker() {
     Reset();
 }

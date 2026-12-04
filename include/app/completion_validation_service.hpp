@@ -19,6 +19,8 @@ struct CompletionValidationIdentity {
     storage::ServerProfile profile;
     terminal::HistoryContext context;
     std::uint64_t configuration_generation{};
+    // 调度入口与原生连接工厂共用同一身份约束，避免两条入口的校验逐渐分叉。
+    [[nodiscard]] bool valid() const noexcept;
 };
 
 struct CompletionValidationTarget {
@@ -29,6 +31,7 @@ struct CompletionValidationTarget {
     // 新建目标不能按“必须存在”过滤；只读检查父目录/最近的已有目录，不创建文件。
     terminal::CompletionPathRequirement requirement{terminal::CompletionPathRequirement::Existing};
     bool operator==(const CompletionValidationTarget&) const = default;
+    [[nodiscard]] bool valid() const noexcept;
 };
 
 struct CompletionValidationResult {
