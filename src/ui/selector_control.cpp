@@ -77,6 +77,10 @@ LRESULT CALLBACK PopupProc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         return DefWindowProcW(window, message, wparam, lparam);
     }
     switch (message) {
+    case WM_THEMECHANGED:
+        detail::ApplyPopupWindowTheme(window);
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(window, &paint);
@@ -333,6 +337,14 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wparam, LPARAM l
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
     case WM_ENABLE:
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    case WM_THEMECHANGED:
+        // 选择器与终端画布是兄弟窗口，不能依赖画布重绘；弹层也不是子窗口，
+        // 必须单独转发主题变化，同时保留当前选择、焦点与鼠标捕获。
+        if (state->popup) {
+            SendMessageW(state->popup, WM_THEMECHANGED, 0, 0);
+        }
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     case WM_PAINT: {
