@@ -289,6 +289,9 @@ struct LocalTerminalSession::Impl {
 
         STARTUPINFOEXW startup{};
         startup.StartupInfo.cb = sizeof(startup);
+        // 不继承宿主的重定向标准管道；三个空句柄由ConPTY提供，收发只经过伪控制台。
+        // 否则从测试器/命令行重定向启动时，cmd可能把内容写进父进程stdout而非画布。
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.lpAttributeList = attribute_list;
         PROCESS_INFORMATION process_info{};
         const std::wstring executable = CmdPath();

@@ -337,6 +337,11 @@ struct TerminalControl::Impl {
     terminal::CursorPosition suggestion_cursor;
     bool ime_composing{};
     std::optional<std::pair<std::size_t, std::size_t>> pending_pty_resize;
+    unsigned host_move_depth{};
+    bool host_move_restore_focus{};
+    bool host_move_dpi_pending{};
+    UINT font_dpi{};
+    std::uint64_t host_move_revision{};
     Osc52PromptCallback osc52_callback;
     // OSC 事件来自模型的同步回调；确认框必须等整批 feed 返回后才能打开，不能在
     // fallback/libvterm 尚未依序消费完字节时泵消息。远端洪泛只丢请求，不丢终端流。
@@ -404,9 +409,9 @@ struct TerminalControl::Impl {
     }
 
     bool CompletionAllowed() const noexcept {
-        return hwnd && IsWindowVisible(hwnd) && GetFocus() == hwnd && !ime_composing &&
-               !pending_high_surrogate && !selecting && !selection_has_extent && view_offset == 0 &&
-               !find_bar.visible() && !State().alternate_screen_active() &&
+        return hwnd && !host_move_depth && IsWindowVisible(hwnd) && GetFocus() == hwnd &&
+               !ime_composing && !pending_high_surrogate && !selecting && !selection_has_extent &&
+               view_offset == 0 && !find_bar.visible() && !State().alternate_screen_active() &&
                State().mouse_mode() == terminal::MouseMode::None && !pending_pty_resize &&
                !State().control_sequence_incomplete() && !completion_utf8_remaining &&
                !output_codec.has_pending_input() &&
@@ -733,8 +738,8 @@ struct TerminalControl::Impl {
     }
 
     void ScheduleOsc52Confirmation() noexcept {
-        if (!hwnd || processing_feeds || osc52_confirmation_active || osc52_confirmation_posted ||
-            pending_osc52.empty())
+        if (!hwnd || host_move_depth || processing_feeds || osc52_confirmation_active ||
+            osc52_confirmation_posted || pending_osc52.empty())
             return;
         if (any_osc52_confirmation_active) {
             if (osc52_waiting_for_confirmation)
@@ -1046,8 +1051,10 @@ struct TerminalControl::Impl {
             self->RecreateFont();
             return 0;
         case WM_SIZE:
-            self->ResizeModel(LOWORD(lparam), HIWORD(lparam));
-            self->PlaceFindBar();
+            if (!self->host_move_depth) {
+                self->ResizeModel(LOWORD(lparam), HIWORD(lparam));
+                self->PlaceFindBar();
+            }
             return 0;
         case WM_TIMER:
             if (wparam == kHiddenBufferTimerId) {
@@ -1078,6 +1085,10 @@ struct TerminalControl::Impl {
             }
             break;
         case WM_DPICHANGED_AFTERPARENT:
+            if (self->host_move_depth) {
+                self->host_move_dpi_pending = true;
+                return 0;
+            }
             self->RecreateFont();
             self->find_bar.ApplyTheme();
             self->PlaceFindBar();
@@ -1232,6 +1243,9 @@ struct TerminalControl::Impl {
             self->ClearCompletion();
             self->completion_query = {};
             self->pending_pty_resize.reset();
+            self->host_move_depth = 0;
+            self->host_move_restore_focus = false;
+            self->host_move_dpi_pending = false;
             {
                 std::scoped_lock lock(self->feed_mutex);
                 self->shutting_down = true;
@@ -1262,6 +1276,7 @@ struct TerminalControl::Impl {
 
     void RecreateFont() {
         ClearCompletion();
+        font_dpi = detail::WindowDpi(hwnd);
         DeleteObject(font);
         DeleteObject(cjk_font);
         LOGFONTW description{};
@@ -1669,7 +1684,74 @@ struct TerminalControl::Impl {
         ResizeModel(client.right, client.bottom);
     }
 
+    void BeginHostMove() noexcept {
+        if (!hwnd || host_move_depth++ != 0)
+            return;
+        ++host_move_revision;
+        // KillTimer不撤回已经排队的消息，CommitPendingPtyResize也会检查moving。
+        KillTimer(hwnd, kResizeCommitTimerId);
+        pending_pty_resize.reset();
+        ClearCompletion();
+        try {
+            if (find_bar.visible())
+                find_bar.Hide(false); // 只隐藏窗口，查询文本、大小写条件和当前选区都不清空。
+        } catch (...) {}
+        if (GetCapture() == hwnd) {
+            selecting = false;
+            ReleaseCapture();
+        }
+        if (ime_composing) {
+            // 迁移可改变输入上下文；仅取消未确认的预编辑串，不发送任何额外终端字节。
+            if (const HIMC context = ImmGetContext(hwnd)) {
+                ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                ImmReleaseContext(hwnd, context);
+            }
+            ime_composing = false;
+        }
+    }
+
+    void EndHostMove(bool restore_focus) noexcept {
+        if (!host_move_depth)
+            return;
+        host_move_restore_focus |= restore_focus;
+        if (--host_move_depth)
+            return;
+        const bool focus = std::exchange(host_move_restore_focus, false);
+        if (!hwnd)
+            return;
+        const HWND window = hwnd;
+        const std::weak_ptr<int> lifetime = window_lifetime;
+        try {
+            if (std::exchange(host_move_dpi_pending, false) ||
+                font_dpi != detail::WindowDpi(window)) {
+                RecreateFont();
+                find_bar.ApplyTheme();
+            }
+            PlaceFindBar();
+        } catch (...) {
+            OutputDebugStringW(L"SLink: terminal host move layout update was deferred.\n");
+        }
+        try {
+            // 次要查找条布局失败不能阻止最终PTY大小提交；两部分独立收尾。
+            ResizeFromClient();
+            CommitPendingPtyResize();
+        } catch (...) {
+            OutputDebugStringW(L"SLink: terminal host move resize callback failed.\n");
+        }
+        // Resize回调可以关闭标签，不能越过该回调继续使用已经销毁的Impl。
+        if (lifetime.expired())
+            return;
+        ReleaseBackBuffer();
+        InvalidateRect(window, nullptr, FALSE);
+        if (focus && IsWindowVisible(window))
+            SetFocus(window);
+        ScheduleCompletion();
+        ScheduleOsc52Confirmation();
+    }
+
     void ResizeModel(int width, int height) {
+        if (host_move_depth)
+            return;
         ClearCompletion();
         if (cell_width <= 0 || cell_height <= 0) {
             return;
@@ -1723,7 +1805,7 @@ struct TerminalControl::Impl {
         if (hwnd) {
             KillTimer(hwnd, kResizeCommitTimerId);
         }
-        if (!pending_pty_resize) {
+        if (host_move_depth || !pending_pty_resize) {
             return;
         }
         const auto [rows, columns] = *pending_pty_resize;
@@ -1733,10 +1815,13 @@ struct TerminalControl::Impl {
         ++model_generation;
         model.resize(rows, columns);
         view_offset = std::min(view_offset, HistorySize());
+        const HWND window = hwnd;
+        const std::weak_ptr<int> lifetime = window_lifetime;
         if (resize_callback) {
             resize_callback(rows, columns);
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (!lifetime.expired())
+            InvalidateRect(window, nullptr, FALSE);
     }
 
     void FeedUtf8OnUiThread(std::string_view bytes, bool remote_source = false) {
@@ -1939,8 +2024,10 @@ struct TerminalControl::Impl {
         input_codec.SetEncoding(transport_encoding.load(std::memory_order_acquire));
         auto encoded = input_codec.EncodeText(text);
         if (!encoded) {
-            ::SLink::ui::ShowMessageDialog(
-                hwnd, encoded.status().message().c_str(), L"终端字符集", MB_OK | MB_ICONWARNING);
+            ::SLink::ui::ShowMessageDialog(GetAncestor(hwnd, GA_ROOT),
+                                           encoded.status().message().c_str(),
+                                           L"终端字符集",
+                                           MB_OK | MB_ICONWARNING);
             return false;
         }
         return EmitUserBytes(encoded.value(), reveal_current_line, text);
@@ -2554,8 +2641,10 @@ struct TerminalControl::Impl {
         input_codec.SetEncoding(transport_encoding.load(std::memory_order_acquire));
         auto encoded = input_codec.EncodeText(normalized);
         if (!encoded) {
-            ::SLink::ui::ShowMessageDialog(
-                hwnd, encoded.status().message().c_str(), L"终端字符集", MB_OK | MB_ICONWARNING);
+            ::SLink::ui::ShowMessageDialog(GetAncestor(hwnd, GA_ROOT),
+                                           encoded.status().message().c_str(),
+                                           L"终端字符集",
+                                           MB_OK | MB_ICONWARNING);
             return;
         }
         std::string payload = std::move(encoded).value();
@@ -2586,7 +2675,8 @@ struct TerminalControl::Impl {
 
     void ProcessOsc52Confirmation() noexcept {
         osc52_confirmation_posted = false;
-        if (processing_feeds || osc52_confirmation_active || pending_osc52.empty())
+        if (host_move_depth || processing_feeds || osc52_confirmation_active ||
+            pending_osc52.empty())
             return;
         if (any_osc52_confirmation_active) {
             ScheduleOsc52Confirmation();
@@ -2596,6 +2686,7 @@ struct TerminalControl::Impl {
         // 越过确认边界；返回后先检查标记，绝不能再触碰已释放的 Impl。
         const std::weak_ptr<int> lifetime = window_lifetime;
         const HWND window = hwnd;
+        const auto owner_revision = host_move_revision;
         osc52_confirmation_active = true;
         any_osc52_confirmation_active = true;
         struct ConfirmationScope {
@@ -2617,13 +2708,24 @@ struct TerminalControl::Impl {
                 approved = callback(event);
             } else {
                 approved = ::SLink::ui::ShowMessageDialog(
-                               window,
+                               GetAncestor(window, GA_ROOT),
                                L"远程服务器请求写入 Windows 剪贴板。\r\n是否允许本次操作？",
                                L"SLink · OSC 52 安全确认",
                                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
             }
             if (lifetime.expired())
                 return;
+            if (approved && owner_revision != host_move_revision) {
+                // 模态回调若泵消息并迁移了标签，旧宿主上的同意不能写入剪贴板。
+                // 在新宿主重新确认；队列仍遵守原有项数和字节上限，满时安全拒绝。
+                const auto bytes = event.selection.size() + event.encoded_data.size();
+                if (pending_osc52.size() < kMaximumPendingOsc52Requests &&
+                    bytes <= kMaximumPendingOsc52Bytes - pending_osc52_bytes) {
+                    pending_osc52.insert(pending_osc52.begin(), std::move(event));
+                    pending_osc52_bytes += bytes;
+                }
+                return;
+            }
             if (approved) {
                 const auto decoded = DecodeBase64(event.encoded_data);
                 if (decoded)
@@ -2709,7 +2811,19 @@ void TerminalControl::SetBounds(int x, int y, int width, int height) {
             current.bottom - current.top == height)
             return;
     }
-    MoveWindow(impl_->hwnd, x, y, width, height, TRUE);
+    MoveWindow(impl_->hwnd, x, y, width, height, !impl_->host_move_depth);
+}
+
+void TerminalControl::BeginHostMove() noexcept {
+    impl_->BeginHostMove();
+}
+
+void TerminalControl::EndHostMove(bool restore_focus) noexcept {
+    impl_->EndHostMove(restore_focus);
+}
+
+bool TerminalControl::host_move_in_progress() const noexcept {
+    return impl_->host_move_depth != 0;
 }
 
 void TerminalControl::Show(bool visible) {

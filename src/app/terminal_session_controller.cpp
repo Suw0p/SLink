@@ -364,13 +364,15 @@ Status RunTerminalSession(
     const storage::ServerProfile& profile,
     const std::filesystem::path& known_hosts,
     const std::shared_ptr<ssh::IUiDispatcher>& ui_dispatcher,
-    const TerminalSessionController::HostKeyApproval& host_key_approval,
+    const std::function<bool(const storage::ServerProfile&, const ssh::HostKeyInfo&)>&
+        host_key_approval,
     TerminalAuthentication authentication,
     HWND owner,
     bool reconnecting,
     std::function<void(ui::ViewPhase)> notify_state,
     HistoryReadyCallback history_ready,
-    std::function<Result<std::shared_ptr<ssh::SshSession>>()> connect_override = {}) {
+    std::function<Result<std::shared_ptr<ssh::SshSession>>()> connect_override = {},
+    std::function<HWND()> current_owner = {}) {
     // 阶段 1：建立 TCP 并推进非阻塞 SSH 握手。会话一经创建即绑定当前任务的取消等待器，
     // 后续所有 libssh2 EAGAIN 都由同一 Reactor 统一等待。
     FeedStatus(pane.terminal,
@@ -454,19 +456,26 @@ Status RunTerminalSession(
     }
     if (inspected.value().state == ssh::HostKeyState::not_found) {
         auto decision = std::make_shared<HostKeyDecision>();
-        ui_dispatcher->post(
-            [decision, profile, host_key = inspected.value(), host_key_approval, owner] {
-                bool approved = false;
-                if (IsWindow(owner) && host_key_approval) {
+        ui_dispatcher->post([decision,
+                             profile,
+                             host_key = inspected.value(),
+                             host_key_approval,
+                             owner,
+                             current_owner] {
+            bool approved = false;
+            try {
+                // 连接期间标签可能已迁移；只在实际显示确认时于UI线程解析当前宿主。
+                const HWND target = current_owner ? current_owner() : owner;
+                if (IsWindow(target) && host_key_approval)
                     approved = host_key_approval(profile, host_key);
-                }
-                {
-                    std::scoped_lock lock(decision->mutex);
-                    decision->approved = approved;
-                    decision->ready = true;
-                }
-                decision->changed.notify_all();
-            });
+            } catch (...) {} // 失败也必须完成决策屏障，不能让网络任务永久等待。
+            {
+                std::scoped_lock lock(decision->mutex);
+                decision->approved = approved;
+                decision->ready = true;
+            }
+            decision->changed.notify_all();
+        });
 
         std::unique_lock lock(decision->mutex);
         while (!decision->ready && !cancellation.is_cancelled()) {
@@ -1406,7 +1415,13 @@ struct TerminalSessionController::Impl {
         pane.terminal->ResetClientCompletionSession();
         if (!authentication_provider)
             return;
-        auto authentication = authentication_provider(pane.profile);
+        const std::weak_ptr<int> authentication_lifetime = callback_lifetime;
+        const std::weak_ptr<int> authentication_pane = pane.lifetime;
+        auto provider = authentication_provider;
+        const auto authentication_profile = pane.profile;
+        auto authentication = provider(*pane.terminal, authentication_profile);
+        if (authentication_lifetime.expired() || authentication_pane.expired())
+            return; // 凭据弹窗的模态消息循环可能已关闭此标签或整个控制器。
         if (!authentication) {
             if (authentication.status().code() != ErrorCode::cancelled)
                 FeedStatus(pane.terminal, authentication.status().message(), true);
@@ -1470,7 +1485,20 @@ struct TerminalSessionController::Impl {
                  profile = pane.profile,
                  known_hosts = known_hosts,
                  dispatcher = ui_dispatcher,
-                 approval = host_key_approval,
+                 approval =
+                     [approve = host_key_approval,
+                      terminal = pane.terminal,
+                      weak_lifetime,
+                      weak_pane](const storage::ServerProfile& profile,
+                                 const ssh::HostKeyInfo& key) {
+                         return !weak_lifetime.expired() && !weak_pane.expired() && approve &&
+                                approve(*terminal, profile, key);
+                     },
+                 current_owner = [terminal = pane.terminal, weak_lifetime, weak_pane]() -> HWND {
+                     return weak_lifetime.expired() || weak_pane.expired()
+                                ? nullptr
+                                : GetAncestor(terminal->hwnd(), GA_ROOT);
+                 },
                  authentication = std::move(authentication_data),
                  owner = owner,
                  reconnecting,
@@ -1488,7 +1516,9 @@ struct TerminalSessionController::Impl {
                                               owner,
                                               reconnecting,
                                               notify_state,
-                                              std::move(history_ready));
+                                              std::move(history_ready),
+                                              {},
+                                              std::move(current_owner));
                 },
                 [this, weak_lifetime, weak_pane, terminal = pane.terminal, generation](
                     ssh::ReactorTaskResult result) {

@@ -15,6 +15,7 @@
 namespace SLink::ui {
 
 class TerminalPage;
+class TerminalWorkspace;
 class TransferPage;
 class EditorPage;
 class PortForwardPage;
@@ -51,6 +52,8 @@ public:
     MainWindow& operator=(const MainWindow&) = delete;
 
     bool Create(HINSTANCE instance, int show_command);
+    // 必须在Create之前注入；Application统一拥有主页面和所有独立终端的视图。
+    [[nodiscard]] bool SetTerminalWorkspace(TerminalWorkspace& workspace);
     int RunMessageLoop();
 
     HWND hwnd() const noexcept;

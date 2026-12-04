@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(SLink
-    VERSION 1.2.4
+    VERSION 1.2.5
     DESCRIPTION "SLink"
     LANGUAGES C CXX RC)
 
@@ -196,6 +196,7 @@ add_library(swb_ui STATIC
     src/ui/main_window.cpp
     src/ui/terminal_control.cpp
     src/ui/terminal_page.cpp
+    src/ui/terminal_workspace.cpp
     src/ui/transfer_conflict_dialog.cpp
     src/ui/file_operation_dialogs.cpp
     src/ui/transfer_page.cpp

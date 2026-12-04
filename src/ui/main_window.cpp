@@ -9,6 +9,7 @@
 #include "ui/retained_ui.hpp"
 #include "ui/sidebar_control.hpp"
 #include "ui/terminal_page.hpp"
+#include "ui/terminal_workspace.hpp"
 #include "ui/transfer_page.hpp"
 #include "ui/win32_ui_internal.hpp"
 #include "ui_task_queue.hpp"
@@ -476,6 +477,7 @@ struct MainWindow::Impl {
                 return 0;
             if (self->close_request_callback) {
                 self->close_pending = true;
+                self->terminal->workspace().SetEnabled(false);
                 // 检查期间冻结交互，但继续泵消息，后台保存/认证及 UI 完成事件可正常结束。
                 EnableWindow(window, FALSE);
                 try {
@@ -484,6 +486,8 @@ struct MainWindow::Impl {
                             return;
                         self->close_pending = false;
                         EnableWindow(window, TRUE);
+                        if (!allowed)
+                            self->terminal->workspace().SetEnabled(true);
                         if (allowed) {
                             ShowWindow(window, SW_HIDE);
                             PostQuitMessage(0);
@@ -492,6 +496,7 @@ struct MainWindow::Impl {
                 } catch (...) {
                     self->close_pending = false;
                     EnableWindow(window, TRUE);
+                    self->terminal->workspace().SetEnabled(true);
                     ::SLink::ui::ShowMessageDialog(window,
                                                    L"无法保存退出快照，窗口已保留，请重试。",
                                                    L"SLink",
@@ -502,6 +507,7 @@ struct MainWindow::Impl {
             // 先结束消息循环，让 Application 按依赖顺序保存编辑缓冲、停止网络任务。
             // HWND 由 MainWindow 析构最后销毁，不能在正文快照之前销毁 Scintilla。
             ShowWindow(window, SW_HIDE);
+            self->terminal->workspace().SetEnabled(false);
             PostQuitMessage(0);
             return 0;
         case WM_DESTROY:
@@ -1137,6 +1143,7 @@ struct MainWindow::Impl {
         detail::EnableDarkTitleBar(hwnd);
         detail::ApplyThemeToWindowTree(hwnd);
         terminal->ApplyTheme();
+        terminal->workspace().ApplyTheme();
         transfer->ApplyTheme();
         editor->ApplyTheme();
         port_forward->ApplyTheme();
@@ -1803,6 +1810,10 @@ struct MainWindow::Impl {
 MainWindow::MainWindow() : impl_(std::make_unique<Impl>()) {}
 MainWindow::~MainWindow() = default;
 
+bool MainWindow::SetTerminalWorkspace(TerminalWorkspace& workspace) {
+    return !impl_->hwnd && impl_->terminal->SetWorkspace(workspace);
+}
+
 bool MainWindow::Create(HINSTANCE instance, int show_command) {
     // 先确保 DPI 与通用控件环境，再注册项目窗口类；这里只创建顶层窗口，具体页面在
     // WM_CREATE 中按同一 UI 线程构造，避免页面持有尚未有效的父 HWND。
@@ -1841,6 +1852,7 @@ bool MainWindow::Create(HINSTANCE instance, int show_command) {
                  0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     ShowWindow(impl_->hwnd, show_command);
+    impl_->terminal->workspace().SetMainWindow(impl_->hwnd);
     UpdateWindow(impl_->hwnd);
     return true;
 }
@@ -1850,8 +1862,13 @@ int MainWindow::RunMessageLoop() {
     // 导航，最后才 Translate/Dispatch。这样快捷键不会额外产生 WM_CHAR 发送到终端。
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        // 独立窗口和主页面共用此消息循环。先按宿主/鼠标位置路由，不能用主页面
+        // 当前选项卡决定另一个窗口的快捷键、滚轮或IsDialogMessage处理目标。
+        if (impl_->terminal->workspace().RouteMessage(message))
+            continue;
+        const bool main_message = GetAncestor(message.hwnd, GA_ROOT) == impl_->hwnd;
         if (impl_->active_page == MainPage::Terminal && message.message == WM_MOUSEWHEEL &&
-            GetAncestor(message.hwnd, GA_ROOT) == impl_->hwnd) {
+            main_message) {
             // 系统可能把滚轮发给键盘焦点窗口，而非鼠标下的另一个分屏。先统一命中
             // 当前可见终端，避免回滚错误窗格或把鼠标协议发往错误的远程连接。
             if (impl_->terminal->HandleMouseWheel(message.wParam, message.lParam))
@@ -1860,9 +1877,10 @@ int MainWindow::RunMessageLoop() {
             if (message.hwnd == page || IsChild(page, message.hwnd))
                 continue; // 鼠标已移出终端正文时，不再让焦点终端误处理该滚轮。
         }
-        const bool split_shortcut =
-            impl_->active_page == MainPage::Terminal && message.message == WM_KEYDOWN &&
-            (GetKeyState(VK_CONTROL) & 0x8000) != 0 && (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool split_shortcut = main_message && impl_->active_page == MainPage::Terminal &&
+                                    message.message == WM_KEYDOWN &&
+                                    (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                                    (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (split_shortcut) {
             if (message.wParam == 'D') {
                 impl_->terminal->AddHorizontalPane();
@@ -1873,15 +1891,17 @@ int MainWindow::RunMessageLoop() {
                 continue;
             }
         }
-        if (impl_->active_page == MainPage::Transfer && message.message == WM_KEYDOWN &&
-            message.wParam == VK_RETURN && impl_->transfer->HandleEnterKey(message.hwnd)) {
+        if (main_message && impl_->active_page == MainPage::Transfer &&
+            message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
+            impl_->transfer->HandleEnterKey(message.hwnd)) {
             continue;
         }
-        if (impl_->active_page == MainPage::PortForward && message.message == WM_KEYDOWN &&
-            message.wParam == VK_RETURN && impl_->port_forward->HandleEnterKey(message.hwnd)) {
+        if (main_message && impl_->active_page == MainPage::PortForward &&
+            message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
+            impl_->port_forward->HandleEnterKey(message.hwnd)) {
             continue;
         }
-        if (!IsDialogMessageW(impl_->hwnd, &message)) {
+        if (!main_message || !IsDialogMessageW(impl_->hwnd, &message)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }

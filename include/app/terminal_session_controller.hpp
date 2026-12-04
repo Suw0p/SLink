@@ -47,10 +47,10 @@ struct TerminalAuthentication {
 // 本机 CMD 也通过相同控制器管理，但不需要 SSH 保活或主机密钥校验。
 class TerminalSessionController final {
 public:
-    using AuthenticationProvider =
-        std::function<Result<TerminalAuthentication>(const storage::ServerProfile&)>;
-    using HostKeyApproval =
-        std::function<bool(const storage::ServerProfile&, const ssh::HostKeyInfo&)>;
+    using AuthenticationProvider = std::function<Result<TerminalAuthentication>(
+        ui::TerminalControl&, const storage::ServerProfile&)>;
+    using HostKeyApproval = std::function<bool(
+        ui::TerminalControl&, const storage::ServerProfile&, const ssh::HostKeyInfo&)>;
     using StateCallback = std::function<void(ui::TerminalControl&, ui::ViewState)>;
 
     TerminalSessionController(HWND owner,

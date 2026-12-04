@@ -33,6 +33,7 @@
 #include "ui/port_forward_page.hpp"
 #include "ui/terminal_control.hpp"
 #include "ui/terminal_page.hpp"
+#include "ui/terminal_workspace.hpp"
 #include "ui/theme.hpp"
 #include "ui/transfer_page.hpp"
 #include "ui/win32_ui_internal.hpp"
@@ -329,6 +330,13 @@ bool IsTerminalTransferState(const transfer::TransferState state) {
 // 以下映射只保存运行期租约和页面关系，不作为第二套持久化来源。
 struct Application::Impl {
     ~Impl() {
+        // 启动中途抛异常也可能直接析构Impl，而不经过Run末尾的Shutdown。
+        // 成员倒序会先销毁会话控制器、再销毁Page；此时禁止视图注销再次回调旧控制器。
+        authentication_stopping->store(true, std::memory_order_release);
+        if (terminal_workspace) {
+            terminal_workspace->SetClosingCallback({});
+            terminal_workspace->SetCreatedCallback({});
+        }
         if (transfer_persistence) {
             transfer_persistence->Stop();
         }
@@ -339,6 +347,7 @@ struct Application::Impl {
     std::unique_ptr<storage::ApplicationRepository> repository;
     std::unique_ptr<storage::Vault> vault;
     std::unique_ptr<storage::RotatingLog> log;
+    std::unique_ptr<ui::TerminalWorkspace> terminal_workspace;
     std::unique_ptr<ui::MainWindow> main_window;
     std::shared_ptr<ssh::IUiDispatcher> ui_dispatcher;
     std::shared_ptr<std::atomic_bool> authentication_stopping =
@@ -693,47 +702,53 @@ struct Application::Impl {
 
     ssh::KeyboardResponseCallback
     KeyboardResponder(const storage::ServerProfile& profile,
-                      ssh::OperationCancelled external_cancelled = {}) const {
+                      ssh::OperationCancelled external_cancelled = {},
+                      std::function<HWND()> owner_resolver = {}) const {
         const auto dispatcher = ui_dispatcher;
         const HWND owner = main_window ? main_window->hwnd() : nullptr;
         const std::wstring server_name = Utf8ToWide(profile.name);
-        return
-            [dispatcher,
-             owner,
-             server_name,
-             stopping = authentication_stopping,
-             external_cancelled = std::move(external_cancelled)](
-                const std::string_view name,
-                const std::string_view instruction,
-                const std::span<const ssh::KeyboardPrompt> prompts,
-                const ssh::AuthenticationCancelled& cancelled) -> Result<std::vector<std::string>> {
-                const auto cancel = [stopping, cancelled, external_cancelled] {
-                    return stopping->load(std::memory_order_acquire) ||
-                           (cancelled && cancelled()) ||
-                           (external_cancelled && external_cancelled());
-                };
-                if (!dispatcher || !IsWindow(owner) || cancel()) {
-                    return Status{ErrorCode::cancelled, L"keyboard-interactive 认证窗口已不可用。"};
-                }
-                auto state = std::make_shared<InteractiveAuthRequest>();
-                std::vector<ssh::KeyboardPrompt> prompt_copy(prompts.begin(), prompts.end());
-                const std::wstring title =
-                    server_name.empty() ? L"SSH keyboard-interactive" : L"认证 " + server_name;
-                const std::wstring name_text = Utf8ToWide(name);
-                const std::wstring instruction_text = Utf8ToWide(instruction);
-                try {
-                    dispatcher->post([state,
-                                      owner,
-                                      title,
-                                      name_text,
-                                      instruction_text,
-                                      cancel,
-                                      prompt_copy = std::move(prompt_copy)]() mutable {
-                        std::vector<std::string> responses;
+        return [dispatcher,
+                owner,
+                server_name,
+                stopping = authentication_stopping,
+                owner_resolver = std::move(owner_resolver),
+                external_cancelled = std::move(external_cancelled)](
+                   const std::string_view name,
+                   const std::string_view instruction,
+                   const std::span<const ssh::KeyboardPrompt> prompts,
+                   const ssh::AuthenticationCancelled& cancelled)
+                   -> Result<std::vector<std::string>> {
+            const auto cancel = [stopping, cancelled, external_cancelled] {
+                return stopping->load(std::memory_order_acquire) || (cancelled && cancelled()) ||
+                       (external_cancelled && external_cancelled());
+            };
+            if (!dispatcher || cancel()) {
+                return Status{ErrorCode::cancelled, L"keyboard-interactive 认证窗口已不可用。"};
+            }
+            auto state = std::make_shared<InteractiveAuthRequest>();
+            std::vector<ssh::KeyboardPrompt> prompt_copy(prompts.begin(), prompts.end());
+            const std::wstring title =
+                server_name.empty() ? L"SSH keyboard-interactive" : L"认证 " + server_name;
+            const std::wstring name_text = Utf8ToWide(name);
+            const std::wstring instruction_text = Utf8ToWide(instruction);
+            try {
+                dispatcher->post([state,
+                                  owner,
+                                  title,
+                                  name_text,
+                                  instruction_text,
+                                  cancel,
+                                  owner_resolver,
+                                  prompt_copy = std::move(prompt_copy)]() mutable {
+                    std::vector<std::string> responses;
+                    try {
                         responses.reserve(prompt_copy.size());
                         Status failure = Status::ok();
                         for (const auto& prompt : prompt_copy) {
-                            if (cancel() || state->abandoned() || !IsWindow(owner)) {
+                            // 只有UI线程访问Workspace；每个问题真正显示时解析现宿主，
+                            // 不沿用终端在主窗口开始连接时的旧owner。
+                            const HWND prompt_owner = owner_resolver ? owner_resolver() : owner;
+                            if (cancel() || state->abandoned() || !IsWindow(prompt_owner)) {
                                 failure = {ErrorCode::cancelled, L"交互认证已取消。"};
                                 break;
                             }
@@ -745,22 +760,30 @@ struct Application::Impl {
                                 description += instruction_text + L"\r\n";
                             }
                             description += Utf8ToWide(prompt.text);
-                            auto value =
-                                ui::ShowCredentialPrompt(owner,
-                                                         title,
-                                                         std::move(description),
-                                                         !prompt.echo,
-                                                         {},
-                                                         [state, cancel] {
-                                                             return cancel() || state->abandoned();
-                                                         });
+                            auto value = ui::ShowCredentialPrompt(
+                                prompt_owner,
+                                title,
+                                std::move(description),
+                                !prompt.echo,
+                                {},
+                                [state, cancel, owner_resolver] {
+                                    return cancel() || state->abandoned() ||
+                                           (owner_resolver && !IsWindow(owner_resolver()));
+                                });
                             if (!value) {
                                 failure = {ErrorCode::cancelled,
                                            L"用户取消了 keyboard-interactive "
                                            L"认证。"};
                                 break;
                             }
-                            responses.push_back(WideToUtf8(*value));
+                            try {
+                                responses.push_back(WideToUtf8(*value));
+                            } catch (...) {
+                                if (!value->empty())
+                                    SecureZeroMemory(value->data(),
+                                                     value->size() * sizeof(wchar_t));
+                                throw;
+                            }
                             if (!value->empty()) {
                                 SecureZeroMemory(value->data(), value->size() * sizeof(wchar_t));
                             }
@@ -773,18 +796,25 @@ struct Application::Impl {
                                     SecureZeroMemory(response.data(), response.size());
                             state->Complete(std::move(failure));
                         }
-                    });
-                } catch (...) {
-                    return Status{ErrorCode::io_error, L"无法调度 keyboard-interactive 认证窗口。"};
-                }
+                    } catch (...) {
+                        for (auto& response : responses)
+                            if (!response.empty())
+                                SecureZeroMemory(response.data(), response.size());
+                        state->Complete(Status{ErrorCode::io_error, L"无法完成交互认证窗口操作。"});
+                    }
+                });
+            } catch (...) {
+                return Status{ErrorCode::io_error, L"无法调度 keyboard-interactive 认证窗口。"};
+            }
 
-                return state->Wait(cancel);
-            };
+            return state->Wait(cancel);
+        };
     }
 
     Result<TerminalAuthentication> AuthenticationFor(const storage::ServerProfile& profile,
                                                      bool allow_interaction = true,
-                                                     ssh::OperationCancelled cancelled = {}) {
+                                                     ssh::OperationCancelled cancelled = {},
+                                                     std::function<HWND()> owner_resolver = {}) {
         // 把 credential_ref 解析为一次性终端认证对象。Vault 解密结果移动进 SecureBuffer，
         // 格式错误或用户取消都在进入 Reactor 前返回。
         TerminalAuthentication result;
@@ -799,7 +829,7 @@ struct Application::Impl {
             if (!allow_interaction)
                 return Status{ErrorCode::unsupported, L"后台补全不执行交互认证。"};
             result.mode = TerminalAuthentication::Mode::keyboard_interactive;
-            result.keyboard_respond = KeyboardResponder(profile, cancelled);
+            result.keyboard_respond = KeyboardResponder(profile, cancelled, owner_resolver);
             return std::move(result);
         case storage::AuthenticationKind::Password:
         case storage::AuthenticationKind::PrivateKey:
@@ -849,20 +879,32 @@ struct Application::Impl {
         if (!allow_interaction)
             return Status{ErrorCode::authentication_failed, L"后台补全没有可用的已保存凭据。"};
 
+        const HWND prompt_owner = owner_resolver ? owner_resolver() : main_window->hwnd();
+        if (!IsWindow(prompt_owner))
+            return Status{ErrorCode::cancelled, L"终端窗口已关闭，认证已取消。"};
         auto password = ui::ShowCredentialPrompt(
-            main_window->hwnd(),
+            prompt_owner,
             L"连接 " + Utf8ToWide(profile.name),
             L"请输入 " + Utf8ToWide(profile.username) + L"@" + Utf8ToWide(profile.host) +
                 L" 的 SSH 密码。\r\n此密码仅用于本次连接，不会保存。",
             true,
             {},
-            [stopping = authentication_stopping, cancelled] {
-                return stopping->load(std::memory_order_acquire) || (cancelled && cancelled());
+            [stopping = authentication_stopping, cancelled, owner_resolver] {
+                // 只在弹窗的UI计时器检查标签寿命，不把Workspace访问带到认证线程。
+                return stopping->load(std::memory_order_acquire) || (cancelled && cancelled()) ||
+                       (owner_resolver && !IsWindow(owner_resolver()));
             });
         if (!password) {
             return Status{ErrorCode::cancelled, L"用户取消了密码输入。"};
         }
-        std::string password_utf8 = WideToUtf8(*password);
+        std::string password_utf8;
+        try {
+            password_utf8 = WideToUtf8(*password);
+        } catch (...) {
+            if (!password->empty())
+                SecureZeroMemory(password->data(), password->size() * sizeof(wchar_t));
+            return Status{ErrorCode::io_error, L"无法转换临时密码。"};
+        }
         if (!password->empty()) {
             SecureZeroMemory(password->data(), password->size() * sizeof(wchar_t));
         }
@@ -906,14 +948,16 @@ struct Application::Impl {
         return Status{ErrorCode::unsupported, L"未知的 SSH 认证方式。"};
     }
 
-    bool ConfirmHostKey(const storage::ServerProfile& profile, const ssh::HostKeyInfo& key) const {
+    bool ConfirmHostKey(const storage::ServerProfile& profile,
+                        const ssh::HostKeyInfo& key,
+                        HWND owner = nullptr) const {
         const std::wstring text = L"这是首次连接到该服务器：\r\n\r\n" + Utf8ToWide(profile.name) +
                                   L"\r\n" + Utf8ToWide(profile.host) + L":" +
                                   std::to_wstring(profile.port) + L"\r\n\r\n算法：" +
                                   Utf8ToWide(key.algorithm) + L"\r\nSHA-256 指纹：\r\n" +
                                   Utf8ToWide(key.sha256_fingerprint) +
                                   L"\r\n\r\n仅在你已经通过可信渠道核对指纹后选择“是”。";
-        return ::SLink::ui::ShowMessageDialog(main_window->hwnd(),
+        return ::SLink::ui::ShowMessageDialog(owner ? owner : main_window->hwnd(),
                                               text.c_str(),
                                               L"确认 SSH 主机密钥",
                                               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
@@ -1640,12 +1684,13 @@ struct Application::Impl {
         ReloadProfiles();
     }
 
-    void ConnectServer(std::string_view server_id, std::size_t pane_index) {
-        auto* pane = main_window->terminal_page().pane_at(pane_index);
+    void ConnectServer(std::string_view server_id, ui::TerminalTabId tab_id) {
+        auto* tab = terminal_workspace ? terminal_workspace->FindTab(tab_id) : nullptr;
+        auto* pane = tab ? tab->control.get() : nullptr;
         if (!pane || !terminal_sessions) {
             return;
         }
-        main_window->terminal_page().FocusPane(pane_index);
+        main_window->terminal_page().RevealTab(tab_id);
         if (server_id == kLocalHostServerId) {
             terminal_sessions->ConnectLocalCmd(*pane);
             return;
@@ -1657,12 +1702,12 @@ struct Application::Impl {
         terminal_sessions->Connect(*pane, profile->second);
     }
 
-    void DisconnectPane(std::size_t pane_index) {
-        if (!terminal_sessions || !main_window) {
+    void DisconnectPane(ui::TerminalTabId tab_id) {
+        if (!terminal_sessions || !main_window || !terminal_workspace) {
             return;
         }
-        if (auto* pane = main_window->terminal_page().pane_at(pane_index)) {
-            terminal_sessions->Disconnect(*pane);
+        if (auto* tab = terminal_workspace->FindTab(tab_id); tab && tab->control) {
+            terminal_sessions->Disconnect(*tab->control);
         }
     }
 
@@ -1946,6 +1991,11 @@ struct Application::Impl {
             terminal_sessions->Shutdown();
             terminal_sessions.reset();
         }
+        if (terminal_workspace) {
+            terminal_workspace->SetClosingCallback({});
+            terminal_workspace->SetCreatedCallback({});
+            terminal_workspace->ShutdownViews();
+        }
         // 校验连接独立于终端和文件页；等待其工厂退出后才能锁定凭据库。
         if (completion_validation) {
             completion_validation->Shutdown();
@@ -2024,7 +2074,13 @@ int Application::Run(HINSTANCE instance, int show_command) {
     // 阶段 4：创建主窗口及跨线程 UI 投递桥。
     // 先有有效 HWND，NetworkReactor 才能安全通过 PostUiTask 投递完成回调。主题变更先
     // 写库，保存失败时回调返回 false，让页面保持原主题而不制造显示/持久化分歧。
+    impl_->terminal_workspace = std::make_unique<ui::TerminalWorkspace>();
     impl_->main_window = std::make_unique<ui::MainWindow>();
+    if (!impl_->main_window->SetTerminalWorkspace(*impl_->terminal_workspace)) {
+        ShowStartupFailure(L"无法初始化终端工作区。");
+        impl_->main_window.reset();
+        return kStartupFailureExitCode;
+    }
     if (!impl_->main_window->Create(instance, show_command)) {
         ShowStartupFailure(WindowsErrorText(L"无法创建 SLink 主窗口", GetLastError()));
         impl_->main_window.reset();
@@ -2211,17 +2267,28 @@ int Application::Run(HINSTANCE instance, int show_command) {
         impl_->main_window->hwnd(),
         impl_->ui_dispatcher,
         impl_->paths->known_hosts(),
-        [application_state](const storage::ServerProfile& profile) {
-            return application_state->AuthenticationFor(profile);
+        [application_state](ui::TerminalControl& control, const storage::ServerProfile& profile) {
+            const auto id = application_state->terminal_workspace->TabIdFor(control);
+            auto owner = [application_state,
+                          id,
+                          stopping = application_state->authentication_stopping]() -> HWND {
+                if (stopping->load(std::memory_order_acquire) ||
+                    !application_state->terminal_workspace)
+                    return nullptr;
+                return application_state->terminal_workspace->OwnerFor(id);
+            };
+            return application_state->AuthenticationFor(profile, true, {}, std::move(owner));
         },
-        [application_state](const storage::ServerProfile& profile, const ssh::HostKeyInfo& key) {
-            return application_state->ConfirmHostKey(profile, key);
+        [application_state](ui::TerminalControl& control,
+                            const storage::ServerProfile& profile,
+                            const ssh::HostKeyInfo& key) {
+            const HWND owner = application_state->terminal_workspace->OwnerFor(control);
+            return IsWindow(owner) && application_state->ConfirmHostKey(profile, key, owner);
         });
     impl_->terminal_sessions->SetStateCallback(
         [application_state](ui::TerminalControl& pane, ui::ViewState state) {
             if (application_state->main_window) {
-                application_state->main_window->terminal_page().SetPaneViewState(pane,
-                                                                                 std::move(state));
+                application_state->terminal_workspace->UpdateState(pane, std::move(state));
             }
         });
     impl_->terminal_sessions->SetCommandHistoryServiceProvider([application_state] {
@@ -2411,14 +2478,14 @@ int Application::Run(HINSTANCE instance, int show_command) {
             L"检测到 " + std::to_wstring(pending_firewall.value().size()) + L" 条待清理防火墙规则");
     }
     // 阶段 7：绑定终端页和服务器管理器。
-    // 页面只传递 server-id 与 pane-index；认证、主机密钥确认和连接生命周期全部由
+    // 页面只传递 server-id 与稳定tab-id；认证、主机密钥确认和连接生命周期全部由
     // TerminalSessionController/Application 处理。配置提交后立即刷新三个模块的侧栏。
     terminal.SetServerActivatedCallback(
-        [application_state](std::string_view server_id, std::size_t pane_index) {
-            application_state->ConnectServer(server_id, pane_index);
+        [application_state](std::string_view server_id, ui::TerminalTabId tab_id) {
+            application_state->ConnectServer(server_id, tab_id);
         });
-    terminal.SetPaneClosingCallback([application_state](std::size_t pane_index) {
-        application_state->DisconnectPane(pane_index);
+    terminal.SetPaneClosingCallback([application_state](ui::TerminalTabId tab_id) {
+        application_state->DisconnectPane(tab_id);
     });
     impl_->main_window->SetServerManagerCallback([application_state] {
         application_state->OpenServerManager();

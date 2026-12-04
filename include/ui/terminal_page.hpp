@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include "ui/terminal_workspace.hpp"
 #include "ui/view_state.hpp"
 #include <cstddef>
 #include <functional>
@@ -12,16 +13,17 @@ namespace SLink::ui {
 
 class TerminalControl;
 
-// 终端页面负责服务器侧栏、标签组和左右分屏的 UI 模型。每个标签拥有独立
-// TerminalControl；拖到另一组标签栏表示合并，拖到终端内容区才创建左右分屏。
+// 终端页面只维护稳定标签ID的顺序、标签组和左右分屏布局；控件与连接身份统一
+// 归 TerminalWorkspace 所有。拖到另一组标签栏表示合并，正文区才创建左右分屏。
 // 页面本身不建立 SSH 连接，只通过回调把连接和关闭请求交给应用控制器。
 class TerminalPage final {
 public:
-    static constexpr std::size_t kMaximumTotalScrollbackBytes = 256ULL * 1024ULL * 1024ULL;
+    static constexpr std::size_t kMaximumTotalScrollbackBytes =
+        TerminalWorkspace::kMaximumTotalScrollbackBytes;
     using ServerActivatedCallback =
-        std::function<void(std::string_view server_id, std::size_t pane_index)>;
-    using PaneClosingCallback = std::function<void(std::size_t pane_index)>;
-    using PaneCreatedCallback = std::function<void(std::size_t pane_index, TerminalControl& pane)>;
+        std::function<void(std::string_view server_id, TerminalTabId tab_id)>;
+    using PaneClosingCallback = std::function<void(TerminalTabId tab_id)>;
+    using PaneCreatedCallback = std::function<void(TerminalTabId tab_id, TerminalControl& pane)>;
 
     TerminalPage();
     ~TerminalPage();
@@ -30,6 +32,10 @@ public:
     TerminalPage& operator=(const TerminalPage&) = delete;
 
     bool Create(HWND parent, HINSTANCE instance);
+    // 主窗口在Create前注入应用级所有者；默认独立测试使用页面自带的工作区。
+    bool SetWorkspace(TerminalWorkspace& workspace);
+    TerminalWorkspace& workspace() noexcept;
+    const TerminalWorkspace& workspace() const noexcept;
     void SetBounds(int x, int y, int width, int height);
     void Show(bool visible);
     void ApplyTheme();
@@ -52,6 +58,23 @@ public:
     std::size_t pane_count() const noexcept;
     TerminalControl* pane_at(std::size_t index) noexcept;
     const TerminalControl* pane_at(std::size_t index) const noexcept;
+    TerminalTabId tab_id_at(std::size_t index) const noexcept;
+    TerminalControl* pane_by_id(TerminalTabId id) noexcept;
+    const TerminalControl* pane_by_id(TerminalTabId id) const noexcept;
+
+    // 迁移只修改布局，不触发Created/Closing、不销毁或重建任何会话控件。
+    bool PrepareTabMove(TerminalTabId id);
+    bool PrepareTabInsert();
+    std::optional<TerminalTabPlacement> ExtractTabSlot(TerminalTabId id) noexcept;
+    bool InsertTabSlot(TerminalTabId id, const TerminalTabPlacement& placement) noexcept;
+    // 以现存稳定标签作为插入锚点；不依赖排队前缓存的像素/数组下标。
+    std::optional<TerminalTabPlacement> PlacementForTab(TerminalTabId id) const noexcept;
+    std::optional<MainTabDropTarget> DropTargetAtScreen(POINT screen) const;
+    bool HitMainTabStrip(POINT screen, TerminalTabPlacement& placement) const;
+    void SetExternalDropHint(const MainTabDropTarget& target);
+    void ClearExternalDropHint();
+    void RefreshTabs();
+    void RevealTab(TerminalTabId id);
     HWND hwnd() const noexcept;
 
 private:

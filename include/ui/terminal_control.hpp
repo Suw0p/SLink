@@ -110,6 +110,11 @@ public:
 
     bool Create(HWND parent, HINSTANCE instance, int control_id);
     void SetBounds(int x, int y, int width, int height);
+    // 原HWND跨宿主迁移：保留模型、编解码器、输入/输出队列与搜索条件，临时收起浮层。
+    // 必须在UI线程成对调用；失败回滚原parent后同样End。支持嵌套，只提交最终PTY尺寸。
+    void BeginHostMove() noexcept;
+    void EndHostMove(bool restore_focus = false) noexcept;
+    [[nodiscard]] bool host_move_in_progress() const noexcept;
     void Show(bool visible);
     // 模块切换只短暂复用原活动画布，返回实际保留字节；普通隐藏标签仍应调用 Show(false)。
     // 调用方分配总预算，超额或设置回收计时器失败时立即释放，不改变终端模型/连接。
