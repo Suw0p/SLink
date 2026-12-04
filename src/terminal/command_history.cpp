@@ -130,6 +130,100 @@ bool ValidContext(const HistoryContext& context) noexcept {
            ValidHistoryText(context.server_id) && ValidHistoryText(context.target_identity) &&
            ValidHistoryText(context.username) && ValidHistoryText(context.shell);
 }
+
+// 只把单条、可按字面理解的基础命令当作低价值历史。这里不执行 Shell 展开，
+// 也不从复合命令里摘出 ls/cd：例如 `cd /work && ./run` 仍是完整业务历史。
+// 分类不分配命令参数字符串，只暂存最多 16 字节的当前词并在析构时擦除。
+bool IsRoutineShellCommand(std::string_view command) noexcept {
+    struct Word {
+        std::array<char, 16> bytes{};
+        std::size_t size{};
+        bool overflow{};
+        ~Word() {
+            sodium_memzero(bytes.data(), bytes.size());
+        }
+        [[nodiscard]] bool equals(std::string_view text) const noexcept {
+            return !overflow && size == text.size() && std::string_view(bytes.data(), size) == text;
+        }
+        void append(char value) noexcept {
+            if (size < bytes.size())
+                bytes[size++] = value;
+            else
+                overflow = true;
+        }
+    };
+    std::size_t offset{};
+    bool valid = true;
+    const auto next = [&]() -> std::optional<Word> {
+        while (offset < command.size() && command[offset] == ' ')
+            ++offset;
+        if (offset == command.size())
+            return {};
+        Word word;
+        char quote{};
+        while (offset < command.size()) {
+            const char value = command[offset++];
+            if (!quote && value == ' ')
+                break;
+            if (quote == '\'') {
+                if (value == '\'')
+                    quote = 0;
+                else
+                    word.append(value);
+            } else if (value == '\\') {
+                if (offset == command.size()) {
+                    valid = false;
+                    return {};
+                }
+                const auto escaped = command[offset++];
+                if (quote == '"' && escaped != '\\' && escaped != '"' && escaped != '$' &&
+                    escaped != '`')
+                    word.append('\\');
+                word.append(escaped);
+            } else if (value == '"') {
+                quote = quote == '"' ? 0 : '"';
+            } else if (!quote && value == '\'') {
+                quote = '\'';
+            } else if (value == '$' || value == '`' || value == '!' ||
+                       (!quote &&
+                        std::string_view(";&|<>(){}*?[]#").find(value) != std::string_view::npos)) {
+                valid = false;
+                return {};
+            } else {
+                word.append(value);
+            }
+        }
+        if (quote)
+            valid = false;
+        return word;
+    };
+    const auto first = next();
+    if (!valid || !first)
+        return false;
+    const bool directory = first->equals("cd");
+    if (!directory && !first->equals("ls") && !first->equals("pwd") && !first->equals("clear"))
+        return false;
+    bool options_ended{}, have_directory{};
+    while (const auto word = next()) {
+        if (!valid)
+            return false;
+        if (!directory)
+            continue;
+        if (have_directory)
+            return false;
+        if (!options_ended && word->equals("--")) {
+            options_ended = true;
+        } else if (!options_ended && (word->equals("-L") || word->equals("-P"))) {
+        } else {
+            // 只支持普通 cd 导航；未知选项不猜，不误伤可能有特定含义的命令。
+            if (!options_ended && word->size > 1 && word->bytes[0] == '-')
+                return false;
+            have_directory = true;
+        }
+    }
+    return valid;
+}
+
 std::vector<HistoryContext> ScopeContexts(HistorySuggestionScope scope) {
     std::vector<HistoryContext> contexts;
     contexts.push_back(std::move(scope.primary));
@@ -870,7 +964,8 @@ struct CommandHistoryService::Impl {
                     if (!item)
                         return;
                     ItemWiper item_wiper{*item};
-                    if (!item->command.starts_with(prefix) || item->command == prefix) {
+                    if (!item->command.starts_with(prefix) || item->command == prefix ||
+                        IsRoutineShellCommand(item->command)) {
                         Wipe(*item);
                         return;
                     }
@@ -1134,7 +1229,7 @@ std::uint64_t CommandHistoryService::revision() const {
 bool CommandHistoryService::IsRecordable(std::string_view command) noexcept {
     // 内容按用户原文保留；前导空白是显式“不收集”手势，不猜测参数是否敏感。
     return !command.empty() && command.size() <= kMaximumCommandBytes &&
-           ValidHistoryText(command, true);
+           ValidHistoryText(command, true) && !IsRoutineShellCommand(command);
 }
 
 bool CommandHistoryService::Record(HistoryContext context,

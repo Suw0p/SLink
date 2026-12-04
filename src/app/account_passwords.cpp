@@ -284,6 +284,7 @@ struct AccountPasswordDialog {
     storage::SecureBuffer shown;
     bool revealed{};
     RECT password_bounds{};
+    int columns_width{};
     std::wstring status;
     std::function<StorageStatus(std::span<const std::byte>)> copy_sink;
 
@@ -360,8 +361,7 @@ struct AccountPasswordDialog {
         else {
             const auto copied = copy_sink(password.value().bytes());
             password.value().clear();
-            status =
-                copied ? L"密码已复制，30 秒后自动清理（不影响后来复制的内容）" : copied.message;
+            status = copied ? L"已复制 · 30 秒后清理，不影响随后复制的内容" : copied.message;
         }
         Layout();
     }
@@ -378,10 +378,9 @@ struct AccountPasswordDialog {
         if (!next)
             return false;
         dpi = next_dpi;
-        ui::table::SetColumnWidths(list,
-                                   std::array{Scale(180), Scale(220), Scale(150), Scale(140)});
+        columns_width = 0; // 字体/DPI 变化后由 Layout 按可用宽度重新分配。
         SendMessageW(list, WM_SETFONT, reinterpret_cast<WPARAM>(next), FALSE);
-        for (int id : {kCopy, IDCANCEL})
+        for (int id : {kReveal, kCopy, IDCANCEL})
             SendMessageW(GetDlgItem(window, id), WM_SETFONT, reinterpret_cast<WPARAM>(next), FALSE);
         if (font)
             DeleteObject(font);
@@ -393,32 +392,38 @@ struct AccountPasswordDialog {
             return;
         RECT rc{};
         GetClientRect(window, &rc);
-        const int width = rc.right, height = rc.bottom, pad = Scale(20);
+        const int width = rc.right, height = rc.bottom, pad = Scale(24);
         // 为密码栏、说明及操作区预留固定高度；屏幕工作区较小时优先压缩列表。
-        const int list_bottom = std::max(Scale(58), height - Scale(166));
-        MoveWindow(list,
-                   pad,
-                   Scale(56),
-                   std::max(1, width - pad * 2),
-                   std::max(1, list_bottom - Scale(56)),
-                   TRUE);
+        const int list_bottom = std::max(Scale(58), height - Scale(154));
+        const int list_width = std::max(1, width - pad * 2);
+        const int list_height = std::max(1, list_bottom - Scale(56));
+        MoveWindow(list, pad, Scale(56), list_width, list_height, TRUE);
+        ui::detail::SetRoundedControlRegion(list, list_width, list_height, Scale(12));
+        if (columns_width != list_width) {
+            columns_width = list_width;
+            const int usable = std::max(Scale(160), list_width - Scale(14));
+            const int name = usable * 25 / 100, host = usable * 31 / 100;
+            const int user = usable * 22 / 100;
+            ui::table::SetColumnWidths(list,
+                                       std::array{name, host, user, usable - name - host - user});
+        }
         password_bounds = {pad + Scale(12),
-                           list_bottom + Scale(20),
+                           list_bottom + Scale(16),
                            width - pad - Scale(46),
                            list_bottom + Scale(56)};
         MoveWindow(GetDlgItem(window, kReveal),
                    width - pad - Scale(36),
-                   list_bottom + Scale(20),
+                   list_bottom + Scale(18),
                    Scale(36),
                    Scale(36),
                    TRUE);
         const int footer = height - Scale(48);
-        MoveWindow(GetDlgItem(window, kCopy), pad, footer, Scale(108), Scale(30), TRUE);
+        MoveWindow(GetDlgItem(window, kCopy), pad, footer, Scale(108), Scale(32), TRUE);
         MoveWindow(GetDlgItem(window, IDCANCEL),
                    width - pad - Scale(80),
                    footer,
                    Scale(80),
-                   Scale(30),
+                   Scale(32),
                    TRUE);
         const auto* selected = Selected();
         const bool has = selected && HasPassword(*selected);
@@ -438,16 +443,15 @@ struct AccountPasswordDialog {
                      .icon = ui::detail::UiIcon::close});
         surface.Add(
             {.role = ui::detail::UiRole::input_field,
-             .bounds = rect(pad, list_bottom + Scale(20), width - pad, list_bottom + Scale(56)),
+             .bounds = rect(pad, list_bottom + Scale(16), width - pad, list_bottom + Scale(56)),
              .outlined = true});
         if (!revealed) {
             std::wstring label =
                 !selected ? L"选择一个账户"
                 : has     ? L"••••••••"
-                : selected->authentication == storage::AuthenticationKind::PrivateKey
-                    ? L"私钥认证（不显示私钥）"
+                : selected->authentication == storage::AuthenticationKind::PrivateKey ? L"私钥认证"
                 : selected->authentication == storage::AuthenticationKind::OpenSshAgent
-                    ? L"OpenSSH Agent（无保存密码）"
+                    ? L"OpenSSH Agent"
                     : L"未保存密码";
             surface.Add({.role = ui::detail::UiRole::muted,
                          .bounds = rect(password_bounds.left,
@@ -457,11 +461,11 @@ struct AccountPasswordDialog {
                          .text = std::move(label)});
         }
         surface.Add({.role = ui::detail::UiRole::muted,
-                     .bounds = rect(pad, list_bottom + Scale(65), width - pad, footer - Scale(4)),
-                     .text = status.empty() ? (profiles.empty()
-                                                   ? L"暂无已保存的服务器账户"
-                                                   : L"离开窗口会隐藏密码；复制内容约 30 秒后清理")
-                                            : status});
+                     .bounds = rect(pad, list_bottom + Scale(62), width - pad, footer - Scale(6)),
+                     .text = status.empty()
+                                 ? (profiles.empty() ? L"暂无已保存的服务器账户"
+                                                     : L"离开窗口自动隐藏 · 复制内容约 30 秒后清理")
+                                 : status});
         reveal_surface.ClearElements();
         reveal_surface.Add(
             {.role = ui::detail::UiRole::icon_button,

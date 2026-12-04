@@ -122,6 +122,7 @@ struct CommandHistoryDialog {
     std::vector<terminal::CommandHistoryItem> items;
     std::size_t offset{}, total{};
     std::uint64_t generation{};
+    int columns_width{};
     bool loading{}, mutating{}, initializing{true};
     std::wstring status;
     // 隐藏测试替换此边界，不会展示确认窗口或操作真实历史。
@@ -380,15 +381,7 @@ struct CommandHistoryDialog {
                        IDCANCEL})
             SendDlgItemMessageW(
                 window, id, WM_SETFONT, reinterpret_cast<WPARAM>(replacement), FALSE);
-        ui::table::SetColumnWidths(table,
-                                   std::array{Scale(360),
-                                              Scale(150),
-                                              Scale(110),
-                                              Scale(76),
-                                              Scale(220),
-                                              Scale(150),
-                                              Scale(70),
-                                              Scale(80)});
+        columns_width = 0;
         if (font)
             DeleteObject(font);
         font = replacement;
@@ -399,45 +392,68 @@ struct CommandHistoryDialog {
             return;
         RECT rc{};
         GetClientRect(window, &rc);
-        const int width = rc.right, height = rc.bottom, pad = Scale(18), gap = Scale(8);
+        const int width = rc.right, height = rc.bottom, pad = Scale(24), gap = Scale(8);
         const auto place = [&](int id, int x, int y, int w, int h) {
             MoveWindow(GetDlgItem(window, id), x, y, std::max(1, w), std::max(1, h), TRUE);
         };
         const int content = std::max(1, width - pad * 2);
-        place(kSearchHistory, pad + Scale(10), Scale(58), content - Scale(20), Scale(25));
-        const int filter_width = std::max(1, (content - gap * 2) / 3);
-        place(kServerFilter, pad, Scale(98), filter_width, Scale(30));
+        // 宽窗口共用一行工具栏，窄窗口才换成两行；不让提示性文字占据正文高度。
+        const bool one_row = width >= Scale(760);
+        const int search_width = one_row ? content * 40 / 100 : content;
+        const int filter_width =
+            std::max(1, one_row ? (content - search_width - gap * 3) / 3 : (content - gap * 2) / 3);
+        const int filter_left = one_row ? pad + search_width + gap : pad;
+        const int filter_top = Scale(one_row ? 54 : 98);
+        place(kSearchHistory, pad + Scale(11), Scale(59), search_width - Scale(22), Scale(25));
+        place(kServerFilter, filter_left, filter_top, filter_width, Scale(34));
         place(kAccountFilter,
-              pad + filter_width + gap + Scale(9),
-              Scale(100),
-              filter_width - Scale(18),
+              filter_left + filter_width + gap + Scale(10),
+              filter_top + Scale(5),
+              filter_width - Scale(20),
               Scale(25));
         place(kShellFilter,
-              pad + (filter_width + gap) * 2 + Scale(9),
-              Scale(100),
-              filter_width - Scale(18),
+              filter_left + (filter_width + gap) * 2 + Scale(10),
+              filter_top + Scale(5),
+              filter_width - Scale(20),
               Scale(25));
-        const bool narrow = width < Scale(620);
-        const bool compact = width < Scale(484);
-        const int footer = height - Scale(compact ? 166 : narrow ? 124 : 78);
-        place(kHistoryTable, pad, Scale(142), content, footer - Scale(142));
+        const bool narrow = width < Scale(700);
+        const bool compact = width < Scale(470);
+        const int footer = height - Scale(compact ? 152 : narrow ? 112 : 70);
+        const int table_top = Scale(one_row ? 100 : 144);
+        const int table_height = std::max(1, footer - table_top);
+        place(kHistoryTable, pad, table_top, content, table_height);
+        ui::detail::SetRoundedControlRegion(table, content, table_height, Scale(12));
+        if (columns_width != content) {
+            columns_width = content;
+            // 正常宽度不再默认横向溢出；窄窗口保留必要最小列宽，仍可横向查看完整字段。
+            const int usable = std::max(Scale(820), content - Scale(14));
+            // Shell/时间/次数/保存是短字段，保留足够的文字与内边距；其余空间给长字段。
+            const int shell = Scale(64), recent = Scale(128), count = Scale(64), saved = Scale(90);
+            const int flexible = usable - shell - recent - count - saved;
+            const int command = flexible * 40 / 100, server = flexible * 20 / 100;
+            const int account = flexible * 15 / 100;
+            const int directory = flexible - command - server - account;
+            ui::table::SetColumnWidths(
+                table,
+                std::array{command, server, account, shell, directory, recent, count, saved});
+        }
         const int button_top = footer + Scale(8);
-        place(kPreviousPage, pad, button_top, Scale(36), Scale(30));
-        place(kNextPage, pad + Scale(42), button_top, Scale(36), Scale(30));
-        const int actions_top = narrow ? button_top + Scale(43) : button_top;
-        const int start = narrow ? pad : width - pad - Scale(448);
-        place(kDeleteHistory, start, actions_top, Scale(100), Scale(30));
-        place(kClearContext, start + Scale(108), actions_top, Scale(116), Scale(30));
+        place(kPreviousPage, pad, button_top, Scale(32), Scale(32));
+        place(kNextPage, pad + Scale(38), button_top, Scale(32), Scale(32));
+        const int actions_top = narrow ? button_top + Scale(38) : button_top;
+        const int start = narrow ? pad : width - pad - Scale(400);
+        place(kDeleteHistory, start, actions_top, Scale(92), Scale(32));
+        place(kClearContext, start + Scale(100), actions_top, Scale(112), Scale(32));
         place(kClearHistory,
-              compact ? pad : start + Scale(232),
-              compact ? actions_top + Scale(41) : actions_top,
-              Scale(100),
-              Scale(30));
+              compact ? pad : start + Scale(220),
+              compact ? actions_top + Scale(38) : actions_top,
+              Scale(92),
+              Scale(32));
         place(IDCANCEL,
-              narrow ? width - pad - Scale(80) : start + Scale(368),
-              compact ? actions_top + Scale(41) : actions_top,
-              Scale(80),
-              Scale(30));
+              narrow ? width - pad - Scale(72) : start + Scale(328),
+              compact ? actions_top + Scale(38) : actions_top,
+              Scale(72),
+              Scale(32));
         const bool idle = !loading && !mutating;
         EnableWindow(GetDlgItem(window, kDeleteHistory), idle && Selected());
         EnableWindow(GetDlgItem(window, kClearContext), idle && Selected());
@@ -459,31 +475,28 @@ struct CommandHistoryDialog {
                      .bounds = rect(width - Scale(42), Scale(8), width - Scale(10), Scale(40)),
                      .icon = ui::detail::UiIcon::close});
         surface.Add({.role = ui::detail::UiRole::input_field,
-                     .bounds = rect(pad, Scale(53), width - pad, Scale(88)),
+                     .bounds = rect(pad, Scale(54), pad + search_width, Scale(88)),
                      .outlined = true});
         for (int i : {1, 2})
             surface.Add({.role = ui::detail::UiRole::input_field,
-                         .bounds = rect(pad + (filter_width + gap) * i,
-                                        Scale(98),
-                                        pad + (filter_width + gap) * i + filter_width,
-                                        Scale(129)),
+                         .bounds = rect(filter_left + (filter_width + gap) * i,
+                                        filter_top,
+                                        filter_left + (filter_width + gap) * i + filter_width,
+                                        filter_top + Scale(34)),
                          .outlined = true});
         const auto page_label = std::to_wstring(total ? offset + 1 : 0) + L"–" +
                                 std::to_wstring(offset + items.size()) + L" / " +
                                 std::to_wstring(total);
         surface.Add({.role = ui::detail::UiRole::muted,
-                     .bounds = rect(pad + Scale(88),
+                     .bounds = rect(pad + Scale(80),
                                     button_top,
                                     narrow ? width - pad : start - Scale(8),
-                                    button_top + Scale(30)),
+                                    button_top + Scale(32)),
                      .text = page_label});
-        surface.Add(
-            {.role = ui::detail::UiRole::muted,
-             .bounds = rect(pad, height - Scale(27), width - pad, height - Scale(5)),
-             .text = !status.empty() ? status
-                     : items.empty()
-                         ? L"没有匹配的命令历史"
-                         : L"分区按服务器、连接身份、账号和 Shell 隔离；每页最多显示 100 条"});
+        if (!status.empty() || items.empty())
+            surface.Add({.role = ui::detail::UiRole::muted,
+                         .bounds = rect(pad, height - Scale(26), width - pad, height - Scale(6)),
+                         .text = !status.empty() ? status : L"没有匹配的命令历史"});
         InvalidateRect(window, nullptr, FALSE);
     }
     bool Create(HINSTANCE instance) {
@@ -665,10 +678,9 @@ struct CommandHistoryDialog {
                     SendMessageW(edit,
                                  EM_SETCUEBANNER,
                                  TRUE,
-                                 reinterpret_cast<LPARAM>(id == kSearchHistory ? L"搜索命令"
-                                                          : id == kAccountFilter
-                                                              ? L"账号（精确匹配）"
-                                                              : L"Shell（精确匹配）"));
+                                 reinterpret_cast<LPARAM>(id == kSearchHistory   ? L"搜索命令"
+                                                          : id == kAccountFilter ? L"账号"
+                                                                                 : L"Shell"));
                     ui::detail::ApplySelfDrawnTheme(edit);
                 }
                 const auto selector =
@@ -769,9 +781,9 @@ struct CommandHistoryDialog {
             }
             case WM_CTLCOLORSTATIC:
             case WM_CTLCOLOREDIT:
-                SetBkColor(reinterpret_cast<HDC>(wp), ui::theme::kPanelAltColor);
+                SetBkColor(reinterpret_cast<HDC>(wp), ui::theme::kWindowColor);
                 SetTextColor(reinterpret_cast<HDC>(wp), ui::theme::kTextColor);
-                return reinterpret_cast<LRESULT>(ui::detail::PanelAltThemeBrush());
+                return reinterpret_cast<LRESULT>(ui::detail::WindowThemeBrush());
             case WM_DRAWITEM: {
                 const auto* draw = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
                 if (draw && draw->CtlType == ODT_BUTTON) {

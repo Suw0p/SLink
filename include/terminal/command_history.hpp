@@ -93,9 +93,11 @@ public:
     CommandHistoryPreferences preferences() const;
     // 调用方只提交本地保守跟踪器确认的完整单行；不代表远端执行成功。
     // 前导空白、控制字符、多行、非法 UTF-8 和超限输入被跳过，不过滤参数内容。
+    // 单条字面 ls/pwd/clear 和简单 cd 导航不再新增；已有记录仍保留在管理列表中。
     bool
     Record(HistoryContext context, std::string cwd, std::string command, StatusCallback done = {});
     // 建议按同目录、已有执行计数的有界频率桶、最近使用排序；仅查询/接受建议不增加计数。
+    // 旧库中的基础浏览/导航命令也不推荐，但不自动删除记录或影响目录跟踪。
     bool Suggest(HistoryContext context,
                  std::string cwd,
                  std::string prefix,
