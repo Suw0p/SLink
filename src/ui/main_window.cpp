@@ -1471,191 +1471,157 @@ struct MainWindow::Impl {
     }
 
     void BuildSettingsSurface(int width, int height, int nav_height, float scale) {
-        // 紧凑的设置行：左侧名称，右侧控件；不使用装饰性大卡片或主题缩略图。
-        const float margin = (width < 620.0F * scale ? 20.0F : 40.0F) * scale;
-        const float column_width = std::max(1.0F, std::min(560.0F * scale, width - 2.0F * margin));
+        // 按功能分成三组，所有控制器仍使用原有 ID/回调；只改变展示，不产生新配置。
+        const float margin = (width < 620.0F * scale ? 20.0F : 36.0F) * scale;
+        const float column_width = std::max(1.0F, std::min(680.0F * scale, width - 2.0F * margin));
         const float left = (width - column_width) / 2.0F, right = left + column_width;
-        const float top = nav_height + (height < 540.0F * scale ? 22.0F : 40.0F) * scale;
+        const float top = nav_height + (height < 540.0F * scale ? 20.0F : 32.0F) * scale;
         surface.Add(
             {.role = detail::UiRole::heading,
-             .bounds = detail::UiRect(
-                 left, top, std::max(left + 1.0F, right - 96.0F * scale), top + 32.0F * scale),
+             .bounds = detail::UiRect(left, top, right - 100.0F * scale, top + 32.0F * scale),
              .text = L"设置"});
         surface.Add(
             {.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(std::max(left + 80.0F * scale, right - 100.0F * scale),
-                                      top,
-                                      right,
-                                      top + 32.0F * scale),
+             .bounds = detail::UiRect(right - 96.0F * scale, top, right, top + 32.0F * scale),
              .text = version::kDisplay,
              .alignment = detail::UiTextAlign::trailing});
-        const float body_top = top + 64.0F * scale;
-        const float body_bottom = std::max(body_top + 1.0F, height - 22.0F * scale);
-        const bool stacked_action = column_width < 300.0F * scale;
-        const float content_height = stacked_action ? 836.0F : 708.0F;
+        const float body_top = top + 56.0F * scale;
+        const float body_bottom = std::max(body_top + 1.0F, height - 20.0F * scale);
+        const bool stacked_action = column_width < 420.0F * scale;
+        const float action_height = stacked_action ? 108.0F : 72.0F;
+        const float connection_top = 300.0F;
+        const float history_heading = connection_top + action_height * 2.0F + 20.0F;
+        const float history_top = history_heading + 32.0F;
+        const float content_height = history_top + 144.0F + action_height + 16.0F;
         settings_scroll_max_dip = static_cast<int>(
             std::ceil(std::max(0.0F, content_height - (body_bottom - body_top) / scale)));
         settings_scroll_dip = std::clamp(settings_scroll_dip, 0, settings_scroll_max_dip);
         const auto y = [&](float dip) {
             return body_top + (dip - settings_scroll_dip) * scale;
         };
+        const auto rect = [&](float l, float t, float r, float b) {
+            return detail::UiRect(l, y(t), r, y(b));
+        };
         const auto add = [&](detail::UiElement element) {
             element.clip_bounds = detail::UiRect(left, body_top - 2.0F * scale, right, body_bottom);
             surface.Add(std::move(element));
         };
-        add({.role = detail::UiRole::section_heading,
-             .bounds = detail::UiRect(left, y(0), right - 178.0F * scale, y(36)),
-             .text = L"主题"});
-        const float selector_left = right - 178.0F * scale;
-        add({.role = detail::UiRole::card,
-             .bounds = detail::UiRect(selector_left, y(0), right - 10.0F * scale, y(36))});
+        const float inset_left = left + 20.0F * scale, inset_right = right - 20.0F * scale;
+        const auto section = [&](std::wstring title, float heading, float card_top, float bottom) {
+            add({.role = detail::UiRole::muted,
+                 .bounds = rect(inset_left, heading, inset_right, heading + 24.0F),
+                 .text = std::move(title)});
+            add({.role = detail::UiRole::card, .bounds = rect(left, card_top, right, bottom)});
+        };
+        const auto separator = [&](float at) {
+            add({.role = detail::UiRole::separator,
+                 .bounds = rect(inset_left, at, inset_right, at + 1.0F)});
+        };
+        const auto labels =
+            [&](std::wstring title, std::wstring description, float row_top, float text_right) {
+                add({.role = detail::UiRole::label,
+                     .bounds = rect(inset_left, row_top + 10.0F, text_right, row_top + 34.0F),
+                     .text = std::move(title)});
+                add({.role = detail::UiRole::muted,
+                     .bounds = rect(inset_left, row_top + 34.0F, text_right, row_top + 58.0F),
+                     .text = std::move(description)});
+            };
+        const auto toggle = [&](int id,
+                                std::wstring title,
+                                std::wstring description,
+                                float row_top,
+                                bool selected) {
+            labels(std::move(title), std::move(description), row_top, inset_right - 64.0F * scale);
+            add({.id = id,
+                 .role = detail::UiRole::toggle,
+                 .bounds = rect(
+                     inset_right - 42.0F * scale, row_top + 25.0F, inset_right, row_top + 47.0F),
+                 .selected = selected});
+        };
+        const auto action = [&](int id,
+                                std::wstring title,
+                                std::wstring description,
+                                std::wstring button,
+                                float row_top) {
+            labels(std::move(title),
+                   std::move(description),
+                   row_top,
+                   stacked_action ? inset_right : inset_right - 132.0F * scale);
+            const float button_left = stacked_action ? inset_left : inset_right - 112.0F * scale;
+            const float button_top = row_top + (stacked_action ? 62.0F : 19.0F);
+            add({.id = id,
+                 .role = detail::UiRole::ghost_button,
+                 .bounds = rect(
+                     button_left, button_top, button_left + 112.0F * scale, button_top + 34.0F),
+                 .text = std::move(button),
+                 .alignment = detail::UiTextAlign::center,
+                 .outlined = true});
+        };
+
+        section(L"外观与布局", 0.0F, 32.0F, 248.0F);
+        labels(L"主题",
+               stacked_action ? L"" : L"选择适合当前环境的外观",
+               32.0F,
+               inset_right - 192.0F * scale);
+        const float selector_left = inset_right - 176.0F * scale;
+        add({.role = detail::UiRole::input_field,
+             .bounds = rect(selector_left, 50.0F, inset_right, 86.0F)});
         add({.id = kDarkThemeId,
              .role = detail::UiRole::tab,
-             .bounds = detail::UiRect(
-                 selector_left + 3.0F * scale, y(3), selector_left + 81.0F * scale, y(33)),
+             .bounds =
+                 rect(selector_left + 3.0F * scale, 53.0F, selector_left + 85.0F * scale, 83.0F),
              .text = L"深色",
              .alignment = detail::UiTextAlign::center,
              .selected = selected_theme == theme::Mode::Dark});
         add({.id = kLightThemeId,
              .role = detail::UiRole::tab,
-             .bounds = detail::UiRect(
-                 selector_left + 87.0F * scale, y(3), selector_left + 165.0F * scale, y(33)),
+             .bounds =
+                 rect(selector_left + 91.0F * scale, 53.0F, inset_right - 3.0F * scale, 83.0F),
              .text = L"浅色",
              .alignment = detail::UiTextAlign::center,
              .selected = selected_theme == theme::Mode::Light});
-        add({.role = detail::UiRole::separator,
-             .bounds = detail::UiRect(
-                 left + 10.0F * scale, y(60), right - 10.0F * scale, y(60) + scale)});
-        add({.role = detail::UiRole::label,
-             .bounds = detail::UiRect(left, y(82), right - 70.0F * scale, y(106)),
-             .text = L"服务器不分组"});
-        add({.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(left, y(108), right - 66.0F * scale, y(132)),
-             .text = L"仅改变侧栏显示"});
-        add({.id = kServerUngroupedId,
-             .role = detail::UiRole::toggle,
-             .bounds = detail::UiRect(right - 52.0F * scale, y(96), right - 10.0F * scale, y(118)),
-             .selected = server_ungrouped});
-        add({.role = detail::UiRole::separator,
-             .bounds = detail::UiRect(
-                 left + 10.0F * scale, y(154), right - 10.0F * scale, y(154) + scale)});
-        add({.role = detail::UiRole::label,
-             .bounds = detail::UiRect(left, y(176), right - 70.0F * scale, y(200)),
-             .text = L"编辑器自动换行"});
-        add({.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(left, y(202), right - 66.0F * scale, y(226)),
-             .text = L"仅调整显示，不改变文件内容"});
-        add({.id = kEditorWordWrapId,
-             .role = detail::UiRole::toggle,
-             .bounds = detail::UiRect(right - 52.0F * scale, y(190), right - 10.0F * scale, y(212)),
-             .selected = editor_word_wrap});
-        add({.role = detail::UiRole::separator,
-             .bounds = detail::UiRect(
-                 left + 10.0F * scale, y(248), right - 10.0F * scale, y(248) + scale)});
-        const float text_right = stacked_action ? right : right - 140.0F * scale;
-        add({.role = detail::UiRole::label,
-             .bounds = detail::UiRect(left, y(270), text_right, y(294)),
-             .text = L"服务器管理"});
-        add({.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(left, y(296), text_right, y(320)),
-             .text = L"连接与分组"});
-        const float button_left = stacked_action ? left + 10.0F * scale : right - 126.0F * scale;
-        const float button_top = stacked_action ? 338.0F : 278.0F;
-        add({.id = kManageServersId,
-             .role = detail::UiRole::ghost_button,
-             .bounds = detail::UiRect(
-                 button_left, y(button_top), button_left + 116.0F * scale, y(button_top + 34)),
-             .text = L"打开管理",
-             .alignment = detail::UiTextAlign::center,
-             .outlined = true});
-        const float account_top = stacked_action ? 398.0F : 348.0F;
-        add({.role = detail::UiRole::separator,
-             .bounds = detail::UiRect(left + 10.0F * scale,
-                                      y(account_top - 10.0F),
-                                      right - 10.0F * scale,
-                                      y(account_top - 10.0F) + scale)});
-        add({.role = detail::UiRole::label,
-             .bounds = detail::UiRect(left, y(account_top + 4), text_right, y(account_top + 28)),
-             .text = L"账户密码"});
-        add({.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(left, y(account_top + 30), text_right, y(account_top + 54)),
-             .text = L"查看与复制已保存的登录密码"});
-        const float account_button_top = account_top + (stacked_action ? 68.0F : 12.0F);
-        add({.id = kAccountPasswordsId,
-             .role = detail::UiRole::ghost_button,
-             .bounds = detail::UiRect(button_left,
-                                      y(account_button_top),
-                                      button_left + 116.0F * scale,
-                                      y(account_button_top + 34)),
-             .text = L"查看账户",
-             .alignment = detail::UiTextAlign::center,
-             .outlined = true});
-        const float history_top = stacked_action ? 516.0F : 434.0F;
-        add({.role = detail::UiRole::separator,
-             .bounds = detail::UiRect(left + 10.0F * scale,
-                                      y(history_top - 10),
-                                      right - 10.0F * scale,
-                                      y(history_top - 10) + scale)});
-        add({.role = detail::UiRole::label,
-             .bounds = detail::UiRect(
-                 left, y(history_top + 4), right - 70.0F * scale, y(history_top + 28)),
-             .text = L"终端命令补全"});
-        add({.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(
-                 left, y(history_top + 30), right - 66.0F * scale, y(history_top + 54)),
-             .text = command_history_enabled ? L"客户端识别命令，不自动执行"
-                                             : L"已暂停建议与新增采集，已有历史保留"});
-        add({.id = kHistorySuggestionsId,
-             .role = detail::UiRole::toggle,
-             .bounds = detail::UiRect(right - 52.0F * scale,
-                                      y(history_top + 18),
-                                      right - 10.0F * scale,
-                                      y(history_top + 40)),
-             .selected = command_history_enabled});
-        const float persist_top = history_top + 94.0F;
-        add({.role = detail::UiRole::separator,
-             .bounds = detail::UiRect(left + 10.0F * scale,
-                                      y(persist_top - 10),
-                                      right - 10.0F * scale,
-                                      y(persist_top - 10) + scale)});
-        add({.role = detail::UiRole::label,
-             .bounds = detail::UiRect(
-                 left, y(persist_top + 4), right - 70.0F * scale, y(persist_top + 28)),
-             .text = L"保存命令历史"});
-        add({.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(
-                 left, y(persist_top + 30), right - 66.0F * scale, y(persist_top + 54)),
-             .text = command_history_persist ? L"本机加密保存，重启后继续使用"
-                                             : L"关闭后新增历史仅本次运行有效"});
-        add({.id = kHistoryPersistenceId,
-             .role = detail::UiRole::toggle,
-             .bounds = detail::UiRect(right - 52.0F * scale,
-                                      y(persist_top + 18),
-                                      right - 10.0F * scale,
-                                      y(persist_top + 40)),
-             .selected = command_history_persist});
-        const float manager_top = persist_top + 94.0F;
-        add({.role = detail::UiRole::separator,
-             .bounds = detail::UiRect(left + 10.0F * scale,
-                                      y(manager_top - 10),
-                                      right - 10.0F * scale,
-                                      y(manager_top - 10) + scale)});
-        add({.role = detail::UiRole::label,
-             .bounds = detail::UiRect(left, y(manager_top + 4), text_right, y(manager_top + 28)),
-             .text = L"命令历史"});
-        add({.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(left, y(manager_top + 30), text_right, y(manager_top + 54)),
-             .text = L"查看、删除及清空历史"});
-        const float manager_button_top = manager_top + (stacked_action ? 68.0F : 12.0F);
-        add({.id = kHistoryManagerId,
-             .role = detail::UiRole::ghost_button,
-             .bounds = detail::UiRect(button_left,
-                                      y(manager_button_top),
-                                      button_left + 116.0F * scale,
-                                      y(manager_button_top + 34)),
-             .text = L"管理历史",
-             .alignment = detail::UiTextAlign::center,
-             .outlined = true});
+        separator(104.0F);
+        toggle(kServerUngroupedId,
+               L"服务器不分组",
+               L"在侧栏平铺显示所有服务器",
+               104.0F,
+               server_ungrouped);
+        separator(176.0F);
+        toggle(kEditorWordWrapId,
+               L"编辑器自动换行",
+               L"仅调整显示，不改变文件内容",
+               176.0F,
+               editor_word_wrap);
+
+        section(L"连接与账户", 268.0F, connection_top, connection_top + action_height * 2.0F);
+        action(
+            kManageServersId, L"服务器管理", L"维护服务器连接与分组", L"打开管理", connection_top);
+        separator(connection_top + action_height);
+        action(kAccountPasswordsId,
+               L"账户密码",
+               L"查看与复制已保存的登录密码",
+               L"查看账户",
+               connection_top + action_height);
+
+        section(L"终端补全", history_heading, history_top, history_top + 144.0F + action_height);
+        toggle(kHistorySuggestionsId,
+               L"命令建议",
+               command_history_enabled ? L"基于本机历史建议，不自动执行" : L"已暂停；已有历史保留",
+               history_top,
+               command_history_enabled);
+        separator(history_top + 72.0F);
+        toggle(kHistoryPersistenceId,
+               L"保存命令历史",
+               command_history_persist ? L"本机加密保存，重启后继续使用"
+                                       : L"新增历史仅在本次运行保留",
+               history_top + 72.0F,
+               command_history_persist);
+        separator(history_top + 144.0F);
+        action(kHistoryManagerId,
+               L"命令历史",
+               L"查看、删除及清空历史",
+               L"管理历史",
+               history_top + 144.0F);
         if (settings_scroll_max_dip > 0) {
             const float track = body_bottom - body_top;
             const float thumb = std::max(24.0F * scale, track * track / (content_height * scale));

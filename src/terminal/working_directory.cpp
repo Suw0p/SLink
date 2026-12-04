@@ -391,7 +391,11 @@ enum class KnownPathCommand {
     Mkdir,
     Touch,
     Copy,
-    Move
+    Move,
+    Grep,
+    Head,
+    Tail,
+    Less
 };
 
 KnownPathCommand KnownCommand(std::string_view word) noexcept {
@@ -409,6 +413,14 @@ KnownPathCommand KnownCommand(std::string_view word) noexcept {
         return KnownPathCommand::Copy;
     if (word == "mv")
         return KnownPathCommand::Move;
+    if (word == "grep")
+        return KnownPathCommand::Grep;
+    if (word == "head")
+        return KnownPathCommand::Head;
+    if (word == "tail")
+        return KnownPathCommand::Tail;
+    if (word == "less")
+        return KnownPathCommand::Less;
     return KnownPathCommand::None;
 }
 
@@ -421,15 +433,219 @@ std::vector<CompletionPathCandidate> UnsupportedTargets() {
     return {{CompletionPathKind::Unsupported, {}, false}};
 }
 
+// 只读工具也不能把所有参数都当路径：grep 的首个操作数通常是模式，而 -n/-c 等
+// 选项的值属于计数。对不在白名单内的 CLI 方言拒绝推测，不退回裸参数历史建议。
+std::vector<CompletionPathCandidate> AnalyzeReadCommandTargets(
+    const LiteralWords& words,
+    KnownPathCommand command,
+    const WorkingDirectorySnapshot& directory,
+    std::string_view home,
+    bool known_path_argument) {
+    enum class ValueRole { Text, Count, Pattern, PatternFile, File };
+    std::vector<CompletionPathCandidate> targets;
+    targets.reserve(kMaximumCompletionPathTargets);
+    if (words.words[0].find('/') != std::string::npos)
+        targets.push_back(AnalyzeParsedPathCandidate(words, directory, home, false));
+    std::vector<LiteralArgument> operands, option_files;
+    operands.reserve(words.count);
+    bool options_ended = false, explicit_pattern = false, informational = false;
+    bool last_argument_is_file = false;
+    const auto arg = [&words](std::size_t index) {
+        return LiteralArgument{words.arguments[index], words.argument_home[index]};
+    };
+    const auto listed = [](std::string_view value, std::initializer_list<std::string_view> list) {
+        for (const auto item : list)
+            if (item == value)
+                return true;
+        return false;
+    };
+    for (std::size_t i = 1; i < words.count; ++i) {
+        const auto word = arg(i);
+        if (!options_ended && word.text == "--") {
+            options_ended = true;
+            continue;
+        }
+        if (!options_ended && command == KnownPathCommand::Less && word.text.starts_with('+'))
+            return UnsupportedTargets(); // +命令可能执行搜索/交互动作，不能当作文件名。
+        if (options_ended || word.text.size() < 2 || word.text.front() != '-') {
+            operands.push_back(word);
+            if (i + 1 == words.count)
+                last_argument_is_file = word.text != "-";
+            continue;
+        }
+        const auto value = [&](ValueRole role, std::string_view attached, bool has_attached) {
+            LiteralArgument argument;
+            if (has_attached)
+                argument = {attached, false};
+            else {
+                if (i + 1 == words.count)
+                    return false;
+                argument = arg(++i);
+            }
+            // 空模式合法；空文件、缺失值以及用下一枚选项充当计数则不是可靠路径语法。
+            if (argument.text.empty() && role != ValueRole::Pattern && role != ValueRole::Text)
+                return false;
+            if (role == ValueRole::Count) {
+                auto count = argument.text;
+                if ((command == KnownPathCommand::Head || command == KnownPathCommand::Tail) &&
+                    !count.empty() && (count.front() == '+' || count.front() == '-'))
+                    count.remove_prefix(1);
+                const auto digits = count.find_first_not_of("0123456789");
+                if (count.empty() || digits == 0)
+                    return false;
+                if (digits != count.npos &&
+                    (command == KnownPathCommand::Grep ||
+                     !listed(count.substr(digits), {"b", "K", "M", "G", "T", "P", "E",
+                                                   "KB", "MB", "GB", "TB", "PB", "EB",
+                                                   "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"})))
+                    return false;
+            }
+            if (role == ValueRole::Pattern || role == ValueRole::PatternFile)
+                explicit_pattern = true;
+            if ((role == ValueRole::PatternFile || role == ValueRole::File) && argument.text != "-")
+                option_files.push_back(argument);
+            if (i + 1 == words.count)
+                last_argument_is_file =
+                    (role == ValueRole::PatternFile || role == ValueRole::File) && argument.text != "-";
+            return true;
+        };
+        if (word.text.starts_with("--")) {
+            const auto equal = word.text.find('=');
+            const auto name =
+                word.text.substr(2, equal == word.text.npos ? word.text.npos : equal - 2);
+            const bool attached = equal != word.text.npos;
+            const auto attached_text = attached ? word.text.substr(equal + 1) : std::string_view{};
+            std::optional<ValueRole> role;
+            if (name == "help" || name == "version") {
+                if (attached)
+                    return UnsupportedTargets();
+                informational = true;
+            } else if (command == KnownPathCommand::Grep) {
+                if (name == "regexp")
+                    role = ValueRole::Pattern;
+                else if (name == "file")
+                    role = ValueRole::PatternFile;
+                else if (name == "exclude-from")
+                    role = ValueRole::File;
+                else if (listed(name, {"after-context", "before-context", "context", "max-count"}))
+                    role = ValueRole::Count;
+                else if (listed(name, {"binary-files", "devices", "directories", "label",
+                                       "include", "exclude", "exclude-dir", "group-separator"}))
+                    role = ValueRole::Text;
+                else if (listed(name, {"color", "colour"})) {
+                    if (attached && !listed(attached_text, {"auto", "always", "never"}))
+                        return UnsupportedTargets();
+                } else if (attached ||
+                           !listed(name, {"extended-regexp", "fixed-strings", "basic-regexp",
+                                          "perl-regexp", "ignore-case", "no-ignore-case",
+                                          "word-regexp", "line-regexp", "invert-match", "count",
+                                          "files-without-match", "files-with-matches", "only-matching",
+                                          "quiet", "silent", "no-messages", "byte-offset",
+                                          "with-filename", "no-filename", "line-number", "null",
+                                          "text", "recursive", "dereference-recursive", "binary",
+                                          "null-data", "line-buffered", "no-group-separator"}))
+                    return UnsupportedTargets();
+            } else if (command == KnownPathCommand::Head || command == KnownPathCommand::Tail) {
+                if (name == "lines" || name == "bytes" ||
+                    (command == KnownPathCommand::Tail &&
+                     listed(name, {"pid", "max-unchanged-stats"})))
+                    role = ValueRole::Count;
+                else if (command == KnownPathCommand::Tail && name == "follow") {
+                    if (attached && !listed(attached_text, {"name", "descriptor"}))
+                        return UnsupportedTargets();
+                } else if (attached ||
+                           (!listed(name, {"quiet", "silent", "verbose", "zero-terminated"}) &&
+                            !(command == KnownPathCommand::Tail && name == "retry")))
+                    return UnsupportedTargets();
+            } else {
+                if (attached || !listed(name, {"chop-long-lines", "quit-if-one-screen", "no-init",
+                                               "ignore-case", "line-numbers"}))
+                    return UnsupportedTargets();
+            }
+            if (role && !value(*role, attached_text, attached))
+                return UnsupportedTargets();
+        } else {
+            for (std::size_t offset = 1; offset < word.text.size(); ++offset) {
+                const auto option = word.text[offset];
+                std::optional<ValueRole> role;
+                std::string_view flags;
+                if (command == KnownPathCommand::Grep) {
+                    if (option == 'e')
+                        role = ValueRole::Pattern;
+                    else if (option == 'f')
+                        role = ValueRole::PatternFile;
+                    else if (std::string_view("ABCDdm").find(option) != std::string_view::npos)
+                        role = option == 'D' || option == 'd' ? ValueRole::Text : ValueRole::Count;
+                    flags = "EFGPinvwxycoqslLhnHbzIaUrRZu";
+                } else if (command == KnownPathCommand::Head || command == KnownPathCommand::Tail) {
+                    if (option == 'n' || option == 'c')
+                        role = ValueRole::Count;
+                    flags = command == KnownPathCommand::Head ? "qvz" : "fFqvz";
+                } else {
+                    if (option == 'p' || option == 'P')
+                        role = ValueRole::Text;
+                    flags = "cCeEfFgGiIJmMnNqQrRsSwWX~";
+                }
+                if (role) {
+                    const bool attached = offset + 1 < word.text.size();
+                    if (!value(*role,
+                               attached ? word.text.substr(offset + 1) : std::string_view{},
+                               attached))
+                        return UnsupportedTargets();
+                    break;
+                }
+                if (flags.find(option) == flags.npos)
+                    return UnsupportedTargets();
+            }
+        }
+    }
+    if (informational)
+        return known_path_argument ? UnsupportedTargets() : targets;
+    std::size_t first_file = 0;
+    if (command == KnownPathCommand::Grep && !explicit_pattern)
+        first_file = operands.empty() ? 0 : 1; // 默认模式绝不作为需要 stat 的文件。
+    if (known_path_argument &&
+        (!last_argument_is_file ||
+         (command == KnownPathCommand::Grep && !explicit_pattern && operands.size() == 1)))
+        return UnsupportedTargets();
+    const auto add_file = [&](LiteralArgument operand) {
+        if (operand.text == "-")
+            return true; // 这些只读工具将 '-' 作为 stdin。
+        if (operand.text.empty() || targets.size() == kMaximumCompletionPathTargets)
+            return false;
+        auto path = Resolve(operand.text, directory, home, operand.expand_home).value_or(std::string{});
+        const bool relative =
+            operand.text.front() != '/' && !(operand.expand_home && operand.text.front() == '~');
+        const auto leaf = Basename(operand.text);
+        const bool is_directory = operand.text.ends_with('/') || leaf == "." || leaf == "..";
+        targets.push_back({is_directory ? CompletionPathKind::Directory : CompletionPathKind::FileArgument,
+                           std::move(path), relative, CompletionPathRequirement::Existing});
+        return true;
+    };
+    for (const auto file : option_files)
+        if (!add_file(file))
+            return UnsupportedTargets();
+    for (std::size_t i = first_file; i < operands.size(); ++i)
+        if (!add_file(operands[i]))
+            return UnsupportedTargets();
+    return targets;
+}
+
 // 只对白名单中明确支持的选项解释路径角色；未知命令仍走旧的首词/末词规则。
 // 这里只识别元数据需求，不宣称别名、函数、不同 CLI 方言或实际执行一定成功。
 std::optional<std::vector<CompletionPathCandidate>> AnalyzeKnownCommandTargets(
-    const LiteralWords& words, const WorkingDirectorySnapshot& directory, std::string_view home) {
+    const LiteralWords& words,
+    const WorkingDirectorySnapshot& directory,
+    std::string_view home,
+    bool known_path_argument) {
     const auto command = KnownCommand(words.words[0]);
     if (command == KnownPathCommand::None)
         return {};
     if (words.count > words.arguments.size())
         return UnsupportedTargets();
+    if (command == KnownPathCommand::Grep || command == KnownPathCommand::Head ||
+        command == KnownPathCommand::Tail || command == KnownPathCommand::Less)
+        return AnalyzeReadCommandTargets(words, command, directory, home, known_path_argument);
     std::vector<CompletionPathCandidate> targets;
     targets.reserve(kMaximumCompletionPathTargets);
     if (words.words[0].find('/') != std::string::npos)
@@ -704,7 +920,7 @@ AnalyzeCompletionPathTargets(std::string_view command,
     ParseWords(command, words, true);
     if (!words.valid || !words.count || words.words[0].empty())
         return UnsupportedTargets();
-    if (auto known = AnalyzeKnownCommandTargets(words, directory, verified_home))
+    if (auto known = AnalyzeKnownCommandTargets(words, directory, verified_home, known_path_argument))
         return std::move(*known);
     auto primary = AnalyzeParsedPathCandidate(words, directory, verified_home, false);
     if (primary.kind == CompletionPathKind::Unsupported ||

@@ -42,6 +42,9 @@ template <class T> StorageResult<T> CancelledQuery() {
     return StorageResult<T>::Failure(
         Error(StorageErrc::locked, L"终端历史状态已变化，请重新查询。"));
 }
+bool IsCancelled(const CommandHistoryService::SuggestionCancellation& cancellation) noexcept {
+    return cancellation && cancellation->load(std::memory_order_relaxed);
+}
 void Wipe(std::string& value) noexcept {
     if (!value.empty())
         sodium_memzero(value.data(), value.size());
@@ -907,7 +910,11 @@ struct CommandHistoryService::Impl {
             BoundRuntime();
         }
     }
-    template <class Visit> void Each(Visit visit, std::string_view ns = {}) {
+    template <class Visit>
+    bool
+    Each(Visit visit, std::string_view ns = {}, const SuggestionCancellation& cancellation = {}) {
+        if (IsCancelled(cancellation))
+            return false;
         if (storage_paused)
             throw std::runtime_error("history storage paused");
         // 逐行验证/解密，仅保留一条临时明文，绝不在启动时缓存整个历史库。
@@ -918,18 +925,28 @@ struct CommandHistoryService::Impl {
                 : "SELECT id,ns,server,last_used,use_count,nonce,payload FROM history WHERE ns=?");
         if (!ns.empty())
             statement.Text(1, ns);
-        while (statement.Next()) {
+        while (!IsCancelled(cancellation) && statement.Next()) {
+            // SQLite 单次 step 和单条解密有界；取消后不再读取/解密下一条记录。
+            if (IsCancelled(cancellation))
+                return false;
             auto row = ReadRow(statement);
             if (Removed(row) || pending.contains(row.id) || runtime.contains(row.id))
                 continue;
             visit(row);
         }
-        for (const auto& [id, row] : pending)
+        for (const auto& [id, row] : pending) {
+            if (IsCancelled(cancellation))
+                return false;
             if (!Removed(row) && !runtime.contains(id))
                 visit(row);
-        for (const auto& [id, row] : runtime)
+        }
+        for (const auto& [id, row] : runtime) {
+            if (IsCancelled(cancellation))
+                return false;
             if (!Removed(row))
                 visit(row);
+        }
+        return !IsCancelled(cancellation);
     }
     bool Current(std::uint64_t value) const {
         std::lock_guard lock(mutex);
@@ -938,7 +955,8 @@ struct CommandHistoryService::Impl {
     std::vector<CommandHistoryItem> Suggestions(const std::vector<HistoryContext>& contexts,
                                                 const std::string& cwd,
                                                 const std::string& prefix,
-                                                std::size_t limit) {
+                                                std::size_t limit,
+                                                const SuggestionCancellation& cancellation) {
         std::vector<CommandHistoryItem> results;
         ItemsWiper result_wiper{results};
         const auto better = [&cwd](const CommandHistoryItem& a, const CommandHistoryItem& b) {
@@ -955,15 +973,19 @@ struct CommandHistoryService::Impl {
             return a.id < b.id;
         };
         for (const auto& context : contexts) {
+            if (IsCancelled(cancellation))
+                return {};
             const auto ns = Namespace(key.bytes(), context);
-            Each(
+            const bool completed = Each(
                 [&](const Row& row) {
-                    if (row.ns != ns)
+                    if (row.ns != ns || IsCancelled(cancellation))
                         return;
                     auto item = Decode(row);
                     if (!item)
                         return;
                     ItemWiper item_wiper{*item};
+                    if (IsCancelled(cancellation))
+                        return;
                     if (!item->command.starts_with(prefix) || item->command == prefix ||
                         IsRoutineShellCommand(item->command)) {
                         Wipe(*item);
@@ -990,7 +1012,10 @@ struct CommandHistoryService::Impl {
                         results.pop_back();
                     }
                 },
-                ns);
+                ns,
+                cancellation);
+            if (!completed)
+                return {}; // result_wiper 擦除取消前已收集的有界候选。
         }
         result_wiper.active = false;
         return results;
@@ -1349,36 +1374,50 @@ bool CommandHistoryService::Suggest(HistoryContext context,
                                     std::string cwd,
                                     std::string prefix,
                                     ItemsCallback done,
-                                    std::size_t limit) {
+                                    std::size_t limit,
+                                    SuggestionCancellation cancellation) {
     TextWiper cwd_wiper{cwd}, prefix_wiper{prefix};
-    return SuggestContexts({std::move(context)}, cwd, prefix, std::move(done), limit);
+    return SuggestContexts(
+        {std::move(context)}, cwd, prefix, std::move(done), limit, std::move(cancellation));
 }
 bool CommandHistoryService::Suggest(HistorySuggestionScope scope,
                                     std::string cwd,
                                     std::string prefix,
                                     ItemsCallback done,
-                                    std::size_t limit) {
+                                    std::size_t limit,
+                                    SuggestionCancellation cancellation) {
     TextWiper cwd_wiper{cwd}, prefix_wiper{prefix};
-    return SuggestContexts(ScopeContexts(std::move(scope)), cwd, prefix, std::move(done), limit);
+    return SuggestContexts(ScopeContexts(std::move(scope)),
+                           cwd,
+                           prefix,
+                           std::move(done),
+                           limit,
+                           std::move(cancellation));
 }
 bool CommandHistoryService::SuggestContexts(std::vector<HistoryContext> contexts,
                                             const std::string& cwd,
                                             const std::string& prefix,
                                             ItemsCallback done,
-                                            std::size_t limit) {
-    if (contexts.empty() || !std::all_of(contexts.begin(), contexts.end(), ValidContext) ||
-        cwd.size() > 32768 || prefix.size() > kMaximumCommandBytes) {
-        return impl_->Enqueue([done = std::move(done)]() mutable {
-            Deliver(done, StorageResult<std::vector<CommandHistoryItem>>::Success({}));
-        });
+                                            std::size_t limit,
+                                            SuggestionCancellation cancellation) {
+    if (IsCancelled(cancellation) || contexts.empty() ||
+        !std::all_of(contexts.begin(), contexts.end(), ValidContext) || cwd.size() > 32768 ||
+        prefix.size() > kMaximumCommandBytes) {
+        return impl_->Enqueue(
+            [done = std::move(done), cancellation = std::move(cancellation)]() mutable {
+                if (IsCancelled(cancellation))
+                    Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+                else
+                    Deliver(done, StorageResult<std::vector<CommandHistoryItem>>::Success({}));
+            });
     }
     std::uint64_t epoch;
     {
         std::lock_guard lock(impl_->mutex);
         epoch = impl_->epoch;
     }
-    auto crowded = [impl = impl_.get(), done, epoch]() mutable {
-        if (impl->Current(epoch))
+    auto crowded = [impl = impl_.get(), done, epoch, cancellation]() mutable {
+        if (!IsCancelled(cancellation) && impl->Current(epoch))
             Deliver(done, StorageResult<std::vector<CommandHistoryItem>>::Success({}));
         else
             Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
@@ -1391,11 +1430,12 @@ bool CommandHistoryService::SuggestContexts(std::vector<HistoryContext> contexts
          contexts = std::move(contexts),
          query = std::move(query),
          done = std::move(done),
+         cancellation = std::move(cancellation),
          epoch,
          limit]() mutable {
             using Result = StorageResult<std::vector<CommandHistoryItem>>;
             try {
-                if (!impl->Current(epoch)) {
+                if (IsCancelled(cancellation) || !impl->Current(epoch)) {
                     query->Clear();
                     Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
                     return;
@@ -1414,9 +1454,10 @@ bool CommandHistoryService::SuggestContexts(std::vector<HistoryContext> contexts
                         contexts,
                         query->cwd,
                         query->text,
-                        std::clamp<std::size_t>(limit, 1, kMaximumSuggestionCandidates));
+                        std::clamp<std::size_t>(limit, 1, kMaximumSuggestionCandidates),
+                        cancellation);
                 query->Clear();
-                if (!impl->Current(epoch)) {
+                if (IsCancelled(cancellation) || !impl->Current(epoch)) {
                     for (auto& item : items)
                         Wipe(item);
                     Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
@@ -1425,7 +1466,7 @@ bool CommandHistoryService::SuggestContexts(std::vector<HistoryContext> contexts
                 Deliver(done, Result::Success(std::move(items)));
             } catch (...) {
                 query->Clear();
-                if (impl->Current(epoch))
+                if (!IsCancelled(cancellation) && impl->Current(epoch))
                     Deliver(done,
                             Result::Failure(
                                 Error(StorageErrc::backend_error, L"终端历史建议不可用。")));

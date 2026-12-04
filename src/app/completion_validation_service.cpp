@@ -374,6 +374,7 @@ struct CompletionValidationService::Impl {
                                                        request->cancellation);
                         if (checked && checked.value().size() == request->targets.size()) {
                             result.valid = std::move(checked).value();
+                            result.validated_at = Clock::now();
                             result.status = Status::ok();
                         } else if (!checked)
                             result.status = checked.status();

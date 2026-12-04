@@ -39,6 +39,7 @@ struct CompletionValidationResult {
     std::string verified_home;
     std::vector<bool> valid;
     std::uint64_t request_id{};
+    std::chrono::steady_clock::time_point validated_at{};
 };
 
 using CompletionValidationCancellation = std::shared_ptr<const std::atomic_bool>;

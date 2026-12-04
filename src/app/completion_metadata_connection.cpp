@@ -89,7 +89,9 @@ void AssignPlain(std::string& destination, const storage::SecureBuffer& buffer) 
 // 认证材料只在原生连接 owner 上短暂展开；上层调度器不接触任何明文凭据。
 Status AuthenticateMetadata(ssh::SshSession& session,
                             const storage::ServerProfile& profile,
-                            FileSessionAuthentication& authentication) {
+                            FileSessionAuthentication& authentication,
+                            std::chrono::milliseconds timeout = std::chrono::seconds(15),
+                            ssh::OperationCancelled cancelled = {}) {
     return std::visit(
         [&](auto& value) -> Status {
             using T = std::decay_t<decltype(value)>;
@@ -121,7 +123,7 @@ Status AuthenticateMetadata(ssh::SshSession& session,
                 AssignPlain(request.passphrase, value.passphrase);
                 return session.authenticate(request);
             } else if constexpr (std::is_same_v<T, FileAgentAuthentication>) {
-                return session.authenticate(ssh::AgentAuth{profile.username});
+                return session.authenticate(ssh::AgentAuth{profile.username}, timeout, cancelled);
             } else {
                 // 自动补全不消费 OTP，也不会因为键盘交互回调而弹出新认证窗口。
                 return {ErrorCode::unsupported, L"补全校验不支持交互式认证。"};
@@ -312,7 +314,14 @@ public:
                         session, reactor, token, cancellation, Clock::now() + config.io_timeout);
                     !bound)
                     return bound;
-                if (auto status = AuthenticateMetadata(*session, identity.profile, *material);
+                if (auto status = AuthenticateMetadata(*session,
+                                                       identity.profile,
+                                                       *material,
+                                                       config.io_timeout,
+                                                       [token, cancellation] {
+                                                           return token.is_cancelled() ||
+                                                                  IsCancelled(cancellation);
+                                                       });
                     !status)
                     return status;
                 ClearAuthentication(*material);

@@ -5,6 +5,7 @@
 #include "terminal/terminal_session_codec.hpp"
 
 #include <windows.h>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -60,6 +61,8 @@ public:
         std::wstring suffix;
         CompletionAcceptCallback accept;
         CompletionRejectCallback reject;
+        // 远端路径只在本轮短租期内展示；普通命令不设置截止时间。
+        std::chrono::steady_clock::time_point expires_at{};
         CompletionSuggestion(std::wstring_view text,
                              CompletionAcceptCallback callback,
                              CompletionRejectCallback dismissed = {})
@@ -68,6 +71,7 @@ public:
             suffix.swap(other.suffix);
             accept = std::move(other.accept);
             reject = std::move(other.reject);
+            expires_at = other.expires_at;
         }
         CompletionSuggestion& operator=(CompletionSuggestion&& other) noexcept {
             if (this != &other) {
@@ -75,6 +79,7 @@ public:
                 suffix.swap(other.suffix);
                 accept = std::move(other.accept);
                 reject = std::move(other.reject);
+                expires_at = other.expires_at;
             }
             return *this;
         }

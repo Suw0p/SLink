@@ -144,12 +144,19 @@ struct ChangesViewContext {
     void Layout(HWND view) {
         RECT rc{};
         GetClientRect(view, &rc);
-        const int size = detail::ScaleForDpi(8, detail::WindowDpi(view));
-        const int width = std::max(0L, rc.right - size), height = std::max(0L, rc.bottom - size);
-        MoveWindow(editor, 0, 0, width, height, TRUE);
-        MoveWindow(horizontal, 0, height, width, size, TRUE);
-        MoveWindow(vertical, width, 0, size, height, TRUE);
+        const auto dpi = detail::WindowDpi(view);
+        const int size = detail::ScaleForDpi(8, dpi);
+        const int pad = std::min<int>(detail::ScaleForDpi(12, dpi),
+                                      std::max<LONG>(0, std::min(rc.right, rc.bottom) / 4));
+        const int width = std::max(0L, rc.right - pad * 2 - size);
+        const int height = std::max(0L, rc.bottom - pad * 2 - size);
+        MoveWindow(editor, pad, pad, width, height, TRUE);
+        detail::SetRoundedControlRegion(editor, width, height, detail::ScaleForDpi(8, dpi));
+        MoveWindow(horizontal, pad, pad + height, width, size, TRUE);
+        MoveWindow(vertical, pad + width, pad, size, height, TRUE);
+        SendMessageW(editor, 2155 /* SETMARGINLEFT */, 0, detail::ScaleForDpi(12, dpi));
         UpdateScrollbars();
+        InvalidateRect(view, nullptr, FALSE);
     }
     static LRESULT CALLBACK
     ScrollProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR value) {
@@ -379,13 +386,23 @@ LRESULT CALLBACK ChangesViewProc(HWND window, UINT message, WPARAM wparam, LPARA
     }
     if (message == WM_ERASEBKGND)
         return 1;
-    if (message == WM_PAINT) {
+    if (message == WM_PAINT || message == WM_PRINTCLIENT) {
         PAINTSTRUCT paint{};
-        const auto dc = BeginPaint(window, &paint);
-        const auto fill = CreateSolidBrush(theme::TerminalBackgroundColor());
-        FillRect(dc, &paint.rcPaint, fill);
+        const auto dc = message == WM_PAINT ? BeginPaint(window, &paint)
+                                            : reinterpret_cast<HDC>(wparam);
+        RECT bounds{};
+        GetClientRect(window, &bounds);
+        const auto fill = CreateSolidBrush(theme::kPanelColor);
+        FillRect(dc, &bounds, fill);
         DeleteObject(fill);
-        EndPaint(window, &paint);
+        if (message == WM_PAINT)
+            EndPaint(window, &paint);
+        return 0;
+    }
+    if (message == WM_GETMINMAXINFO) {
+        auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+        const auto dpi = detail::WindowDpi(window);
+        limits->ptMinTrackSize = {detail::ScaleForDpi(420, dpi), detail::ScaleForDpi(260, dpi)};
         return 0;
     }
     if (message == WM_SETFOCUS) {
@@ -4406,14 +4423,32 @@ HWND EditorPage::ShowChangesView(std::wstring title, std::string report) {
         return nullptr;
     state->report = std::move(report);
     const auto owner = GetAncestor(impl_->hwnd, GA_ROOT);
+    const auto dpi = detail::WindowDpi(owner);
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor);
+    RECT anchor{};
+    if (!GetWindowRect(owner, &anchor))
+        anchor = monitor.rcWork;
+    const int width = std::min(detail::ScaleForDpi(850, dpi),
+                               static_cast<int>(monitor.rcWork.right - monitor.rcWork.left));
+    const int height = std::min(detail::ScaleForDpi(600, dpi),
+                                static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top));
+    const int x =
+        std::clamp(static_cast<int>(anchor.left + (anchor.right - anchor.left - width) / 2),
+                   static_cast<int>(monitor.rcWork.left),
+                   static_cast<int>(monitor.rcWork.right) - width);
+    const int y =
+        std::clamp(static_cast<int>(anchor.top + (anchor.bottom - anchor.top - height) / 2),
+                   static_cast<int>(monitor.rcWork.top),
+                   static_cast<int>(monitor.rcWork.bottom) - height);
     const auto view = CreateWindowExW(WS_EX_TOOLWINDOW,
                                       kChangesViewClass,
                                       title.c_str(),
                                       WS_OVERLAPPEDWINDOW,
-                                      CW_USEDEFAULT,
-                                      CW_USEDEFAULT,
-                                      detail::ScaleForDpi(850, detail::WindowDpi(owner)),
-                                      detail::ScaleForDpi(600, detail::WindowDpi(owner)),
+                                      x,
+                                      y,
+                                      width,
+                                      height,
                                       owner,
                                       nullptr,
                                       impl_->instance,

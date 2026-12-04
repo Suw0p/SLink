@@ -45,6 +45,7 @@ constexpr wchar_t kTerminalControlClass[] = L"SLink.TerminalControl";
 constexpr UINT kFeedMessage = WM_APP + 0x351;
 constexpr UINT_PTR kResizeCommitTimerId = 1;
 constexpr UINT_PTR kCompletionTimerId = 2;
+constexpr UINT_PTR kCompletionExpiryTimerId = 3;
 constexpr UINT kCompletionDelayMs = 150;
 constexpr UINT kResizeCommitDelayMs = 120;
 constexpr std::size_t kMaximumPendingFeedBytes = 2U * 1024U * 1024U;
@@ -388,6 +389,8 @@ struct TerminalControl::Impl {
     // 普通输出只清除显示层，不产生新的输入查询，避免 Readline 重绘导致查询循环。
     void ClearCompletion(bool advance = true) {
         const auto popup = CompletionPopupBounds();
+        if (hwnd)
+            KillTimer(hwnd, kCompletionExpiryTimerId);
         if (hwnd && advance)
             KillTimer(hwnd, kCompletionTimerId);
         if (advance)
@@ -417,6 +420,52 @@ struct TerminalControl::Impl {
             KillTimer(hwnd, kCompletionTimerId);
         if (completion_query && CompletionAllowed())
             SetTimer(hwnd, kCompletionTimerId, kCompletionDelayMs, nullptr);
+    }
+
+    void ArmCompletionExpiry() {
+        KillTimer(hwnd, kCompletionExpiryTimerId);
+        std::chrono::steady_clock::time_point expiry{};
+        for (const auto& candidate : completion_candidates)
+            if (candidate.expires_at != std::chrono::steady_clock::time_point{} &&
+                (expiry == std::chrono::steady_clock::time_point{} ||
+                 candidate.expires_at < expiry))
+                expiry = candidate.expires_at;
+        if (expiry != std::chrono::steady_clock::time_point{}) {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                expiry - std::chrono::steady_clock::now());
+            SetTimer(hwnd,
+                     kCompletionExpiryTimerId,
+                     static_cast<UINT>((std::clamp)(remaining.count(), 1LL, 60000LL)),
+                     nullptr);
+        }
+    }
+
+    void ExpireCompletionCandidates() {
+        const auto now = std::chrono::steady_clock::now();
+        const auto expired = [now](const auto& candidate) {
+            return candidate.expires_at != std::chrono::steady_clock::time_point{} &&
+                   now >= candidate.expires_at;
+        };
+        // KillTimer 不移除排队消息：旧消息不能清理新批次，也不能改变它的选择。
+        if (!std::ranges::any_of(completion_candidates, expired))
+            return;
+        const auto old_popup = CompletionPopupBounds();
+        auto selected_suffix = completion_suffix;
+        TemporaryTextWiper wipe{selected_suffix};
+        std::erase_if(completion_candidates, expired);
+        if (completion_candidates.empty()) {
+            ClearCompletion(false);
+        } else {
+            const auto selected = std::ranges::find(
+                completion_candidates, selected_suffix, &CompletionSuggestion::suffix);
+            SelectCompletionCandidate(
+                selected == completion_candidates.end()
+                    ? 0
+                    : static_cast<std::size_t>(selected - completion_candidates.begin()));
+            ArmCompletionExpiry();
+        }
+        if (old_popup.bottom > old_popup.top)
+            InvalidateRect(hwnd, &old_popup, FALSE);
     }
 
     terminal::ClientCompletionReason CompletionReason() const noexcept {
@@ -463,6 +512,12 @@ struct TerminalControl::Impl {
 
     bool HasVisibleSuggestion() const {
         const auto cursor = model.cursor();
+        if (completion_selected < completion_candidates.size()) {
+            const auto expiry = completion_candidates[completion_selected].expires_at;
+            if (expiry != std::chrono::steady_clock::time_point{} &&
+                std::chrono::steady_clock::now() >= expiry)
+                return false;
+        }
         return !completion_suffix.empty() && CompletionAllowed() &&
                suggestion_revision == completion_revision && cursor.row == suggestion_cursor.row &&
                cursor.column == suggestion_cursor.column && SuggestionFits(completion_suffix);
@@ -892,6 +947,11 @@ struct TerminalControl::Impl {
             self->PlaceFindBar();
             return 0;
         case WM_TIMER:
+            if (wparam == kCompletionExpiryTimerId) {
+                // 只撤销过期覆盖层，不在用户闲置时持续联网重验；下次输入再查询。
+                self->ExpireCompletionCandidates();
+                return 0;
+            }
             if (wparam == kCompletionTimerId) {
                 KillTimer(window, kCompletionTimerId);
                 if (self->completion_query && self->CompletionAllowed())
@@ -2766,20 +2826,29 @@ bool TerminalControl::SetCompletionSuggestions(std::vector<CompletionSuggestion>
     // 迟到批次不得清掉新代次的建议；同代次的新批次则完整替换旧显示（包括空结果）。
     if (expected_revision != impl_->completion_revision)
         return false;
+    auto selected_suffix = impl_->completion_suffix;
+    TemporaryTextWiper wipe_selected{selected_suffix};
+    const auto list_open = impl_->completion_list_open;
     impl_->ClearCompletion(false);
     std::vector<CompletionSuggestion> valid;
     valid.reserve((std::min)(candidates.size(), std::size_t{5}));
     impl_->input_codec.SetEncoding(transport_encoding());
     for (auto& candidate : candidates) {
-        if (valid.size() == 5)
-            break;
-        if (!candidate.accept || !CanDisplayCompletionSuggestion(candidate.suffix))
+        // 后续校验补位即便挤满前五项，也为用户已选中的候选保留一个位置。
+        if (valid.size() == 5 && candidate.suffix != selected_suffix)
+            continue;
+        if (!candidate.accept || !CanDisplayCompletionSuggestion(candidate.suffix) ||
+            (candidate.expires_at != std::chrono::steady_clock::time_point{} &&
+             std::chrono::steady_clock::now() >= candidate.expires_at))
             continue;
         if (std::ranges::any_of(valid, [&](const auto& item) {
                 return item.suffix == candidate.suffix;
             }))
             continue;
-        valid.push_back(std::move(candidate));
+        if (valid.size() == 5)
+            valid.back() = std::move(candidate);
+        else
+            valid.push_back(std::move(candidate));
     }
     if (valid.empty() || !SetCompletionSuggestion(valid.front().suffix,
                                                   expected_revision,
@@ -2788,6 +2857,17 @@ bool TerminalControl::SetCompletionSuggestions(std::vector<CompletionSuggestion>
                                                   valid.front().reject))
         return false;
     impl_->completion_candidates = std::move(valid);
+    // 路径校验完成后补位，不把用户已选中的普通候选跳回第一项。
+    const auto retained = std::ranges::find(
+        impl_->completion_candidates, selected_suffix, &CompletionSuggestion::suffix);
+    impl_->completion_list_open = list_open;
+    if (retained != impl_->completion_candidates.end())
+        impl_->SelectCompletionCandidate(
+            static_cast<std::size_t>(retained - impl_->completion_candidates.begin()));
+    const auto popup = impl_->CompletionPopupBounds();
+    if (popup.bottom > popup.top)
+        InvalidateRect(hwnd(), &popup, FALSE);
+    impl_->ArmCompletionExpiry();
     return true;
 }
 

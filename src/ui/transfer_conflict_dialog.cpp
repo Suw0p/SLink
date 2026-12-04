@@ -4,6 +4,8 @@
 #include "ui/selector_control.hpp"
 #include "ui/win32_ui_internal.hpp"
 
+#include <algorithm>
+#include <array>
 #include <commctrl.h>
 #include <string>
 #include <utility>
@@ -59,12 +61,22 @@ public:
 
         const UINT dpi = detail::WindowDpi(owner_);
         // 冲突信息只有三行内容和一行操作项，使用紧凑尺寸，避免信息之间出现大片空白。
-        const int width = detail::ScaleForDpi(580, dpi);
-        const int height = detail::ScaleForDpi(320, dpi);
+        MONITORINFO monitor{sizeof(monitor)};
+        GetMonitorInfoW(MonitorFromWindow(owner_, MONITOR_DEFAULTTONEAREST), &monitor);
+        const int width = std::min(detail::ScaleForDpi(620, dpi),
+                                   int(monitor.rcWork.right - monitor.rcWork.left));
+        const int height = std::min(detail::ScaleForDpi(360, dpi),
+                                    int(monitor.rcWork.bottom - monitor.rcWork.top));
         RECT owner_rect{};
         GetWindowRect(owner_, &owner_rect);
-        const int x = owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2;
-        const int y = owner_rect.top + (owner_rect.bottom - owner_rect.top - height) / 2;
+        const int x =
+            std::clamp(int(owner_rect.left + (owner_rect.right - owner_rect.left - width) / 2),
+                       int(monitor.rcWork.left),
+                       int(monitor.rcWork.right) - width);
+        const int y =
+            std::clamp(int(owner_rect.top + (owner_rect.bottom - owner_rect.top - height) / 2),
+                       int(monitor.rcWork.top),
+                       int(monitor.rcWork.bottom) - height);
         window_ = CreateWindowExW(WS_EX_DLGMODALFRAME,
                                   kClassName,
                                   L"文件已存在",
@@ -81,19 +93,31 @@ public:
             return std::nullopt;
 
         detail::ApplyPopupWindowTheme(window_);
-        EnableWindow(owner_, FALSE);
+        const bool owner_enabled = owner_ && IsWindowEnabled(owner_);
+        if (owner_enabled)
+            EnableWindow(owner_, FALSE);
         ShowWindow(window_, SW_SHOW);
         UpdateWindow(window_);
 
         MSG message{};
-        while (!done_ && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        while (!done_) {
+            const int read = GetMessageW(&message, nullptr, 0, 0);
+            if (read <= 0) {
+                if (read == 0)
+                    PostQuitMessage(static_cast<int>(message.wParam));
+                break;
+            }
             if (!IsDialogMessageW(window_, &message)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
-        EnableWindow(owner_, TRUE);
-        detail::ActivateModalOwner(owner_);
+        if (window_)
+            DestroyWindow(window_);
+        if (owner_enabled) {
+            EnableWindow(owner_, TRUE);
+            detail::ActivateModalOwner(owner_);
+        }
         if (font_)
             DeleteObject(font_);
         return accepted_ ? std::optional<TransferConflictChoice>(choice_) : std::nullopt;
@@ -121,6 +145,24 @@ private:
             return DefWindowProcW(window, message, wparam, lparam);
 
         switch (message) {
+        case WM_ERASEBKGND: {
+            RECT client{};
+            GetClientRect(window, &client);
+            FillRect(reinterpret_cast<HDC>(wparam), &client, detail::PanelThemeBrush());
+            return 1;
+        }
+        case WM_PAINT:
+        case WM_PRINTCLIENT: {
+            PAINTSTRUCT paint{};
+            const auto dc =
+                message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(wparam);
+            RECT client{};
+            GetClientRect(window, &client);
+            FillRect(dc, &client, detail::PanelThemeBrush());
+            if (message == WM_PAINT)
+                EndPaint(window, &paint);
+            return 0;
+        }
         case WM_ACTIVATE:
             if (LOWORD(wparam) != WA_INACTIVE) {
                 detail::RaiseOwnedWindowGroup(window);
@@ -129,6 +171,22 @@ private:
         case WM_CREATE:
             self->CreateControls();
             return 0;
+        case WM_SIZE:
+            self->Layout();
+            return 0;
+        case WM_DPICHANGED: {
+            const auto* bounds = reinterpret_cast<RECT*>(lparam);
+            SetWindowPos(window,
+                         nullptr,
+                         bounds->left,
+                         bounds->top,
+                         bounds->right - bounds->left,
+                         bounds->bottom - bounds->top,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+            self->RefreshFont(HIWORD(wparam));
+            self->Layout();
+            return 0;
+        }
         case WM_COMMAND:
             if (LOWORD(wparam) == kApplyAllId || LOWORD(wparam) == kVerifyId) {
                 if (HIWORD(wparam) != BN_CLICKED) {
@@ -164,7 +222,9 @@ private:
         case WM_CTLCOLORBTN:
         case WM_CTLCOLORLISTBOX: {
             const HDC dc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(dc, detail::kTextColor);
+            const bool label = std::ranges::find(self->labels_, reinterpret_cast<HWND>(lparam)) !=
+                               self->labels_.end();
+            SetTextColor(dc, label ? theme::kMutedTextColor : detail::kTextColor);
             SetBkColor(dc, detail::kPanelColor);
             return reinterpret_cast<LRESULT>(detail::PanelThemeBrush());
         }
@@ -198,9 +258,9 @@ private:
 
     HWND MakePathStatic(const wchar_t* text, int x, int y, int width, int height) {
         return CreateWindowExW(0,
-                               L"STATIC",
+                               L"EDIT",
                                text,
-                               WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_PATHELLIPSIS,
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL,
                                x,
                                y,
                                width,
@@ -213,26 +273,24 @@ private:
 
     void CreateControls() {
         const UINT dpi = detail::WindowDpi(window_);
+        layout_dpi_ = dpi;
         const auto s = [dpi](int value) {
             return detail::ScaleForDpi(value, dpi);
         };
-        // 标签列和内容列使用固定起点，各信息行采用一致的紧凑节奏。
-        const int left = s(20);
-        const int content_left = s(88);
-        MakeStatic(L"目标位置已经包含同名对象，请选择本次操作：", left, s(18), s(540), s(24));
-        MakeStatic(L"名称：", left, s(54), s(60), s(24));
-        MakeStatic(name_.c_str(), content_left, s(54), s(466), s(24));
-        MakeStatic(L"目标：", left, s(88), s(60), s(28));
-        MakePathStatic(target_.c_str(), content_left, s(86), s(466), s(28));
-        MakeStatic(L"源：", left, s(126), s(60), s(28));
-        MakePathStatic(source_.c_str(), content_left, s(124), s(466), s(28));
-        MakeStatic(L"操作：", left, s(178), s(60), s(28));
+        // 系统标题已说明冲突，不再重复一条说明 tag；路径保留全文，可选择和横向回看。
+        labels_[0] = MakeStatic(L"名称", 0, 0, 0, 0);
+        labels_[1] = MakeStatic(L"目标", 0, 0, 0, 0);
+        labels_[2] = MakeStatic(L"来源", 0, 0, 0, 0);
+        labels_[3] = MakeStatic(L"处理方式", 0, 0, 0, 0);
+        name_control_ = MakePathStatic(name_.c_str(), 0, 0, 0, 0);
+        target_control_ = MakePathStatic(target_.c_str(), 0, 0, 0, 0);
+        source_control_ = MakePathStatic(source_.c_str(), 0, 0, 0, 0);
         policy_ = CreateWindowExW(0,
                                   selector::kClassName,
                                   L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                  content_left,
-                                  s(178),
+                                  s(92),
+                                  s(148),
                                   s(210),
                                   s(28),
                                   window_,
@@ -243,8 +301,8 @@ private:
             SendMessageW(policy_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
         }
         SendMessageW(policy_, CB_SETCURSEL, 0, 0);
-        apply_all_ = MakeButton(L"全部应用", kApplyAllId, 310, 178, 108, 28);
-        verify_ = MakeButton(L"SHA-256 校验", kVerifyId, 426, 178, 130, 28);
+        apply_all_ = MakeButton(L"应用到全部", kApplyAllId, 24, 198, 124, 30);
+        verify_ = MakeButton(L"SHA-256 校验", kVerifyId, 164, 198, 140, 30);
         // 主操作按钮靠右对齐，并与上方内容保持适度分隔。
         MakeButton(L"确定", IDOK, 362, 238, 90, 34);
         MakeButton(L"取消", IDCANCEL, 464, 238, 90, 34);
@@ -257,6 +315,69 @@ private:
                 return TRUE;
             },
             reinterpret_cast<LPARAM>(font_));
+        Layout();
+    }
+
+    void RefreshFont(UINT dpi) {
+        const auto replacement = detail::CreateUiFont(dpi, 10);
+        if (!replacement)
+            return;
+        EnumChildWindows(
+            window_,
+            [](HWND child, LPARAM font) -> BOOL {
+                detail::SetControlFont(child, reinterpret_cast<HFONT>(font));
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(replacement));
+        if (font_)
+            DeleteObject(font_);
+        font_ = replacement;
+        layout_dpi_ = dpi;
+    }
+
+    void Layout() {
+        if (!policy_)
+            return;
+        const auto s = [this](int value) {
+            return detail::ScaleForDpi(value,
+                                       layout_dpi_ ? layout_dpi_ : detail::WindowDpi(window_));
+        };
+        RECT rc{};
+        GetClientRect(window_, &rc);
+        const int pad = s(24), content_left = s(92);
+        const int content_width = std::max(1, int(rc.right) - content_left - pad);
+        for (std::size_t index = 0; index < 3; ++index) {
+            const int top = s(20 + int(index) * 40);
+            MoveWindow(labels_[index], pad, top, s(60), s(28), TRUE);
+        }
+        MoveWindow(name_control_, content_left, s(24), content_width, s(26), TRUE);
+        MoveWindow(target_control_, content_left, s(64), content_width, s(26), TRUE);
+        MoveWindow(source_control_, content_left, s(104), content_width, s(26), TRUE);
+        MoveWindow(labels_[3], pad, s(152), s(68), s(28), TRUE);
+        MoveWindow(policy_, content_left, s(148), std::min(s(210), content_width), s(36), TRUE);
+        const int checkbox_width = std::max(1, (int(rc.right) - pad * 2 - s(16)) / 2);
+        MoveWindow(apply_all_, pad, s(198), std::min(s(124), checkbox_width), s(30), TRUE);
+        MoveWindow(verify_,
+                   pad + std::min(s(124), checkbox_width) + s(16),
+                   s(198),
+                   std::min(s(150), checkbox_width),
+                   s(30),
+                   TRUE);
+        const int button_width = std::min(s(88), std::max(1, (int(rc.right) - pad * 2 - s(8)) / 2));
+        const int footer = rc.bottom - pad - s(36);
+        MoveWindow(GetDlgItem(window_, IDOK),
+                   rc.right - pad - button_width * 2 - s(8),
+                   footer,
+                   button_width,
+                   s(36),
+                   TRUE);
+        MoveWindow(GetDlgItem(window_, IDCANCEL),
+                   rc.right - pad - button_width,
+                   footer,
+                   button_width,
+                   s(36),
+                   TRUE);
+        InvalidateRect(window_, nullptr, FALSE);
     }
 
     HWND MakeButton(const wchar_t* text, int id, int x, int y, int width, int height) const {
@@ -301,7 +422,10 @@ private:
     HWND policy_{};
     HWND apply_all_{};
     HWND verify_{};
+    std::array<HWND, 4> labels_{};
+    HWND name_control_{}, target_control_{}, source_control_{};
     HFONT font_{};
+    UINT layout_dpi_{};
     std::wstring source_;
     std::wstring target_;
     std::wstring name_;

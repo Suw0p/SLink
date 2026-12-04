@@ -4,8 +4,8 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace SLink::terminal {
@@ -465,10 +465,17 @@ void CachedPathCompletion::StoreDirectory(
         auto snapshot = std::make_shared<Impl::Snapshot>();
         snapshot->updated = impl_->clock();
         snapshot->bytes = path->size();
-        snapshot->names.reserve((std::min)(entries.size(), kMaximumEntriesPerDirectory));
+        // 仅保存已有枚举结果的有界视图，先按确定顺序挑选，再复制明文名称。即使远端
+        // 枚举顺序变化，超过预算时也保留相同条目；8000项目录不再截断在前512项。
+        struct NameView {
+            std::string_view text;
+            bool directory{};
+        };
+        const auto order = [](const NameView& a, const NameView& b) {
+            return a.directory != b.directory ? a.directory > b.directory : a.text < b.text;
+        };
+        std::set<NameView, decltype(order)> selected(order);
         for (const auto& entry : entries) {
-            if (snapshot->names.size() >= kMaximumEntriesPerDirectory)
-                break;
             if (!SafeName(entry.name) ||
                 (entry.stat.kind != transfer::FileKind::Directory &&
                  entry.stat.kind != transfer::FileKind::Regular) ||
@@ -478,19 +485,24 @@ void CachedPathCompletion::StoreDirectory(
             const auto parent = DirectoryPath(entry.uri.path().substr(0, slash == 0 ? 1 : slash));
             if (!parent || *parent != *path || entry.uri.path().substr(slash + 1) != entry.name)
                 continue;
-            if (snapshot->bytes + entry.name.size() > kMaximumPayloadBytes)
-                break;
-            snapshot->bytes += entry.name.size();
-            snapshot->names.push_back(
-                {entry.name, entry.stat.kind == transfer::FileKind::Directory});
+            const bool is_directory = entry.stat.kind == transfer::FileKind::Directory;
+            const auto duplicate = selected.find({entry.name, !is_directory});
+            if (duplicate != selected.end()) {
+                if (!is_directory)
+                    continue;
+                selected.erase(duplicate); // 异常重复名称按既有规则优先保留目录。
+            }
+            selected.insert({entry.name, is_directory});
+            if (selected.size() > kMaximumEntries)
+                selected.erase(std::prev(selected.end()));
         }
-        std::sort(snapshot->names.begin(), snapshot->names.end(), [](const auto& a, const auto& b) {
-            return a.directory != b.directory ? a.directory > b.directory : a.text < b.text;
-        });
-        std::unordered_set<std::string> names;
-        std::erase_if(snapshot->names, [&](const auto& item) {
-            return !names.insert(item.text).second;
-        });
+        snapshot->names.reserve(selected.size());
+        for (const auto& name : selected) {
+            if (name.text.size() > kMaximumPayloadBytes - snapshot->bytes)
+                continue;
+            snapshot->bytes += name.text.size();
+            snapshot->names.push_back({std::string(name.text), name.directory});
+        }
         const auto key = IdentityKey(identity);
         std::scoped_lock lock(impl_->mutex);
         impl_->Prune(snapshot->updated);
@@ -553,7 +565,7 @@ std::vector<std::string> CachedPathCompletion::Suggest(const HistoryContext& ide
         }
         std::vector<std::string> result;
         SuggestionsWiper wipe_results{result};
-        limit = (std::min)(limit, std::size_t{5});
+        limit = (std::min)(limit, kMaximumSuggestionCandidates);
         result.reserve(limit);
         for (const auto& name : snapshot->names) {
             if ((directories_only && !name.directory) || !name.text.starts_with(name_prefix) ||
@@ -640,7 +652,7 @@ std::vector<std::string> CachedPathCompletion::Suggest(const HistoryContext& ide
         }
         std::vector<std::string> result;
         SuggestionsWiper wipe_results{result};
-        limit = (std::min)(limit, std::size_t{5});
+        limit = (std::min)(limit, kMaximumSuggestionCandidates);
         result.reserve(limit);
         for (const auto& name : snapshot->names) {
             if ((directories_only && !name.directory) || (program && name.directory) ||

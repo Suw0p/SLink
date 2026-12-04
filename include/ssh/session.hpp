@@ -146,6 +146,11 @@ public:
     [[nodiscard]] Status authenticate(const PasswordAuth& auth);
     [[nodiscard]] Status authenticate(const PrivateKeyAuth& auth);
     [[nodiscard]] Status authenticate(const AgentAuth& auth);
+    // 仅使用 Windows OpenSSH 命名管道，不探测 Pageant。管道和 SSH 鉴权共用
+    // 总截止时间；取消谓词在所属线程轮询，取消只针对本次管道 I/O。
+    [[nodiscard]] Status authenticate(const AgentAuth& auth,
+                                      std::chrono::milliseconds timeout,
+                                      OperationCancelled cancelled = {});
     [[nodiscard]] Status authenticate(const KeyboardInteractiveAuth& auth);
 
     [[nodiscard]] Result<std::unique_ptr<ShellChannel>>
@@ -236,7 +241,8 @@ public:
 
     [[nodiscard]] Result<ChannelIo> read(std::span<std::byte> output, bool stderr_stream = false);
     [[nodiscard]] Result<ChannelIo> write(std::span<const std::byte> input);
-    [[nodiscard]] Result<AsyncProgress> advance_resize_pty(std::uint32_t columns, std::uint32_t rows);
+    [[nodiscard]] Result<AsyncProgress> advance_resize_pty(std::uint32_t columns,
+                                                           std::uint32_t rows);
     [[nodiscard]] Status resize_pty(std::uint32_t columns, std::uint32_t rows);
     [[nodiscard]] Status send_eof();
     [[nodiscard]] bool eof() const;

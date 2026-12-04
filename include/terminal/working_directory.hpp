@@ -69,9 +69,10 @@ AnalyzeCompletionPathCandidate(std::string_view command,
                                const WorkingDirectorySnapshot& directory,
                                std::string_view verified_home = {},
                                bool known_path_argument = false);
-// 白名单 cat/mkdir/touch/cp/mv 识别输入与创建目标（含 -- 及明确支持的选项）；未知
-// 命令保留程序首词/显式末参数语义。最多5个目标，必须全部通过验证；超额/不支持的
-// 语法返回单个 Unsupported。泛用命令为空，不猜任意命令的裸参数。
+// 白名单 cat/mkdir/touch/cp/mv 识别输入与创建目标；grep/head/tail/less 按参数角色
+// 区分文件、搜索模式和选项值（含 -- 及明确支持的选项）。未知命令保留程序首词/
+// 显式末参数语义。最多5个目标，必须全部通过验证；超额/不支持的语法返回单个
+// Unsupported。泛用命令为空，不猜任意命令的裸参数。
 [[nodiscard]] std::vector<CompletionPathCandidate>
 AnalyzeCompletionPathTargets(std::string_view command,
                              const WorkingDirectorySnapshot& directory,

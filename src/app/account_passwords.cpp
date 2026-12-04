@@ -394,7 +394,7 @@ struct AccountPasswordDialog {
         GetClientRect(window, &rc);
         const int width = rc.right, height = rc.bottom, pad = Scale(24);
         // 为密码栏、说明及操作区预留固定高度；屏幕工作区较小时优先压缩列表。
-        const int list_bottom = std::max(Scale(58), height - Scale(154));
+        const int list_bottom = std::max(Scale(58), height - Scale(180));
         const int list_width = std::max(1, width - pad * 2);
         const int list_height = std::max(1, list_bottom - Scale(56));
         MoveWindow(list, pad, Scale(56), list_width, list_height, TRUE);
@@ -407,23 +407,28 @@ struct AccountPasswordDialog {
             ui::table::SetColumnWidths(list,
                                        std::array{name, host, user, usable - name - host - user});
         }
-        password_bounds = {pad + Scale(12),
-                           list_bottom + Scale(16),
-                           width - pad - Scale(46),
-                           list_bottom + Scale(56)};
+        password_bounds = {pad + Scale(14),
+                           list_bottom + Scale(44),
+                           width - pad - Scale(48),
+                           list_bottom + Scale(88)};
         MoveWindow(GetDlgItem(window, kReveal),
                    width - pad - Scale(36),
-                   list_bottom + Scale(18),
+                   list_bottom + Scale(48),
                    Scale(36),
                    Scale(36),
                    TRUE);
         const int footer = height - Scale(48);
-        MoveWindow(GetDlgItem(window, kCopy), pad, footer, Scale(108), Scale(32), TRUE);
+        MoveWindow(GetDlgItem(window, kCopy),
+                   width - pad - Scale(200),
+                   footer,
+                   Scale(112),
+                   Scale(34),
+                   TRUE);
         MoveWindow(GetDlgItem(window, IDCANCEL),
                    width - pad - Scale(80),
                    footer,
                    Scale(80),
-                   Scale(32),
+                   Scale(34),
                    TRUE);
         const auto* selected = Selected();
         const bool has = selected && HasPassword(*selected);
@@ -442,8 +447,12 @@ struct AccountPasswordDialog {
                      .bounds = rect(width - Scale(42), Scale(8), width - Scale(10), Scale(40)),
                      .icon = ui::detail::UiIcon::close});
         surface.Add(
+            {.role = ui::detail::UiRole::label,
+             .bounds = rect(pad, list_bottom + Scale(12), width - pad, list_bottom + Scale(36)),
+             .text = L"登录密码"});
+        surface.Add(
             {.role = ui::detail::UiRole::input_field,
-             .bounds = rect(pad, list_bottom + Scale(16), width - pad, list_bottom + Scale(56)),
+             .bounds = rect(pad, list_bottom + Scale(44), width - pad, list_bottom + Scale(88)),
              .outlined = true});
         if (!revealed) {
             std::wstring label =
@@ -461,7 +470,7 @@ struct AccountPasswordDialog {
                          .text = std::move(label)});
         }
         surface.Add({.role = ui::detail::UiRole::muted,
-                     .bounds = rect(pad, list_bottom + Scale(62), width - pad, footer - Scale(6)),
+                     .bounds = rect(pad, list_bottom + Scale(96), width - pad, footer - Scale(8)),
                      .text = status.empty()
                                  ? (profiles.empty() ? L"暂无已保存的服务器账户"
                                                      : L"离开窗口自动隐藏 · 复制内容约 30 秒后清理")
@@ -515,7 +524,7 @@ struct AccountPasswordDialog {
                                  0,
                                  0,
                                  Scale(760),
-                                 Scale(470),
+                                 Scale(520),
                                  owner,
                                  nullptr,
                                  instance,
@@ -540,7 +549,7 @@ struct AccountPasswordDialog {
             anchor = info.rcWork;
         const int width = std::min(Scale(760), int(info.rcWork.right - info.rcWork.left));
         const int height =
-            std::min(Scale(470), int(info.rcWork.bottom - info.rcWork.top - Scale(16)));
+            std::min(Scale(520), int(info.rcWork.bottom - info.rcWork.top - Scale(16)));
         const int x = center ? anchor.left + (anchor.right - anchor.left - width) / 2 : anchor.left;
         const int y = center ? anchor.top + (anchor.bottom - anchor.top - height) / 2 : anchor.top;
         SetWindowPos(window,

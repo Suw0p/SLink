@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -21,6 +22,15 @@ std::optional<PermissionDialogResult> ShowPermissionDialog(HWND owner,
 
 std::optional<std::wstring>
 ShowRenameDialog(HWND owner, std::wstring current_name, bool local_path);
+
+// 认证输入与普通操作弹窗共用主题外壳；仅返回输入，不鉴权、不保存，也不执行命令。
+// password=true 时使用系统掩码编辑框；取消轮询用于在连接/程序退出时关闭等待窗口。
+std::optional<std::wstring> ShowCredentialPrompt(HWND owner,
+                                                 std::wstring title,
+                                                 std::wstring prompt,
+                                                 bool password = true,
+                                                 std::wstring initial_value = {},
+                                                 std::function<bool()> cancelled = {});
 
 enum class UnsavedFileChoice {
     Cancel,

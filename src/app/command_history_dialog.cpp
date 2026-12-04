@@ -655,7 +655,7 @@ struct CommandHistoryDialog {
                     case 6:
                         return std::to_wstring(item.use_count);
                     default:
-                        return std::wstring(item.persistent ? L"已保存" : L"本次运行");
+                        return std::wstring(item.persistent ? L"持久" : L"本次");
                     }
                 });
                 for (int id : {kSearchHistory, kAccountFilter, kShellFilter}) {
@@ -703,13 +703,13 @@ struct CommandHistoryDialog {
                     SendMessageW(
                         selector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(server.name.c_str()));
                 SendMessageW(selector, CB_SETCURSEL, 0, 0);
-                for (auto [id, text] : std::array<std::pair<int, const wchar_t*>, 6>{
-                         {{kDeleteHistory, L"删除选中"},
-                          {kClearContext, L"清空选中分区"},
-                          {kClearHistory, L"清空全部"},
-                          {kPreviousPage, L"‹"},
-                          {kNextPage, L"›"},
-                          {IDCANCEL, L"关闭"}}}) {
+                for (auto [id, text] :
+                     std::array<std::pair<int, const wchar_t*>, 6>{{{kDeleteHistory, L"删除选中"},
+                                                                    {kClearContext, L"清空分区"},
+                                                                    {kClearHistory, L"清空全部"},
+                                                                    {kPreviousPage, L"‹"},
+                                                                    {kNextPage, L"›"},
+                                                                    {IDCANCEL, L"关闭"}}}) {
                     const auto button =
                         CreateWindowExW(0,
                                         L"BUTTON",

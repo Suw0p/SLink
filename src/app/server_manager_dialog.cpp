@@ -25,6 +25,7 @@
 #include <utility>
 #include <uxtheme.h>
 #include <vector>
+#include <windowsx.h>
 
 #pragma comment(lib, "Comctl32.lib")
 #pragma comment(lib, "Comdlg32.lib")
@@ -255,15 +256,13 @@ int Scale(int value, UINT dpi) {
     return MulDiv(value, static_cast<int>(dpi), 96);
 }
 
-// The profile editor intentionally uses a denser layout than the manager.
-// Keep this separate from DPI scaling so its physical size remains 75% of
-// the original design at every DPI.
+// 表单与其他弹窗使用同一 DPI 比例，不再把输入框间距额外缩成 75%。
 int ProfileLayoutScale(int value, UINT dpi) {
-    return MulDiv(value, static_cast<int>(dpi) * 3, 96 * 4);
+    return Scale(value, dpi);
 }
 
-HFONT CreateDialogFont(UINT dpi, bool bold = false) {
-    return CreateFontW(-Scale(14, dpi),
+HFONT CreateDialogFont(UINT dpi, bool bold = false, int size = 14) {
+    return CreateFontW(-Scale(size, dpi),
                        0,
                        0,
                        0,
@@ -291,6 +290,114 @@ void ApplyDarkControl(HWND control) {
     ui::detail::ApplySelfDrawnTheme(control);
 }
 
+// 管理类弹窗共用简洁的客户区标题栏；窗口边界/圆角仍由统一弹窗主题负责。
+std::optional<LRESULT> HandleManagerChrome(
+    HWND window, UINT message, WPARAM wparam, LPARAM lparam, HFONT heading_font, UINT dpi) {
+    RECT client{};
+    GetClientRect(window, &client);
+    const RECT close{client.right - Scale(46, dpi),
+                     Scale(8, dpi),
+                     client.right - Scale(10, dpi),
+                     Scale(44, dpi)};
+    if (message == WM_NCHITTEST) {
+        POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        ScreenToClient(window, &point);
+        if (PtInRect(&close, point))
+            return HTCLIENT;
+        if (point.y >= 0 && point.y < Scale(48, dpi))
+            return HTCAPTION;
+    } else if (message == WM_LBUTTONUP) {
+        const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        if (PtInRect(&close, point)) {
+            SendMessageW(window, WM_CLOSE, 0, 0);
+            return 0;
+        }
+    } else if (message == WM_COMMAND &&
+               (HIWORD(wparam) == EN_SETFOCUS || HIWORD(wparam) == EN_KILLFOCUS)) {
+        InvalidateRect(window, nullptr, FALSE);
+    } else if (message == WM_PAINT || message == WM_PRINTCLIENT) {
+        PAINTSTRUCT paint{};
+        const HDC dc =
+            message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(wparam);
+        FillRect(dc, &client, WindowBrush());
+        // 原生 EDIT 只负责文本和 IME，父窗口统一绘制圆角输入框，不保留系统方形边框。
+        struct Frames {
+            HWND parent;
+            HDC dc;
+            UINT dpi;
+        } frames{window, dc, dpi};
+        EnumChildWindows(
+            window,
+            [](HWND child, LPARAM value) -> BOOL {
+                wchar_t type[32]{};
+                GetClassNameW(child, type, static_cast<int>(std::size(type)));
+                if (_wcsicmp(type, L"EDIT") != 0 ||
+                    !(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE))
+                    return TRUE;
+                const auto& frame = *reinterpret_cast<const Frames*>(value);
+                RECT bounds{};
+                GetWindowRect(child, &bounds);
+                MapWindowPoints(nullptr, frame.parent, reinterpret_cast<POINT*>(&bounds), 2);
+                InflateRect(&bounds, Scale(10, frame.dpi), Scale(5, frame.dpi));
+                const auto fill = CreateSolidBrush(kPanelAltColor);
+                const auto border =
+                    CreatePen(PS_SOLID, 1, GetFocus() == child ? kAccentColor : kBorderColor);
+                const auto old_fill = SelectObject(frame.dc, fill),
+                           old_border = SelectObject(frame.dc, border);
+                const auto radius = Scale(8, frame.dpi);
+                RoundRect(
+                    frame.dc, bounds.left, bounds.top, bounds.right, bounds.bottom, radius, radius);
+                SelectObject(frame.dc, old_border);
+                SelectObject(frame.dc, old_fill);
+                DeleteObject(border);
+                DeleteObject(fill);
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&frames));
+        const auto previous = heading_font ? SelectObject(dc, heading_font) : nullptr;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kTextColor);
+        wchar_t title[128]{};
+        GetWindowTextW(window, title, static_cast<int>(std::size(title)));
+        RECT title_bounds{
+            Scale(24, dpi), Scale(8, dpi), close.left - Scale(12, dpi), Scale(48, dpi)};
+        DrawTextW(dc,
+                  title,
+                  -1,
+                  &title_bounds,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SetTextColor(dc, kMutedTextColor);
+        RECT glyph = close;
+        DrawTextW(dc, L"×", 1, &glyph, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        if (previous)
+            SelectObject(dc, previous);
+        if (message == WM_PAINT)
+            EndPaint(window, &paint);
+        return 0;
+    }
+    return {};
+}
+
+void RefreshManagerFonts(HWND window, HFONT& font, HFONT& heading_font, UINT dpi) {
+    const auto next = CreateDialogFont(dpi), heading = CreateDialogFont(dpi, true, 18);
+    if (!next || !heading) {
+        DeleteObject(next);
+        DeleteObject(heading);
+        return;
+    }
+    EnumChildWindows(
+        window,
+        [](HWND child, LPARAM value) -> BOOL {
+            SetFont(child, reinterpret_cast<HFONT>(value));
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(next));
+    DeleteObject(font);
+    DeleteObject(heading_font);
+    font = next;
+    heading_font = heading;
+}
+
 bool DrawDialogButton(const DRAWITEMSTRUCT& draw, HFONT font, bool primary) {
     if (!draw.hDC || draw.CtlType != ODT_BUTTON) {
         return false;
@@ -307,7 +414,8 @@ bool DrawDialogButton(const DRAWITEMSTRUCT& draw, HFONT font, bool primary) {
     const HPEN border = CreatePen(PS_SOLID, 1, border_color);
     const HGDIOBJ old_brush = SelectObject(draw.hDC, fill);
     const HGDIOBJ old_pen = SelectObject(draw.hDC, border);
-    RoundRect(draw.hDC, rect.left, rect.top, rect.right, rect.bottom, 8, 8);
+    const auto radius = Scale(8, WindowDpi(draw.hwndItem));
+    RoundRect(draw.hDC, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
     SelectObject(draw.hDC, old_pen);
     SelectObject(draw.hDC, old_brush);
     DeleteObject(border);
@@ -316,7 +424,7 @@ bool DrawDialogButton(const DRAWITEMSTRUCT& draw, HFONT font, bool primary) {
     wchar_t text[128]{};
     GetWindowTextW(draw.hwndItem, text, static_cast<int>(std::size(text)));
     SetBkMode(draw.hDC, TRANSPARENT);
-    SetTextColor(draw.hDC, disabled ? kMutedTextColor : kTextColor);
+    SetTextColor(draw.hDC, disabled ? kMutedTextColor : primary ? RGB(255, 255, 255) : kTextColor);
     const HGDIOBJ old_font = font ? SelectObject(draw.hDC, font) : nullptr;
     DrawTextW(draw.hDC, text, -1, &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     if (old_font) {
@@ -382,11 +490,22 @@ void CenterWindow(HWND window, HWND owner) {
     if (!owner || !GetWindowRect(owner, &owner_rect)) {
         owner_rect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
     }
-    const int width = window_rect.right - window_rect.left;
-    const int height = window_rect.bottom - window_rect.top;
-    const int left = owner_rect.left + ((owner_rect.right - owner_rect.left - width) / 2);
-    const int top = owner_rect.top + ((owner_rect.bottom - owner_rect.top - height) / 2);
-    SetWindowPos(window, HWND_TOP, left, top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromWindow(owner ? owner : window, MONITOR_DEFAULTTONEAREST),
+                         &monitor))
+        monitor.rcWork = owner_rect;
+    const int width = std::min(int(window_rect.right - window_rect.left),
+                               int(monitor.rcWork.right - monitor.rcWork.left));
+    const int height = std::min(int(window_rect.bottom - window_rect.top),
+                                int(monitor.rcWork.bottom - monitor.rcWork.top));
+    const int left =
+        std::clamp(owner_rect.left + ((owner_rect.right - owner_rect.left - width) / 2),
+                   monitor.rcWork.left,
+                   monitor.rcWork.right - width);
+    const int top = std::clamp(owner_rect.top + ((owner_rect.bottom - owner_rect.top - height) / 2),
+                               monitor.rcWork.top,
+                               monitor.rcWork.bottom - height);
+    SetWindowPos(window, HWND_TOP, left, top, width, height, SWP_NOACTIVATE);
 }
 
 void RaiseModalOwnerChain(HWND window) {
@@ -598,6 +717,7 @@ constexpr int kProfileGroupId = 3011;
 // 新建/编辑窗口的短生命周期状态。敏感输入在提交时编码进 SecureBuffer，窗口销毁前
 // 清理临时字节；组合框和按钮只负责 UI，不直接修改数据库。
 struct ProfileEditorState {
+    UINT dpi{96};
     HWND owner{};
     storage::ServerProfile initial;
     std::vector<storage::ServerGroup> groups;
@@ -609,6 +729,7 @@ struct ProfileEditorState {
     HWND initial_directory{};
     HWND group{};
     HWND authentication{};
+    std::array<HWND, 7> labels{};
     HWND credential_label{};
     HWND password{};
     HWND private_key_path{};
@@ -616,6 +737,7 @@ struct ProfileEditorState {
     HWND passphrase_label{};
     HWND passphrase{};
     HFONT font{};
+    HFONT heading_font{};
     storage::SecureBuffer selected_private_key;
     std::optional<ProfileEditResult> result;
 
@@ -627,8 +749,97 @@ struct ProfileEditorState {
             SetWindowTextW(passphrase, L"");
         }
         DeleteObject(font);
+        DeleteObject(heading_font);
     }
 };
+
+void LayoutProfileEditor(HWND window, ProfileEditorState& state) {
+    if (!state.authentication)
+        return;
+    const UINT dpi = state.dpi;
+    RECT client{};
+    GetClientRect(window, &client);
+    const int pad = Scale(24, dpi), field_left = Scale(132, dpi);
+    const int field_width = std::max(Scale(160, dpi), int(client.right) - field_left - pad);
+    const int field_height = Scale(32, dpi);
+    const auto authentication = AuthenticationFromCombo(
+        static_cast<int>(SendMessageW(state.authentication, CB_GETCURSEL, 0, 0)));
+    const int rows = authentication == storage::AuthenticationKind::PrivateKey ? 9
+                     : authentication == storage::AuthenticationKind::Password ? 8
+                                                                               : 7;
+    const int step = std::clamp(
+        (int(client.bottom) - Scale(176, dpi)) / (rows - 1), Scale(32, dpi), Scale(40, dpi));
+    const std::array fields{state.name,
+                            state.host,
+                            state.port,
+                            state.username,
+                            state.initial_directory,
+                            state.group,
+                            state.authentication};
+    for (std::size_t index = 0; index < fields.size(); ++index) {
+        const int top = Scale(64, dpi) + static_cast<int>(index) * step;
+        MoveWindow(
+            state.labels[index], pad, top + Scale(5, dpi), Scale(96, dpi), Scale(24, dpi), TRUE);
+        const bool selector = fields[index] == state.group || fields[index] == state.authentication;
+        MoveWindow(fields[index],
+                   field_left + (selector ? 0 : Scale(10, dpi)),
+                   top + (selector ? 0 : Scale(5, dpi)),
+                   field_width - (selector ? 0 : Scale(20, dpi)),
+                   selector ? field_height : Scale(22, dpi),
+                   TRUE);
+    }
+    const int credential_top = Scale(64, dpi) + 7 * step;
+    const int passphrase_top = Scale(64, dpi) + 8 * step;
+    MoveWindow(state.credential_label,
+               pad,
+               credential_top + Scale(5, dpi),
+               Scale(96, dpi),
+               Scale(24, dpi),
+               TRUE);
+    MoveWindow(state.password,
+               field_left + Scale(10, dpi),
+               credential_top + Scale(5, dpi),
+               field_width - Scale(20, dpi),
+               Scale(22, dpi),
+               TRUE);
+    MoveWindow(state.private_key_path,
+               field_left + Scale(10, dpi),
+               credential_top + Scale(5, dpi),
+               std::max(1, field_width - Scale(108, dpi)),
+               Scale(22, dpi),
+               TRUE);
+    MoveWindow(state.browse_private_key,
+               client.right - pad - Scale(80, dpi),
+               credential_top,
+               Scale(80, dpi),
+               field_height,
+               TRUE);
+    MoveWindow(state.passphrase_label,
+               pad,
+               passphrase_top + Scale(5, dpi),
+               Scale(96, dpi),
+               Scale(24, dpi),
+               TRUE);
+    MoveWindow(state.passphrase,
+               field_left + Scale(10, dpi),
+               passphrase_top + Scale(5, dpi),
+               field_width - Scale(20, dpi),
+               Scale(22, dpi),
+               TRUE);
+    MoveWindow(GetDlgItem(window, IDOK),
+               client.right - pad - Scale(176, dpi),
+               client.bottom - Scale(56, dpi),
+               Scale(84, dpi),
+               Scale(32, dpi),
+               TRUE);
+    MoveWindow(GetDlgItem(window, IDCANCEL),
+               client.right - pad - Scale(84, dpi),
+               client.bottom - Scale(56, dpi),
+               Scale(84, dpi),
+               Scale(32, dpi),
+               TRUE);
+    InvalidateRect(window, nullptr, FALSE);
+}
 
 void ShowAuthenticationFields(ProfileEditorState& state) {
     const auto authentication = AuthenticationFromCombo(
@@ -641,24 +852,24 @@ void ShowAuthenticationFields(ProfileEditorState& state) {
     ShowWindow(state.browse_private_key, private_key ? SW_SHOW : SW_HIDE);
     ShowWindow(state.passphrase_label, private_key ? SW_SHOW : SW_HIDE);
     ShowWindow(state.passphrase, private_key ? SW_SHOW : SW_HIDE);
-    const UINT dpi = WindowDpi(state.authentication);
-    if (password) {
-        MoveWindow(state.credential_label,
-                   ProfileLayoutScale(20, dpi),
-                   ProfileLayoutScale(344, dpi),
-                   ProfileLayoutScale(122, dpi),
-                   Scale(23, dpi),
-                   TRUE);
-        SetWindowTextW(state.credential_label, L"密码");
-    } else if (private_key) {
-        MoveWindow(state.credential_label,
-                   ProfileLayoutScale(20, dpi),
-                   ProfileLayoutScale(344, dpi),
-                   ProfileLayoutScale(122, dpi),
-                   Scale(23, dpi),
-                   TRUE);
-        SetWindowTextW(state.credential_label, L"私钥文件");
-    }
+    const HWND window = GetParent(state.authentication);
+    const UINT dpi = state.dpi;
+    SetWindowTextW(state.credential_label, private_key ? L"私钥文件" : L"密码");
+    // 不显示不存在的凭据行，也不留两行空洞；切换认证只调整当前弹窗的底部高度。
+    MONITORINFO monitor{sizeof(monitor)};
+    const bool have_monitor =
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+    const int desired_height = Scale(private_key ? 500 : password ? 460 : 416, dpi);
+    SetWindowPos(window,
+                 nullptr,
+                 0,
+                 0,
+                 Scale(560, dpi),
+                 have_monitor
+                     ? std::min(desired_height, int(monitor.rcWork.bottom - monitor.rcWork.top))
+                     : desired_height,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutProfileEditor(window, state);
 }
 
 void ClearProfileSecretControls(ProfileEditorState& state) {
@@ -792,7 +1003,28 @@ LRESULT CALLBACK ProfileEditorProc(HWND window, UINT message, WPARAM wparam, LPA
         return DefWindowProcW(window, message, wparam, lparam);
     }
 
+    if (const auto chrome =
+            HandleManagerChrome(window, message, wparam, lparam, state->heading_font, state->dpi))
+        return *chrome;
     switch (message) {
+    case WM_SIZE:
+        LayoutProfileEditor(window, *state);
+        return 0;
+    case WM_DPICHANGED: {
+        state->dpi = HIWORD(wparam);
+        RefreshManagerFonts(window, state->font, state->heading_font, state->dpi);
+        const auto* next = reinterpret_cast<const RECT*>(lparam);
+        if (next)
+            SetWindowPos(window,
+                         nullptr,
+                         next->left,
+                         next->top,
+                         next->right - next->left,
+                         next->bottom - next->top,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+        LayoutProfileEditor(window, *state);
+        return 0;
+    }
     case WM_ACTIVATE:
         if (LOWORD(wparam) != WA_INACTIVE) {
             RaiseModalOwnerChain(window);
@@ -800,8 +1032,10 @@ LRESULT CALLBACK ProfileEditorProc(HWND window, UINT message, WPARAM wparam, LPA
         break;
     case WM_CREATE: {
         const UINT dpi = WindowDpi(window);
+        state->dpi = dpi;
         EnableDarkWindow(window);
         state->font = CreateDialogFont(dpi);
+        state->heading_font = CreateDialogFont(dpi, true, 18);
         constexpr std::array labels{
             L"名称", L"主机", L"端口", L"用户名", L"初始目录", L"分组", L"认证方式"};
         constexpr std::array<int, labels.size()> label_y{22, 67, 112, 157, 202, 247, 292};
@@ -819,21 +1053,22 @@ LRESULT CALLBACK ProfileEditorProc(HWND window, UINT message, WPARAM wparam, LPA
                                          nullptr,
                                          nullptr);
             SetFont(label, state->font);
+            state->labels[index] = label;
         }
         const auto create_edit = [&](int id, int y, DWORD style = 0) {
-            HWND control = CreateWindowExW(0,
-                                           L"EDIT",
-                                           L"",
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
-                                               WS_BORDER | style,
-                                           ProfileLayoutScale(150, dpi),
-                                           ProfileLayoutScale(y, dpi),
-                                           ProfileLayoutScale(420, dpi),
-                                           Scale(27, dpi),
-                                           window,
-                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                           nullptr,
-                                           nullptr);
+            HWND control =
+                CreateWindowExW(0,
+                                L"EDIT",
+                                L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | style,
+                                ProfileLayoutScale(150, dpi),
+                                ProfileLayoutScale(y, dpi),
+                                ProfileLayoutScale(420, dpi),
+                                Scale(27, dpi),
+                                window,
+                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                nullptr,
+                                nullptr);
             SetFont(control, state->font);
             return control;
         };
@@ -902,7 +1137,7 @@ LRESULT CALLBACK ProfileEditorProc(HWND window, UINT message, WPARAM wparam, LPA
             CreateWindowExW(0,
                             L"EDIT",
                             L"",
-                            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY | WS_BORDER,
+                            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
                             ProfileLayoutScale(150, dpi),
                             ProfileLayoutScale(340, dpi),
                             ProfileLayoutScale(324, dpi),
@@ -1115,15 +1350,15 @@ std::optional<ProfileEditResult> ShowProfileEditor(HWND owner,
     state.groups = std::move(groups);
     state.editing = editing;
     const UINT dpi = WindowDpi(owner);
-    constexpr DWORD profile_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    constexpr DWORD profile_style = WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN;
     HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME,
                                   kProfileEditorClass,
                                   editing ? L"编辑服务器" : L"新建服务器",
                                   profile_style,
                                   0,
                                   0,
-                                  ProfileLayoutScale(610, dpi),
-                                  ProfileLayoutScale(545, dpi),
+                                  Scale(560, dpi),
+                                  Scale(460, dpi),
                                   owner,
                                   nullptr,
                                   instance,
@@ -1147,6 +1382,7 @@ constexpr int kCloseManagerId = IDCANCEL;
 // 管理器列表使用快照展示。新增、编辑和删除成功提交后重新查询仓库并通知主窗口，
 // 保证三个业务页面使用同一份服务器配置来源。
 struct ServerManagerState {
+    UINT dpi{96};
     storage::ApplicationRepository* repository{};
     storage::Vault* vault{};
     ServerProfilesChangedCallback changed_callback;
@@ -1157,14 +1393,56 @@ struct ServerManagerState {
     HWND groups_button{};
     HWND close_button{};
     HFONT font{};
+    HFONT heading_font{};
+    int columns_width{};
     std::vector<storage::ServerProfile> profiles;
     std::vector<storage::ServerGroup> groups;
     bool changed{};
 
     ~ServerManagerState() {
         DeleteObject(font);
+        DeleteObject(heading_font);
     }
 };
+
+void LayoutServerManager(HWND window, ServerManagerState& state) {
+    if (!state.list)
+        return;
+    const UINT dpi = state.dpi;
+    RECT client{};
+    GetClientRect(window, &client);
+    const int pad = Scale(24, dpi), content = std::max(1, int(client.right) - pad * 2);
+    const int table_height = std::max(1, int(client.bottom) - Scale(136, dpi));
+    MoveWindow(state.list, pad, Scale(64, dpi), content, table_height, TRUE);
+    ui::detail::SetRoundedControlRegion(state.list, content, table_height, Scale(12, dpi));
+    if (state.columns_width != content) {
+        state.columns_width = content;
+        const int usable = std::max(Scale(560, dpi), content - Scale(14, dpi));
+        const int port = Scale(64, dpi), auth = Scale(150, dpi);
+        const int flexible = usable - port - auth;
+        const int name = flexible * 26 / 100, group = flexible * 22 / 100;
+        const int host = flexible * 32 / 100;
+        ui::table::SetColumnWidths(
+            state.list, std::array{name, group, host, port, flexible - name - group - host, auth});
+    }
+    const int footer = client.bottom - Scale(56, dpi);
+    const std::array buttons{
+        state.new_button, state.edit_button, state.delete_button, state.groups_button};
+    for (std::size_t index = 0; index < buttons.size(); ++index)
+        MoveWindow(buttons[index],
+                   pad + Scale(static_cast<int>(index) * 92, dpi),
+                   footer,
+                   Scale(index == 3 ? 104 : 84, dpi),
+                   Scale(32, dpi),
+                   TRUE);
+    MoveWindow(state.close_button,
+               client.right - pad - Scale(84, dpi),
+               footer,
+               Scale(84, dpi),
+               Scale(32, dpi),
+               TRUE);
+    InvalidateRect(window, nullptr, FALSE);
+}
 
 int SelectedProfileIndex(const ServerManagerState& state) {
     return ui::table::SelectedRow(state.list);
@@ -1366,19 +1644,60 @@ constexpr int kRenameGroupId = 5004;
 constexpr int kDeleteGroupId = 5005;
 
 struct GroupManagerState {
+    UINT dpi{96};
     storage::ApplicationRepository* repository{};
     HWND list{};
     HWND name{};
+    HWND name_label{};
     HWND rename_button{};
     HWND delete_button{};
     HFONT font{};
+    HFONT heading_font{};
     std::vector<storage::ServerGroup> groups;
     bool changed{};
 
     ~GroupManagerState() {
         DeleteObject(font);
+        DeleteObject(heading_font);
     }
 };
+
+void LayoutGroupManager(HWND window, GroupManagerState& state) {
+    if (!state.list)
+        return;
+    const UINT dpi = state.dpi;
+    RECT client{};
+    GetClientRect(window, &client);
+    const int pad = Scale(24, dpi), content = std::max(1, int(client.right) - pad * 2);
+    const int table_height = std::max(1, int(client.bottom) - Scale(192, dpi));
+    MoveWindow(state.list, pad, Scale(64, dpi), content, table_height, TRUE);
+    ui::detail::SetRoundedControlRegion(state.list, content, table_height, Scale(12, dpi));
+    const int field_top = client.bottom - Scale(112, dpi);
+    MoveWindow(
+        state.name_label, pad, field_top + Scale(5, dpi), Scale(56, dpi), Scale(24, dpi), TRUE);
+    MoveWindow(state.name,
+               pad + Scale(78, dpi),
+               field_top + Scale(5, dpi),
+               std::max(1, content - Scale(88, dpi)),
+               Scale(22, dpi),
+               TRUE);
+    const int footer = client.bottom - Scale(56, dpi);
+    const std::array ids{kNewGroupId, kRenameGroupId, kDeleteGroupId};
+    for (std::size_t index = 0; index < ids.size(); ++index)
+        MoveWindow(GetDlgItem(window, ids[index]),
+                   pad + Scale(static_cast<int>(index) * 92, dpi),
+                   footer,
+                   Scale(84, dpi),
+                   Scale(32, dpi),
+                   TRUE);
+    MoveWindow(GetDlgItem(window, IDCANCEL),
+               client.right - pad - Scale(84, dpi),
+               footer,
+               Scale(84, dpi),
+               Scale(32, dpi),
+               TRUE);
+    InvalidateRect(window, nullptr, FALSE);
+}
 
 bool RefreshGroupManager(HWND window, GroupManagerState& state) {
     auto groups = state.repository->ListServerGroups();
@@ -1439,7 +1758,28 @@ LRESULT CALLBACK GroupManagerProc(HWND window, UINT message, WPARAM wparam, LPAR
     if (!state) {
         return DefWindowProcW(window, message, wparam, lparam);
     }
+    if (const auto chrome =
+            HandleManagerChrome(window, message, wparam, lparam, state->heading_font, state->dpi))
+        return *chrome;
     switch (message) {
+    case WM_SIZE:
+        LayoutGroupManager(window, *state);
+        return 0;
+    case WM_DPICHANGED: {
+        state->dpi = HIWORD(wparam);
+        RefreshManagerFonts(window, state->font, state->heading_font, state->dpi);
+        const auto* next = reinterpret_cast<const RECT*>(lparam);
+        if (next)
+            SetWindowPos(window,
+                         nullptr,
+                         next->left,
+                         next->top,
+                         next->right - next->left,
+                         next->bottom - next->top,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+        LayoutGroupManager(window, *state);
+        return 0;
+    }
     case WM_ACTIVATE:
         if (LOWORD(wparam) != WA_INACTIVE) {
             RaiseModalOwnerChain(window);
@@ -1447,10 +1787,12 @@ LRESULT CALLBACK GroupManagerProc(HWND window, UINT message, WPARAM wparam, LPAR
         break;
     case WM_CREATE: {
         const UINT dpi = WindowDpi(window);
+        state->dpi = dpi;
         EnableDarkWindow(window);
         state->font = CreateDialogFont(dpi);
+        state->heading_font = CreateDialogFont(dpi, true, 18);
         const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
-        state->list = ui::table::Create(create->hInstance, window, kGroupListId, true, WS_BORDER);
+        state->list = ui::table::Create(create->hInstance, window, kGroupListId, true, 0);
         MoveWindow(
             state->list, Scale(18, dpi), Scale(18, dpi), Scale(444, dpi), Scale(238, dpi), FALSE);
         const std::array columns{ui::table::Column{L"分组名称", Scale(438, dpi), Scale(150, dpi)}};
@@ -1472,19 +1814,18 @@ LRESULT CALLBACK GroupManagerProc(HWND window, UINT message, WPARAM wparam, LPAR
                                      nullptr,
                                      nullptr,
                                      nullptr);
-        state->name =
-            CreateWindowExW(0,
-                            L"EDIT",
-                            L"",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
-                            Scale(78, dpi),
-                            Scale(269, dpi),
-                            Scale(384, dpi),
-                            Scale(28, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kGroupNameId)),
-                            nullptr,
-                            nullptr);
+        state->name = CreateWindowExW(0,
+                                      L"EDIT",
+                                      L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                      Scale(78, dpi),
+                                      Scale(269, dpi),
+                                      Scale(384, dpi),
+                                      Scale(28, dpi),
+                                      window,
+                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kGroupNameId)),
+                                      nullptr,
+                                      nullptr);
         const auto button = [&](int id, const wchar_t* text, int x, int width) {
             HWND control = CreateWindowExW(0,
                                            L"BUTTON",
@@ -1507,12 +1848,14 @@ LRESULT CALLBACK GroupManagerProc(HWND window, UINT message, WPARAM wparam, LPAR
         state->delete_button = button(kDeleteGroupId, L"删除", 200, 82);
         button(IDCANCEL, L"关闭", 380, 82);
         SetFont(label, state->font);
+        state->name_label = label;
         SetFont(state->list, state->font);
         SetFont(state->name, state->font);
         ApplyDarkControl(state->name);
         SendMessageW(state->name, EM_SETLIMITTEXT, 256, 0);
         ui::table::ApplyTheme(state->list);
         (void)RefreshGroupManager(window, *state);
+        LayoutGroupManager(window, *state);
         SetFocus(state->name);
         return 0;
     }
@@ -1660,11 +2003,11 @@ bool ShowGroupManagerDialog(HWND owner, storage::ApplicationRepository& reposito
     HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME,
                                   kGroupManagerClass,
                                   L"管理服务器分组",
-                                  WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                                  WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
                                   0,
                                   0,
-                                  Scale(480, dpi),
-                                  Scale(400, dpi),
+                                  Scale(520, dpi),
+                                  Scale(420, dpi),
                                   owner,
                                   nullptr,
                                   instance,
@@ -1688,7 +2031,29 @@ LRESULT CALLBACK ServerManagerProc(HWND window, UINT message, WPARAM wparam, LPA
         return DefWindowProcW(window, message, wparam, lparam);
     }
 
+    if (const auto chrome =
+            HandleManagerChrome(window, message, wparam, lparam, state->heading_font, state->dpi))
+        return *chrome;
     switch (message) {
+    case WM_SIZE:
+        LayoutServerManager(window, *state);
+        return 0;
+    case WM_DPICHANGED: {
+        state->dpi = HIWORD(wparam);
+        RefreshManagerFonts(window, state->font, state->heading_font, state->dpi);
+        state->columns_width = 0;
+        const auto* next = reinterpret_cast<const RECT*>(lparam);
+        if (next)
+            SetWindowPos(window,
+                         nullptr,
+                         next->left,
+                         next->top,
+                         next->right - next->left,
+                         next->bottom - next->top,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+        LayoutServerManager(window, *state);
+        return 0;
+    }
     case WM_ACTIVATE:
         if (LOWORD(wparam) != WA_INACTIVE) {
             RaiseModalOwnerChain(window);
@@ -1696,10 +2061,12 @@ LRESULT CALLBACK ServerManagerProc(HWND window, UINT message, WPARAM wparam, LPA
         break;
     case WM_CREATE: {
         const UINT dpi = WindowDpi(window);
+        state->dpi = dpi;
         EnableDarkWindow(window);
         state->font = CreateDialogFont(dpi);
+        state->heading_font = CreateDialogFont(dpi, true, 18);
         const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
-        state->list = ui::table::Create(create->hInstance, window, kServerListId, true, WS_BORDER);
+        state->list = ui::table::Create(create->hInstance, window, kServerListId, true, 0);
         MoveWindow(
             state->list, Scale(18, dpi), Scale(18, dpi), Scale(760, dpi), Scale(382, dpi), FALSE);
         const std::array columns{
@@ -1819,6 +2186,7 @@ LRESULT CALLBACK ServerManagerProc(HWND window, UINT message, WPARAM wparam, LPA
         }
         ui::table::ApplyTheme(state->list);
         (void)RefreshProfiles(window, *state);
+        LayoutServerManager(window, *state);
         SetFocus(state->list);
         return 0;
     }
@@ -2079,11 +2447,11 @@ bool ShowServerManagerDialog(HWND owner,
     HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME,
                                   kServerManagerClass,
                                   L"服务器管理",
-                                  WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                  WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                                   0,
                                   0,
-                                  Scale(820, dpi),
-                                  Scale(500, dpi),
+                                  Scale(860, dpi),
+                                  Scale(540, dpi),
                                   owner,
                                   nullptr,
                                   instance,

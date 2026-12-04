@@ -54,6 +54,297 @@ struct SensitiveStringGuard {
 std::recursive_mutex known_hosts_mutex;
 std::atomic<std::uint64_t> known_hosts_temp_sequence{};
 
+// 显式固定会话分配器；公开 userauth_publickey 的签名回调必须把内存交给
+// libssh2 用同一分配器释放，不能依赖预编译库恰好使用相同 CRT 的隐含假设。
+void* SessionAllocate(std::size_t size, void**) {
+    return std::malloc(size);
+}
+void SessionRelease(void* value, void**) {
+    std::free(value);
+}
+void* SessionReallocate(void* value, std::size_t size, void**) {
+    return std::realloc(value, size);
+}
+
+// libssh2 的自动 Agent 后端会先探测 Pageant，并可能在 SendMessage 永久等待。
+// SLink 的认证方式明确为 Windows OpenSSH Agent，因此仅实现本地命名管道上的
+// RFC 9987 身份列表/签名消息，再由公开 userauth_publickey 完成 SSH 协商。
+// 不访问 Pageant，不使用私有库 ABI；每帧、身份数、总截止及所有未完成 I/O 均有界。
+class WindowsOpenSshAgent {
+public:
+    using Bytes = std::vector<unsigned char>;
+    explicit WindowsOpenSshAgent(std::function<bool()> ready) : ready_(std::move(ready)) {}
+    ~WindowsOpenSshAgent() {
+        if (pipe_ != INVALID_HANDLE_VALUE)
+            CloseHandle(pipe_);
+        if (event_)
+            CloseHandle(event_);
+    }
+    WindowsOpenSshAgent(const WindowsOpenSshAgent&) = delete;
+    WindowsOpenSshAgent& operator=(const WindowsOpenSshAgent&) = delete;
+
+    int connect() {
+        if (!ready_())
+            return LIBSSH2_ERROR_SOCKET_TIMEOUT;
+        DWORD length = GetEnvironmentVariableW(L"SSH_AUTH_SOCK", nullptr, 0);
+        std::wstring path = L"\\\\.\\pipe\\openssh-ssh-agent";
+        if (length) {
+            if (length > 32767)
+                return LIBSSH2_ERROR_INVAL;
+            path.resize(length);
+            const auto actual = GetEnvironmentVariableW(L"SSH_AUTH_SOCK", path.data(), length);
+            if (!actual || actual >= length)
+                return LIBSSH2_ERROR_INVAL;
+            path.resize(actual);
+        }
+        // 限定本机 NPFS，避免 UNC 网络/磁盘设备的 CreateFile 绕过有界异步等待。
+        if (path.size() <= 9 || _wcsnicmp(path.c_str(), L"\\\\.\\pipe\\", 9) != 0)
+            return LIBSSH2_ERROR_INVAL;
+        const std::wstring_view name(path.data() + 9, path.size() - 9);
+        if (name.find_first_of(L"\\/") != std::wstring_view::npos || name == L"." || name == L"..")
+            return LIBSSH2_ERROR_INVAL;
+        event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event_)
+            return LIBSSH2_ERROR_ALLOC;
+        while (ready_()) {
+            pipe_ =
+                CreateFileW(path.c_str(),
+                            GENERIC_READ | GENERIC_WRITE,
+                            0,
+                            nullptr,
+                            OPEN_EXISTING,
+                            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                            nullptr);
+            if (pipe_ != INVALID_HANDLE_VALUE)
+                return 0;
+            if (GetLastError() != ERROR_PIPE_BUSY)
+                return LIBSSH2_ERROR_AGENT_PROTOCOL;
+            // 没有管道实例时只等待一个短片段，不能使用库内固定1秒的同步等待。
+            (void)WaitNamedPipeW(path.c_str(), 20);
+        }
+        return LIBSSH2_ERROR_SOCKET_TIMEOUT;
+    }
+
+    int identities(std::vector<Bytes>& keys) {
+        const std::array<unsigned char, 1> request{11}; // SSH_AGENTC_REQUEST_IDENTITIES
+        Bytes reply;
+        if (const int result = Transact(request, reply); result != 0)
+            return result;
+        Reader reader{reply};
+        std::uint32_t count{};
+        if (!reader.byte(12) || !reader.number(count) || count > 1024)
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        keys.reserve(count);
+        while (count--) {
+            std::span<const unsigned char> key, comment;
+            if (!reader.string(key) || key.empty() || !reader.string(comment))
+                return LIBSSH2_ERROR_AGENT_PROTOCOL;
+            keys.emplace_back(key.begin(), key.end());
+        }
+        return reader.remaining.empty() ? 0 : LIBSSH2_ERROR_AGENT_PROTOCOL;
+    }
+
+    struct SignContext {
+        WindowsOpenSshAgent& agent;
+        std::span<const unsigned char> key;
+        int error{};
+    };
+    static int Sign(LIBSSH2_SESSION*,
+                    unsigned char** signature,
+                    std::size_t* signature_size,
+                    const unsigned char* data,
+                    std::size_t size,
+                    void** abstract) noexcept {
+        if (!abstract || !*abstract || !signature || !signature_size || (!data && size))
+            return LIBSSH2_ERROR_INVAL;
+        auto& context = *static_cast<SignContext*>(*abstract);
+        *signature = nullptr;
+        *signature_size = 0;
+        try {
+            Bytes value;
+            context.error = context.agent.SignData(context.key, {data, size}, value);
+            if (context.error)
+                return context.error;
+            auto* memory = static_cast<unsigned char*>(SessionAllocate(value.size(), nullptr));
+            if (!memory)
+                return context.error = LIBSSH2_ERROR_ALLOC;
+            std::memcpy(memory, value.data(), value.size());
+            *signature = memory;
+            *signature_size = value.size();
+            return 0;
+        } catch (const std::bad_alloc&) {
+            return context.error = LIBSSH2_ERROR_ALLOC;
+        } catch (...) {
+            return context.error = LIBSSH2_ERROR_AGENT_PROTOCOL;
+        }
+    }
+
+private:
+    static constexpr std::size_t maximum_message = 256 * 1024;
+    struct Reader {
+        std::span<const unsigned char> remaining;
+        bool byte(unsigned char expected) {
+            if (remaining.empty() || remaining.front() != expected)
+                return false;
+            remaining = remaining.subspan(1);
+            return true;
+        }
+        bool number(std::uint32_t& result) {
+            if (remaining.size() < 4)
+                return false;
+            result = (static_cast<std::uint32_t>(remaining[0]) << 24) |
+                     (static_cast<std::uint32_t>(remaining[1]) << 16) |
+                     (static_cast<std::uint32_t>(remaining[2]) << 8) | remaining[3];
+            remaining = remaining.subspan(4);
+            return true;
+        }
+        bool string(std::span<const unsigned char>& result) {
+            std::uint32_t size{};
+            if (!number(size) || size > remaining.size())
+                return false;
+            result = remaining.first(size);
+            remaining = remaining.subspan(size);
+            return true;
+        }
+    };
+    static std::string_view Text(std::span<const unsigned char> bytes) {
+        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    }
+    static void Number(Bytes& bytes, std::uint32_t value) {
+        for (int shift = 24; shift >= 0; shift -= 8)
+            bytes.push_back(static_cast<unsigned char>(value >> shift));
+    }
+    static void String(Bytes& bytes, std::span<const unsigned char> value) {
+        Number(bytes, static_cast<std::uint32_t>(value.size()));
+        bytes.insert(bytes.end(), value.begin(), value.end());
+    }
+    int Transfer(bool write, std::span<unsigned char> bytes) {
+        while (!bytes.empty()) {
+            if (!ready_())
+                return LIBSSH2_ERROR_SOCKET_TIMEOUT;
+            ResetEvent(event_);
+            OVERLAPPED pending{};
+            pending.hEvent = event_;
+            DWORD count{};
+            const auto requested = static_cast<DWORD>(bytes.size());
+            const BOOL complete = write
+                                      ? WriteFile(pipe_, bytes.data(), requested, &count, &pending)
+                                      : ReadFile(pipe_, bytes.data(), requested, &count, &pending);
+            if (!complete) {
+                if (GetLastError() != ERROR_IO_PENDING)
+                    return LIBSSH2_ERROR_AGENT_PROTOCOL;
+                bool interrupted{};
+                for (;;) {
+                    if (!ready_()) {
+                        interrupted = true;
+                        break;
+                    }
+                    const DWORD wait = WaitForSingleObject(event_, 20);
+                    if (wait == WAIT_OBJECT_0)
+                        break;
+                    if (wait != WAIT_TIMEOUT) {
+                        interrupted = true;
+                        break;
+                    }
+                }
+                if (interrupted) {
+                    (void)CancelIoEx(pipe_, &pending);
+                    // 只针对本地 NPFS 的本次 OVERLAPPED 取消；回收前必须等内核
+                    // 完成，不能把栈上 pending 或 bytes 提前释放。无需 Agent 回包。
+                    (void)GetOverlappedResult(pipe_, &pending, &count, TRUE);
+                    return LIBSSH2_ERROR_SOCKET_TIMEOUT;
+                }
+                if (!GetOverlappedResult(pipe_, &pending, &count, FALSE))
+                    return LIBSSH2_ERROR_AGENT_PROTOCOL;
+            }
+            if (!count || count > bytes.size())
+                return LIBSSH2_ERROR_AGENT_PROTOCOL;
+            bytes = bytes.subspan(count);
+        }
+        return 0;
+    }
+    int Transact(std::span<const unsigned char> request, Bytes& response) {
+        if (request.empty() || request.size() > maximum_message)
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        Bytes frame;
+        frame.reserve(request.size() + 4);
+        Number(frame, static_cast<std::uint32_t>(request.size()));
+        frame.insert(frame.end(), request.begin(), request.end());
+        if (const int result = Transfer(true, frame); result != 0)
+            return result;
+        std::array<unsigned char, 4> header{};
+        if (const int result = Transfer(false, header); result != 0)
+            return result;
+        Reader reader{header};
+        std::uint32_t size{};
+        if (!reader.number(size) || !size || size > maximum_message)
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        response.resize(size);
+        return Transfer(false, response);
+    }
+    int SignData(std::span<const unsigned char> key,
+                 std::span<const unsigned char> data,
+                 Bytes& signature) {
+        if (key.size() > maximum_message || data.size() > maximum_message ||
+            key.size() + data.size() > maximum_message - 13)
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        // RFC4252 规定签名内容包含完整 userauth 请求。由公开内容读取协商算法，
+        // 无需访问 libssh2 session->userauth_pblc_method 等不稳定私有字段。
+        Reader payload{data};
+        std::span<const unsigned char> session_id, user, service, method, algorithm, public_key;
+        if (!payload.string(session_id) || !payload.byte(50) || !payload.string(user) ||
+            !payload.string(service) || Text(service) != "ssh-connection" ||
+            !payload.string(method) || Text(method) != "publickey" || !payload.byte(1) ||
+            !payload.string(algorithm) || !payload.string(public_key) ||
+            !payload.remaining.empty() ||
+            !std::equal(public_key.begin(), public_key.end(), key.begin(), key.end()))
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        auto expected = std::string(Text(algorithm));
+        constexpr std::string_view certificate_suffix = "-cert-v01@openssh.com";
+        if (expected.ends_with(certificate_suffix)) {
+            expected.resize(expected.size() - certificate_suffix.size());
+            if (expected.starts_with("sk-"))
+                expected += "@openssh.com";
+        }
+        const std::uint32_t flags = expected == "rsa-sha2-512"   ? 4U
+                                    : expected == "rsa-sha2-256" ? 2U
+                                                                 : 0U;
+        Bytes request{13}, response; // SSH_AGENTC_SIGN_REQUEST
+        String(request, key);
+        String(request, data);
+        Number(request, flags);
+        if (const int result = Transact(request, response); result != 0)
+            return result;
+        if (response.size() == 1 && response.front() == 5)
+            return LIBSSH2_ERROR_AUTHENTICATION_FAILED;
+        Reader reply{response};
+        std::span<const unsigned char> blob, signed_algorithm, value;
+        if (!reply.byte(14) || !reply.string(blob) || !reply.remaining.empty())
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        Reader encoded{blob};
+        if (!encoded.string(signed_algorithm))
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        if (Text(signed_algorithm) != expected)
+            return LIBSSH2_ERROR_ALGO_UNSUPPORTED;
+        const auto encoded_signature = encoded.remaining;
+        if (!encoded.string(value) || value.empty())
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        if (expected.starts_with("sk-")) {
+            // FIDO 签名还包含 flags/counter，libssh2 的 SK 路径负责外层封装。
+            if (encoded.remaining.size() != 5)
+                return LIBSSH2_ERROR_AGENT_PROTOCOL;
+            signature.assign(encoded_signature.begin(), encoded_signature.end());
+        } else {
+            if (!encoded.remaining.empty())
+                return LIBSSH2_ERROR_AGENT_PROTOCOL;
+            signature.assign(value.begin(), value.end());
+        }
+        return 0;
+    }
+    std::function<bool()> ready_;
+    HANDLE pipe_{INVALID_HANDLE_VALUE}, event_{};
+};
+
 std::wstring widen_ascii(std::string_view text) {
     return std::wstring(text.begin(), text.end());
 }
@@ -261,6 +552,9 @@ Status SshSession::authenticate(const PrivateKeyAuth&) {
 Status SshSession::authenticate(const AgentAuth&) {
     return unsupported_status();
 }
+Status SshSession::authenticate(const AgentAuth&, std::chrono::milliseconds, OperationCancelled) {
+    return unsupported_status();
+}
 Status SshSession::authenticate(const KeyboardInteractiveAuth&) {
     return unsupported_status();
 }
@@ -419,7 +713,7 @@ public:
          SocketWaitCallback socket_wait)
         : socket(socket_value), owns_socket(owns), config(std::move(session_config)),
           wait(std::move(socket_wait)), owner(std::this_thread::get_id()) {
-        session = libssh2_session_init_ex(nullptr, nullptr, nullptr, this);
+        session = libssh2_session_init_ex(SessionAllocate, SessionRelease, SessionReallocate, this);
         if (session != nullptr)
             libssh2_session_set_blocking(session, 0);
         if (!wait) {
@@ -774,6 +1068,7 @@ public:
         Impl& owner;
         std::chrono::steady_clock::time_point deadline;
         OperationCancelled cancelled;
+        std::chrono::milliseconds wait_quantum{};
         bool interrupted{};
         bool was_cancelled{};
 
@@ -806,16 +1101,27 @@ public:
                 directions = owner.directions();
             if (directions == WaitDirection::none)
                 directions = WaitDirection::read;
-            const auto remaining = std::max(std::chrono::milliseconds(1),
-                                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                deadline - std::chrono::steady_clock::now()));
-            bool signaled{};
-            try {
-                signaled = owner.wait(directions, remaining);
-            } catch (...) {
-                // 等待器属于外部 Reactor 边界；异常不能越过 Result 接口并跳过通道收尾。
-            }
-            if (!signaled) {
+            for (;;) {
+                const auto remaining =
+                    std::max(std::chrono::milliseconds(1),
+                             std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 deadline - std::chrono::steady_clock::now()));
+                const auto timeout = wait_quantum > std::chrono::milliseconds::zero()
+                                         ? std::min(remaining, wait_quantum)
+                                         : remaining;
+                bool signaled{}, wait_failed{};
+                try {
+                    signaled = owner.wait(directions, timeout);
+                } catch (...) {
+                    // 等待器属于外部 Reactor 边界；异常不能越过 Result 接口并跳过通道收尾。
+                    wait_failed = true;
+                }
+                if (signaled)
+                    return ready();
+                // Agent 认证也可能在 SSH socket 等待签名鉴权结果。独立的短轮询
+                // 防止没有任务取消感知的 select 等待器一直阻塞到总截止时间。
+                if (!wait_failed && timeout < remaining && ready())
+                    continue;
                 interrupted = true;
                 if (cancelled) {
                     try {
@@ -826,7 +1132,6 @@ public:
                 }
                 return false;
             }
-            return ready();
         }
         int retry(const std::function<int()>& call) {
             for (;;) {
@@ -1346,6 +1651,12 @@ Status SshSession::authenticate(const PrivateKeyAuth& auth) {
 }
 
 Status SshSession::authenticate(const AgentAuth& auth) {
+    return authenticate(auth, impl_->config.io_timeout, {});
+}
+
+Status SshSession::authenticate(const AgentAuth& auth,
+                                std::chrono::milliseconds timeout,
+                                OperationCancelled cancelled) {
     if (const auto owner = impl_->require_owner(); !owner)
         return owner;
     if (!impl_->handshake_done) {
@@ -1358,49 +1669,62 @@ Status SshSession::authenticate(const AgentAuth& auth) {
     if (auth.username.empty()) {
         return {ErrorCode::invalid_argument, L"Authentication username is required."};
     }
-    auto* agent = libssh2_agent_init(impl_->session);
-    if (agent == nullptr) {
-        return {ErrorCode::unsupported,
-                L"OpenSSH agent support is unavailable in this libssh2 build."};
-    }
-    struct Guard {
-        LIBSSH2_AGENT* value;
-        ~Guard() {
-            libssh2_agent_disconnect(value);
-            libssh2_agent_free(value);
+    if (timeout <= std::chrono::milliseconds::zero() || timeout > std::chrono::minutes(5))
+        return {ErrorCode::invalid_argument, L"Invalid Agent authentication timeout."};
+    Impl::BoundedOperation operation(*impl_, timeout, std::move(cancelled));
+    operation.wait_quantum = std::chrono::milliseconds(25);
+    const auto failure = [&](std::string_view name, int result) {
+        (void)operation.ready();
+        if (operation.interrupted) {
+            impl_->abort_transport();
+            return Status{operation.was_cancelled ? ErrorCode::cancelled : ErrorCode::network_error,
+                          operation.was_cancelled ? L"Agent authentication was cancelled."
+                                                  : L"Agent authentication exceeded its deadline."};
         }
-    } guard{agent};
-    auto result = impl_->retry([&] {
-        return libssh2_agent_connect(agent);
+        if (result == LIBSSH2_ERROR_AGENT_PROTOCOL)
+            return Status{ErrorCode::protocol_error,
+                          L"Windows OpenSSH Agent returned invalid data or closed its pipe."};
+        return operation.failure(name, result);
+    };
+    if (!operation.ready())
+        return failure("Agent connection", LIBSSH2_ERROR_SOCKET_TIMEOUT);
+    WindowsOpenSshAgent agent([&] {
+        return operation.ready();
     });
-    if (result != 0)
-        return impl_->result_status("Agent connection", result);
-    result = impl_->retry([&] {
-        return libssh2_agent_list_identities(agent);
-    });
-    if (result != 0)
-        return impl_->result_status("Agent identity listing", result);
-    struct libssh2_agent_publickey* previous = nullptr;
-    for (;;) {
-        struct libssh2_agent_publickey* identity = nullptr;
-        result = impl_->retry([&] {
-            return libssh2_agent_get_identity(agent, &identity, previous);
+    auto result = agent.connect();
+    if (result != 0 || !operation.ready())
+        return failure("Agent connection", result);
+    std::vector<WindowsOpenSshAgent::Bytes> keys;
+    result = agent.identities(keys);
+    if (result != 0 || !operation.ready())
+        return failure("Agent identity listing", result);
+    for (const auto& key : keys) {
+        WindowsOpenSshAgent::SignContext context{agent, key};
+        void* abstract = &context;
+        result = operation.retry([&] {
+            // RSA 签名算法回退可能经历 EAGAIN，随后服务器直接拒绝而不再次签名。
+            // 旧回调错误不能泄漏到这次调用，误阻止枚举剩余身份。
+            context.error = 0;
+            return libssh2_userauth_publickey(impl_->session,
+                                              auth.username.c_str(),
+                                              key.data(),
+                                              key.size(),
+                                              WindowsOpenSshAgent::Sign,
+                                              &abstract);
         });
-        if (result == 1)
-            break;
-        if (result < 0)
-            return impl_->result_status("Agent identity lookup", result);
-        result = impl_->retry([&] {
-            return libssh2_agent_userauth(agent, auth.username.c_str(), identity);
-        });
+        if (!operation.ready())
+            return failure("Agent authentication", result);
         if (result == 0) {
             impl_->authenticated = true;
             return Status::ok();
         }
-        if (result != LIBSSH2_ERROR_AUTHENTICATION_FAILED) {
-            return impl_->result_status("Agent authentication", result);
+        if (result == LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED && context.error &&
+            context.error != LIBSSH2_ERROR_AUTHENTICATION_FAILED)
+            return failure("Agent signing", context.error);
+        if (result != LIBSSH2_ERROR_AUTHENTICATION_FAILED &&
+            result != LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED) {
+            return failure("Agent authentication", result);
         }
-        previous = identity;
     }
     return {ErrorCode::authentication_failed,
             L"No OpenSSH agent identity authenticated successfully."};

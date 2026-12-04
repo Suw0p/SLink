@@ -29,8 +29,9 @@ public:
     static constexpr std::size_t kMaximumSessions = 128;
     static constexpr std::size_t kMaximumDirectories = 128;
     static constexpr std::size_t kMaximumEntries = 8192;
-    static constexpr std::size_t kMaximumEntriesPerDirectory = 512;
     static constexpr std::size_t kMaximumPayloadBytes = 2 * 1024 * 1024;
+    // 页面仍只展示5条；调用方可先取得有界候选池，再过滤失效项并补足可见建议。
+    static constexpr std::size_t kMaximumSuggestionCandidates = 32;
     static constexpr auto kLifetime = std::chrono::minutes(5);
 
     explicit CachedPathCompletion(Clock clock = {});
@@ -46,6 +47,7 @@ public:
     void EndSession(const HistoryContext& identity, std::uint64_t generation) noexcept;
     void InvalidateServer(std::string_view server_id) noexcept;
     void Clear() noexcept;
+    // 单目录可借用全局项数/载荷预算；新快照优先，必要时淘汰旧目录，不固定截断前512项。
     void StoreDirectory(const HistoryContext& identity,
                         std::uint64_t generation,
                         const transfer::FileUri& directory,
@@ -54,6 +56,7 @@ public:
     // 返回完整 UTF-8 命令，不执行。只支持未引用的绝对路径和 ~/；后者以 SFTP 初始
     // home 为依据，无法跟随 Shell 后续修改 HOME。没有可靠终端 cwd，
     // 因此绝不把文件页当前目录用于相对路径。复杂语法、未缓存/过期目录直接无候选。
+    // limit 默认5，上限 kMaximumSuggestionCandidates；不表示最终界面的可见数量。
     [[nodiscard]] std::vector<std::string> Suggest(const HistoryContext& identity,
                                                    std::string_view prefix,
                                                    std::size_t limit = 5) const noexcept;

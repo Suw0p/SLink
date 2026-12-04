@@ -27,6 +27,7 @@
 #include "transfer/transfer.hpp"
 #include "ui/background_executor.hpp"
 #include "ui/editor_page.hpp"
+#include "ui/file_operation_dialogs.hpp"
 #include "ui/local_shortcut.hpp"
 #include "ui/main_window.hpp"
 #include "ui/port_forward_page.hpp"
@@ -235,260 +236,6 @@ std::string WideToUtf8(std::wstring_view input) {
     return result;
 }
 
-class SecurePrompt final {
-public:
-    static std::optional<std::wstring> Show(HWND owner,
-                                            std::wstring title,
-                                            std::wstring prompt,
-                                            bool password = true,
-                                            std::wstring initial_value = {},
-                                            std::function<bool()> cancelled = {}) {
-        SecurePrompt dialog(
-            owner, std::move(title), std::move(prompt), password, std::move(initial_value));
-        dialog.cancelled_ = std::move(cancelled);
-        return dialog.Run();
-    }
-
-private:
-    static constexpr wchar_t kClassName[] = L"SLink.SecureCredentialPrompt";
-
-    SecurePrompt(HWND owner,
-                 std::wstring title,
-                 std::wstring prompt,
-                 bool password,
-                 std::wstring initial_value)
-        : owner_(owner), title_(std::move(title)), prompt_(std::move(prompt)),
-          initial_value_(std::move(initial_value)), password_(password) {}
-
-    ~SecurePrompt() {
-        if (!value_.empty()) {
-            SecureZeroMemory(value_.data(), value_.size() * sizeof(wchar_t));
-        }
-    }
-
-    static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-        auto* self = reinterpret_cast<SecurePrompt*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-        if (message == WM_NCCREATE) {
-            const auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
-            self = static_cast<SecurePrompt*>(create->lpCreateParams);
-            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-            self->window_ = window;
-        }
-        if (!self) {
-            return DefWindowProcW(window, message, wparam, lparam);
-        }
-        switch (message) {
-        case WM_TIMER:
-            if (self->cancelled_ && self->cancelled_())
-                self->Cancel();
-            return 0;
-        case WM_DRAWITEM: {
-            const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
-            if (draw && ui::detail::DrawSelfDrawnButton(*draw, draw->CtlID == IDOK)) {
-                return TRUE;
-            }
-            break;
-        }
-        case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLORBTN: {
-            const HDC dc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(dc, ui::theme::kTextColor);
-            SetBkMode(dc, TRANSPARENT);
-            return reinterpret_cast<LRESULT>(ui::detail::WindowThemeBrush());
-        }
-        case WM_CTLCOLOREDIT: {
-            const HDC dc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(dc, ui::theme::kTextColor);
-            SetBkColor(dc, ui::theme::kPanelAltColor);
-            return reinterpret_cast<LRESULT>(ui::detail::PanelAltThemeBrush());
-        }
-        case WM_ERASEBKGND: {
-            RECT rect{};
-            GetClientRect(window, &rect);
-            FillRect(reinterpret_cast<HDC>(wparam), &rect, ui::detail::WindowThemeBrush());
-            return 1;
-        }
-        case WM_COMMAND:
-            if (LOWORD(wparam) == IDOK) {
-                self->Accept();
-                return 0;
-            }
-            if (LOWORD(wparam) == IDCANCEL) {
-                self->Cancel();
-                return 0;
-            }
-            break;
-        case WM_CLOSE:
-            self->Cancel();
-            return 0;
-        case WM_DESTROY:
-            self->done_ = true;
-            self->window_ = nullptr;
-            return 0;
-        default:
-            break;
-        }
-        return DefWindowProcW(window, message, wparam, lparam);
-    }
-
-    bool RegisterClass(HINSTANCE instance) const {
-        WNDCLASSEXW wc{sizeof(wc)};
-        wc.lpfnWndProc = &WindowProc;
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = ui::detail::WindowThemeBrush();
-        wc.lpszClassName = kClassName;
-        const ATOM atom = RegisterClassExW(&wc);
-        return atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
-    }
-
-    void Accept() {
-        const int length = std::clamp(GetWindowTextLengthW(edit_), 0, 16 * 1024);
-        value_.assign(static_cast<std::size_t>(length) + 1, L'\0');
-        const int copied = GetWindowTextW(edit_, value_.data(), length + 1);
-        value_.resize(static_cast<std::size_t>(std::max(0, copied)));
-        accepted_ = true;
-        SetWindowTextW(edit_, L"");
-        DestroyWindow(window_);
-    }
-
-    void Cancel() {
-        accepted_ = false;
-        SetWindowTextW(edit_, L"");
-        DestroyWindow(window_);
-    }
-
-    std::optional<std::wstring> Run() {
-        if (cancelled_ && cancelled_())
-            return std::nullopt;
-        const HINSTANCE instance = GetModuleHandleW(nullptr);
-        if (!RegisterClass(instance)) {
-            return std::nullopt;
-        }
-        constexpr int width = 440;
-        constexpr int height = 184;
-        RECT owner_rect{};
-        GetWindowRect(owner_, &owner_rect);
-        const int x = owner_rect.left + ((owner_rect.right - owner_rect.left) - width) / 2;
-        const int y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - height) / 2;
-        window_ = CreateWindowExW(WS_EX_DLGMODALFRAME,
-                                  kClassName,
-                                  title_.c_str(),
-                                  WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                                  x,
-                                  y,
-                                  width,
-                                  height,
-                                  owner_,
-                                  nullptr,
-                                  instance,
-                                  this);
-        if (!window_) {
-            return std::nullopt;
-        }
-        ui::detail::ApplyPopupWindowTheme(window_);
-        HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        HWND label = CreateWindowExW(0,
-                                     L"STATIC",
-                                     prompt_.c_str(),
-                                     WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                     20,
-                                     18,
-                                     392,
-                                     38,
-                                     window_,
-                                     nullptr,
-                                     instance,
-                                     nullptr);
-        edit_ = CreateWindowExW(WS_EX_CLIENTEDGE,
-                                L"EDIT",
-                                initial_value_.c_str(),
-                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
-                                    (password_ ? ES_PASSWORD : 0),
-                                20,
-                                60,
-                                392,
-                                26,
-                                window_,
-                                nullptr,
-                                instance,
-                                nullptr);
-        SendMessageW(edit_, EM_SETLIMITTEXT, 16 * 1024, 0);
-        HWND ok = CreateWindowExW(0,
-                                  L"BUTTON",
-                                  L"确定",
-                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                  246,
-                                  104,
-                                  78,
-                                  28,
-                                  window_,
-                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
-                                  instance,
-                                  nullptr);
-        HWND cancel = CreateWindowExW(0,
-                                      L"BUTTON",
-                                      L"取消",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                      334,
-                                      104,
-                                      78,
-                                      28,
-                                      window_,
-                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
-                                      instance,
-                                      nullptr);
-        for (HWND control : {label, edit_, ok, cancel}) {
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-            ui::detail::ApplySelfDrawnTheme(control);
-        }
-        SendMessageW(window_, DM_SETDEFID, IDOK, 0);
-
-        EnableWindow(owner_, FALSE);
-        ShowWindow(window_, SW_SHOW);
-        UpdateWindow(window_);
-        SetFocus(edit_);
-        if (cancelled_)
-            SetTimer(window_, 1, 50, nullptr);
-        MSG message{};
-        while (!done_) {
-            const BOOL result = GetMessageW(&message, nullptr, 0, 0);
-            if (result <= 0) {
-                if (result == 0) {
-                    PostQuitMessage(static_cast<int>(message.wParam));
-                }
-                break;
-            }
-            if (!IsDialogMessageW(window_, &message)) {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
-        EnableWindow(owner_, TRUE);
-        if (window_ && IsWindow(window_))
-            DestroyWindow(window_);
-        SetForegroundWindow(owner_);
-        if (!accepted_) {
-            if (!value_.empty()) {
-                SecureZeroMemory(value_.data(), value_.size() * sizeof(wchar_t));
-            }
-            return std::nullopt;
-        }
-        return std::move(value_);
-    }
-
-    HWND owner_{};
-    HWND window_{};
-    HWND edit_{};
-    std::wstring title_;
-    std::wstring prompt_;
-    std::wstring initial_value_;
-    std::wstring value_;
-    bool password_{true};
-    bool accepted_{};
-    std::function<bool()> cancelled_;
-    bool done_{};
-};
 
 class ComApartment final {
 public:
@@ -926,7 +673,7 @@ struct Application::Impl {
                             }
                             description += Utf8ToWide(prompt.text);
                             auto value =
-                                SecurePrompt::Show(owner,
+                                ui::ShowCredentialPrompt(owner,
                                                    title,
                                                    std::move(description),
                                                    !prompt.echo,
@@ -1026,7 +773,7 @@ struct Application::Impl {
         if (!allow_interaction)
             return Status{ErrorCode::authentication_failed, L"后台补全没有可用的已保存凭据。"};
 
-        auto password = SecurePrompt::Show(
+        auto password = ui::ShowCredentialPrompt(
             main_window->hwnd(),
             L"连接 " + Utf8ToWide(profile.name),
             L"请输入 " + Utf8ToWide(profile.username) + L"@" + Utf8ToWide(profile.host) +
@@ -2858,7 +2605,7 @@ int Application::Run(HINSTANCE instance, int show_command) {
             if (!application_state->main_window || !current.is_sftp()) {
                 return std::nullopt;
             }
-            auto value = SecurePrompt::Show(application_state->main_window->hwnd(),
+            auto value = ui::ShowCredentialPrompt(application_state->main_window->hwnd(),
                                             L"远程另存为",
                                             L"请输入同一服务器上的完整远程路径：",
                                             false,

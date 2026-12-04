@@ -3,6 +3,7 @@
 #include "storage/storage_status.h"
 #include "storage/vault.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -72,6 +73,9 @@ public:
     using PageCallback = std::function<void(storage::StorageResult<CommandHistoryPage>)>;
     using KeyPersistence =
         std::function<storage::StorageStatus(std::string, std::span<const std::byte>)>;
+    // 调用方按标签持有并取消自己的请求；令牌仅从 false 改为 true、不复用，
+    // 请求之间互相独立，不影响管理查询或采集队列。
+    using SuggestionCancellation = std::shared_ptr<const std::atomic_bool>;
     static constexpr std::string_view kVaultKeyName = "terminal-history-v1";
     static constexpr std::size_t kMaximumCommandBytes = 8 * 1024;
     static constexpr std::size_t kMaximumContextItems = 2000;
@@ -98,16 +102,19 @@ public:
     Record(HistoryContext context, std::string cwd, std::string command, StatusCallback done = {});
     // 建议按同目录、已有执行计数的有界频率桶、最近使用排序；仅查询/接受建议不增加计数。
     // 旧库中的基础浏览/导航命令也不推荐，但不自动删除记录或影响目录跟踪。
+    // 已接收的取消请求仍回调一次失败；排队和逐行扫描均检查令牌，不仅丢弃 UI 结果。
     bool Suggest(HistoryContext context,
                  std::string cwd,
                  std::string prefix,
                  ItemsCallback done,
-                 std::size_t limit = 1);
+                 std::size_t limit = 1,
+                 SuggestionCancellation cancellation = {});
     bool Suggest(HistorySuggestionScope scope,
                  std::string cwd,
                  std::string prefix,
                  ItemsCallback done,
-                 std::size_t limit = 1);
+                 std::size_t limit = 1,
+                 SuggestionCancellation cancellation = {});
     bool List(std::optional<HistoryContext> context,
               std::string search,
               ItemsCallback done,
@@ -143,7 +150,8 @@ private:
                          const std::string& cwd,
                          const std::string& prefix,
                          ItemsCallback done,
-                         std::size_t limit);
+                         std::size_t limit,
+                         SuggestionCancellation cancellation);
     bool ListContexts(std::vector<HistoryContext> contexts,
                       const std::string& search,
                       ItemsCallback done,
