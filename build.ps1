@@ -112,20 +112,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE."
 }
 
-# 旧版本曾将调试符号写到 out/bin；仅迁移这两个已知构建产物，不处理用户数据。
-$legacySymbols = @(@("SLink.pdb", "SLink.map") | Where-Object {
-    Test-Path -LiteralPath (Join-Path $runtimeDirectory $_) -PathType Leaf
-})
-if ($legacySymbols.Count -gt 0) {
-    $archiveDirectory = Join-Path $buildDirectory `
-        ("symbols\previous-out-bin-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $archiveDirectory -Force | Out-Null
-    foreach ($file in $legacySymbols) {
-        Move-Item -LiteralPath (Join-Path $runtimeDirectory $file) `
-            -Destination $archiveDirectory
-    }
-}
-
 $requiredOutputs = @("SLink.exe", "Scintilla.dll", "Lexilla.dll")
 foreach ($file in $requiredOutputs) {
     $path = Join-Path $runtimeDirectory $file

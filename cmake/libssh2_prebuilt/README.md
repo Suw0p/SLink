@@ -16,9 +16,9 @@ SLink 的 `3rd/lib/libssh2.lib` 来自 `Suw0p/libssh2` 的 `master` 提交
 
 该 fork 提交还修复了原始主机密钥经过 base64 编码后仍按原始长度比较、
 造成可信 `known_hosts` 被误判为不匹配的问题，并增加回归测试。
-仅固定上述快照及这些修复，不宣称包含此后所有安全更新。公开头文件和
-静态库的摘要由 `cmake/VerifyPrebuiltLibssh2.cmake` 维护，SLink 配置和每次
-构建都执行校验。私有扩展依赖该快照的内部结构，未来升级必须重新编译并
+仅固定上述快照及这些修复，不宣称包含此后所有安全更新。公开头文件、
+静态库与同库编译的扩展源码摘要由 `cmake/VerifyPrebuiltLibssh2.cmake` 维护，
+SLink 配置和每次构建都执行校验。私有扩展依赖该快照的内部结构，未来升级必须重新编译并
 运行 `libssh2_extensions_tests`，不可只替换 `.lib` 文件。
 
 独立重建（Windows x64、VS 2022、静态 OpenSSL/zlib）：
@@ -36,7 +36,8 @@ cmake --build out/libssh2-prebuilt-master --config Release --target libssh2_stat
 
 将构建出的 `libssh2.lib` 与该源码提交 `include/` 内的 `libssh2.h`、
 `libssh2_sftp.h`、`libssh2_publickey.h` 一同放入 SLink `3rd` 对应目录，
-再更新校验摘要。源码须为该提交且工作树干净。
+将三个头文件统一为 LF 后再更新校验摘要。`.lib` 仍按原始字节校验。
+源码须为该提交且工作树干净。
 某些 VS/CMake 组合无法通过顶层 `--target libssh2_static` 找到被排除的嵌套
 目标，可直接构建 `out/libssh2-prebuilt-master/libssh2-build/src/libssh2_static.vcxproj`。
 

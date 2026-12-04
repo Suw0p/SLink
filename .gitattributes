@@ -1,0 +1,6 @@
+# libssh2 静态库与配套源码按字节校验，检出时必须固定换行。
+3rd/lib/libssh2.lib -text
+3rd/include/libssh2.h text eol=lf
+3rd/include/libssh2_sftp.h text eol=lf
+3rd/include/libssh2_publickey.h text eol=lf
+src/ssh/libssh2_extensions.c text eol=lf

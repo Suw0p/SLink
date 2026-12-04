@@ -289,7 +289,8 @@ Windows 文件属性中的版本与设置页右上角的 `V1.2.2` 均来自 CMak
 Lexilla。libvterm 0.3.3 由项目内源码构建；libssh2 使用
 [`Suw0p/libssh2`](https://github.com/Suw0p/libssh2) 的固定 `master` 快照（源码版本
 `1.11.2_DEV`），其中包含 CVE-2026-66032/66033/66034/66035 的上游修复。SLink
-离线构建只使用随附的静态库与公开头文件；配置及每次构建均校验其 SHA-256。
+离线构建只使用随附的静态库与公开头文件；配置及每次构建均校验库、头文件及
+同库编译的扩展源码 SHA-256。
 独立重建方法和来源见 [`cmake/libssh2_prebuilt/README.md`](cmake/libssh2_prebuilt/README.md)。
 其余预编译依赖随项目提供。
 完整许可文本位于 `3rd/include/LICENSES`，汇总见
