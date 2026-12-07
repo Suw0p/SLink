@@ -116,10 +116,15 @@ std::wstring UserProfileDirectory() {
     return result;
 }
 
-void CancelThreadIo(std::jthread& thread) noexcept {
+void CancelAndJoinIo(std::jthread& thread) noexcept {
     if (thread.joinable()) {
-        (void)CancelSynchronousIo(thread.native_handle());
         thread.request_stop();
+        // 一次 CancelSynchronousIo 可能早于 ReadFile/WriteFile 的提交；保持管道句柄
+        // 有效，并在等待线程退出期间重试取消，直到它不再借用句柄和 I/O 缓冲。
+        do {
+            (void)CancelSynchronousIo(thread.native_handle());
+        } while (WaitForSingleObject(thread.native_handle(), 20) == WAIT_TIMEOUT);
+        thread.join();
     }
 }
 
@@ -141,6 +146,10 @@ struct LocalTerminalSession::Impl {
     std::jthread reader;
     std::jthread writer;
     std::atomic_bool stopping{};
+#ifdef SLINK_LOCAL_TERMINAL_TESTS
+    std::function<void()> before_read;
+    std::function<void()> before_write;
+#endif
 
     void QueueInput(const std::string_view input) {
         if (input.empty() || stopping.load(std::memory_order_acquire)) {
@@ -170,8 +179,14 @@ struct LocalTerminalSession::Impl {
 
     void ReadOutput(const std::stop_token stop) {
         std::array<char, 64 * 1024> buffer{};
-        while (!stop.stop_requested() && !stopping.load(std::memory_order_acquire)) {
+        // 停止期间只丢弃输出而不停止排空；旧版 Windows 的 ClosePseudoConsole
+        // 会等待输出管道可写。必须等它返回后才能取消/回收 reader。
+        while (!stop.stop_requested()) {
             DWORD received = 0;
+#ifdef SLINK_LOCAL_TERMINAL_TESTS
+            if (before_read)
+                before_read();
+#endif
             if (!ReadFile(output_read.get(),
                           buffer.data(),
                           static_cast<DWORD>(buffer.size()),
@@ -187,7 +202,7 @@ struct LocalTerminalSession::Impl {
             if (received == 0) {
                 break;
             }
-            if (terminal) {
+            if (!stopping.load(std::memory_order_acquire) && terminal) {
                 terminal->FeedUtf8(std::string_view(buffer.data(), received));
             }
         }
@@ -218,6 +233,10 @@ struct LocalTerminalSession::Impl {
                 DWORD written = 0;
                 const DWORD remaining =
                     static_cast<DWORD>(std::min<std::size_t>(input.size() - offset, 64U * 1024U));
+#ifdef SLINK_LOCAL_TERMINAL_TESTS
+                if (before_write)
+                    before_write();
+#endif
                 if (!WriteFile(
                         input_write.get(), input.data() + offset, remaining, &written, nullptr) ||
                     written == 0) {
@@ -357,18 +376,17 @@ struct LocalTerminalSession::Impl {
         } else if (process) {
             (void)TerminateProcess(process.get(), 0);
         }
+        CancelAndJoinIo(writer);
+        input_write.reset();
+        // 启动中途失败时可能尚无 reader；此时主动关闭输出端即可避免 ConPTY 等待排空。
+        if (!reader.joinable())
+            output_read.reset();
         if (pseudo_console) {
             ClosePseudoConsole(pseudo_console);
             pseudo_console = nullptr;
         }
-        CancelThreadIo(reader);
-        CancelThreadIo(writer);
-        input_write.reset();
+        CancelAndJoinIo(reader);
         output_read.reset();
-        if (reader.joinable())
-            reader.join();
-        if (writer.joinable())
-            writer.join();
         process.reset();
         job.reset();
         terminal = nullptr;
@@ -394,5 +412,25 @@ void LocalTerminalSession::Stop() noexcept {
 ui::TerminalControl* LocalTerminalSession::terminal() const noexcept {
     return impl_ ? impl_->terminal : nullptr;
 }
+
+#ifdef SLINK_LOCAL_TERMINAL_TESTS
+void LocalTerminalSessionTestAccess::BeforeRead(LocalTerminalSession& session,
+                                                std::function<void()> callback) {
+    session.impl_->before_read = std::move(callback);
+}
+void LocalTerminalSessionTestAccess::BeforeWrite(LocalTerminalSession& session,
+                                                 std::function<void()> callback) {
+    session.impl_->before_write = std::move(callback);
+}
+bool LocalTerminalSessionTestAccess::Stopping(const LocalTerminalSession& session) {
+    return session.impl_->stopping.load(std::memory_order_acquire);
+}
+bool LocalTerminalSessionTestAccess::ReadPipeOpen(const LocalTerminalSession& session) {
+    return bool(session.impl_->output_read);
+}
+bool LocalTerminalSessionTestAccess::WritePipeOpen(const LocalTerminalSession& session) {
+    return bool(session.impl_->input_write);
+}
+#endif
 
 } // namespace SLink::app

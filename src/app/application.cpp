@@ -337,6 +337,11 @@ struct Application::Impl {
             terminal_workspace->SetClosingCallback({});
             terminal_workspace->SetCreatedCallback({});
         }
+        // 页面也持有调度器；异常退出同样必须在持久化成员开始析构前停止全部生产者。
+        if (transfer_manager) {
+            transfer_manager->stop();
+            transfer_manager->set_observer({});
+        }
         if (transfer_persistence) {
             transfer_persistence->Stop();
         }
@@ -382,6 +387,14 @@ struct Application::Impl {
     std::unordered_map<std::string, std::vector<std::function<void(Status)>>> editor_server_waiters;
     std::string active_editor_server_id;
     std::uint64_t editor_directory_generation{};
+    std::shared_ptr<std::atomic_uint64_t> editor_directory_epoch{
+        std::make_shared<std::atomic_uint64_t>(0)};
+
+    std::uint64_t NextEditorDirectoryGeneration() {
+        const auto generation = ++editor_directory_generation;
+        editor_directory_epoch->store(generation, std::memory_order_release);
+        return generation;
+    }
     struct EditorNavigationHistory {
         std::vector<transfer::FileUri> locations;
         std::size_t index{};
@@ -1376,9 +1389,18 @@ struct Application::Impl {
             return;
         }
         const auto endpoint = local_endpoint;
+        const auto epoch = editor_directory_epoch;
         const std::string server_id(kLocalHostServerId);
-        const bool submitted = local_editor_directory_executor->Submit(
-            [this, endpoint, server_id, directory = std::move(directory), generation]() mutable {
+        const bool submitted = local_editor_directory_executor->SubmitLatest(
+            "editor-directory",
+            [this,
+             endpoint,
+             epoch,
+             server_id,
+             directory = std::move(directory),
+             generation]() mutable {
+                if (epoch->load(std::memory_order_acquire) != generation)
+                    return;
                 std::vector<transfer::DirectoryEntry> entries;
                 std::wstring error;
                 try {
@@ -1388,7 +1410,7 @@ struct Application::Impl {
                 } catch (...) {
                     error = L"读取本地目录时发生未知错误。";
                 }
-                if (!main_window) {
+                if (epoch->load(std::memory_order_acquire) != generation || !main_window) {
                     return;
                 }
                 main_window->PostUiTask([this,
@@ -1457,7 +1479,7 @@ struct Application::Impl {
             RecordEditorNavigation(server_id, directory);
         }
         active_editor_server_id = server_id;
-        const std::uint64_t generation = ++editor_directory_generation;
+        const std::uint64_t generation = NextEditorDirectoryGeneration();
         if (main_window) {
             main_window->editor_page().SetRemotePath(Utf8ToWide(directory.path()));
             main_window->editor_page().SetDirectoryState(
@@ -1484,7 +1506,7 @@ struct Application::Impl {
 
     void LoadEditorInitialDirectory(std::string server_id) {
         active_editor_server_id = server_id;
-        const std::uint64_t generation = ++editor_directory_generation;
+        const std::uint64_t generation = NextEditorDirectoryGeneration();
         if (main_window) {
             main_window->editor_page().SetRemotePath({});
             main_window->editor_page().SetDirectoryState(
@@ -1661,7 +1683,7 @@ struct Application::Impl {
                 }
                 if (active_editor_server_id == server_id) {
                     active_editor_server_id.clear();
-                    ++editor_directory_generation;
+                    NextEditorDirectoryGeneration();
                     main_window->editor_page().SetFileEntries({});
                 }
                 editor_navigation_history.erase(server_id);
@@ -1919,6 +1941,14 @@ struct Application::Impl {
         // TransferManager 随后等待全部传输工作线程退出，连接池此后不会再收到新租约。
         local_editor_directory_executor.reset();
         editor_controller.reset();
+        // TransferPage 持有另一份 shared_ptr，reset 本成员并不等于停止线程。
+        // 最后一批暂停快照必须在持久化线程/连接池仍存活时完成。
+        if (transfer_manager) {
+            transfer_manager->stop();
+            transfer_manager->set_observer({});
+        }
+        if (main_window)
+            main_window->transfer_page().SetTransferManager({});
         transfer_manager.reset();
         // TransferManager 析构会发出最后的暂停快照；等它停止后再刷新并关闭持久化线程。
         if (transfer_persistence) {

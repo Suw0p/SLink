@@ -53,6 +53,8 @@ constexpr UINT kHiddenBufferReuseMs = 2000;
 constexpr UINT kCompletionDelayMs = 150;
 constexpr UINT kResizeCommitDelayMs = 120;
 constexpr std::size_t kMaximumPendingFeedBytes = 2U * 1024U * 1024U;
+constexpr std::size_t kFeedBlockBytes = 32U * 1024U;
+constexpr std::size_t kMaximumPendingFeedBlocks = 256;
 constexpr std::size_t kMaximumPendingOsc52Requests = 4;
 constexpr std::size_t kMaximumPendingOsc52Bytes = 256U * 1024U;
 template <class Character> struct TemporaryTextWiper {
@@ -791,7 +793,7 @@ struct TerminalControl::Impl {
         ScheduleOsc52Confirmation();
     }
 
-    void ProcessPendingFeeds() {
+    void ProcessPendingFeeds(bool drain_all = true) {
         if (processing_feeds)
             return;
         processing_feeds = true;
@@ -807,8 +809,20 @@ struct TerminalControl::Impl {
         bool overflow{};
         {
             std::scoped_lock lock(feed_mutex);
-            pending.swap(pending_feeds);
-            pending_feed_bytes = 0;
+            // 网络通知每轮最多解析64KiB/16块，让绘制和用户输入有机会运行；
+            // 同步快照仍排空当前队列，不能把未解析输出当作补全的权威状态。
+            if (drain_all) {
+                pending.swap(pending_feeds);
+                pending_feed_bytes = 0;
+            } else {
+                std::size_t consumed{};
+                while (!pending_feeds.empty() && pending.size() < 16 && consumed < 64U * 1024U) {
+                    consumed += pending_feeds.front().bytes.size();
+                    pending.push_back(std::move(pending_feeds.front()));
+                    pending_feeds.pop_front();
+                }
+                pending_feed_bytes -= consumed;
+            }
             overflow = std::exchange(pending_feed_overflow, false);
         }
         if (pending.empty() && !overflow)
@@ -829,6 +843,8 @@ struct TerminalControl::Impl {
                 output_codec.SetEncoding(item.encoding);
                 if (transport_encoding_callback)
                     transport_encoding_callback();
+                if (scope.lifetime.expired())
+                    return;
                 continue;
             }
             if (item.kind == FeedKind::utf8) {
@@ -875,6 +891,11 @@ struct TerminalControl::Impl {
             }
             ++transport_generation;
             notification_needed = pending_feeds.empty();
+            while (pending_feeds.size() >= kMaximumPendingFeedBlocks) {
+                pending_feed_bytes -= pending_feeds.front().bytes.size();
+                pending_feeds.pop_front();
+                pending_feed_overflow = true;
+            }
             pending_feeds.push_back({FeedKind::encoding_switch, encoding, {}});
         }
         if (on_ui_thread) {
@@ -902,25 +923,36 @@ struct TerminalControl::Impl {
             }
             notification_needed = pending_feeds.empty();
             ++output_generation; // 本地状态行同样会使旧候选失效；未解码字节也计入。
-            if (bytes.size() >= kMaximumPendingFeedBytes) {
+            auto remaining = bytes;
+            if (remaining.size() > kMaximumPendingFeedBytes) {
                 pending_feeds.clear();
                 pending_feed_bytes = 0;
-                pending_feeds.push_back(
-                    {kind,
-                     transport_encoding.load(std::memory_order_acquire),
-                     std::string(bytes.substr(bytes.size() - kMaximumPendingFeedBytes))});
-                pending_feed_bytes = kMaximumPendingFeedBytes;
+                remaining.remove_prefix(remaining.size() - kMaximumPendingFeedBytes);
                 pending_feed_overflow = true;
-            } else {
+            }
+            const auto encoding = transport_encoding.load(std::memory_order_acquire);
+            while (!remaining.empty()) {
+                const bool merge = !pending_feeds.empty() && pending_feeds.back().kind == kind &&
+                                   pending_feeds.back().encoding == encoding &&
+                                   pending_feeds.back().bytes.size() < kFeedBlockBytes;
+                const auto count = (std::min)(
+                    remaining.size(),
+                    merge ? kFeedBlockBytes - pending_feeds.back().bytes.size() : kFeedBlockBytes);
+                // 数据和零长度的编码事件均有数量上限，不能用微小包绕过字节预算。
                 while (!pending_feeds.empty() &&
-                       pending_feed_bytes + bytes.size() > kMaximumPendingFeedBytes) {
+                       (pending_feed_bytes + count > kMaximumPendingFeedBytes ||
+                        (!merge && pending_feeds.size() >= kMaximumPendingFeedBlocks))) {
                     pending_feed_bytes -= pending_feeds.front().bytes.size();
                     pending_feeds.pop_front();
                     pending_feed_overflow = true;
                 }
-                pending_feeds.push_back(
-                    {kind, transport_encoding.load(std::memory_order_acquire), std::string(bytes)});
-                pending_feed_bytes += bytes.size();
+                if (merge && !pending_feeds.empty())
+                    pending_feeds.back().bytes.append(remaining.data(), count);
+                else
+                    pending_feeds.push_back(
+                        {kind, encoding, std::string(remaining.substr(0, count))});
+                pending_feed_bytes += count;
+                remaining.remove_prefix(count);
             }
         }
         if (on_ui_thread) {
@@ -1227,7 +1259,7 @@ struct TerminalControl::Impl {
             SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
             return TRUE;
         case kFeedMessage: {
-            self->ProcessPendingFeeds();
+            self->ProcessPendingFeeds(false);
             return 0;
         }
         case WM_NCDESTROY:
@@ -2903,6 +2935,11 @@ void TerminalControl::FeedTransportBytes(const std::string_view bytes) {
 
 void TerminalControl::FeedUtf8(const std::string_view bytes) {
     impl_->QueueFeed(Impl::FeedKind::utf8, bytes);
+}
+
+TerminalFeedStatistics TerminalControl::pending_feed_statistics() const {
+    std::scoped_lock lock(impl_->feed_mutex);
+    return {impl_->pending_feed_bytes, impl_->pending_feeds.size()};
 }
 
 void TerminalControl::SetTransportEncoding(const terminal::TerminalEncoding encoding) {

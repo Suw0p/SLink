@@ -20,6 +20,9 @@ public:
     int Run(HINSTANCE instance, int show_command);
 
 private:
+#ifdef SLINK_APPLICATION_TESTS
+    friend struct ApplicationShutdownTestAccess;
+#endif
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

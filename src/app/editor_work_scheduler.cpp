@@ -157,9 +157,52 @@ struct EditorWorkScheduler::Impl {
         ready.notify_all();
     }
 
+    std::exception_ptr GrowRunnableWorkersLocked() noexcept {
+        const auto active = static_cast<std::size_t>(
+            std::count_if(workers.begin(), workers.end(), [](const auto& slot) {
+                return slot->active;
+            }));
+        std::size_t runnable_lanes{};
+        bool needs_timer_keeper{};
+        const auto now = std::chrono::steady_clock::now();
+        for (auto current = work.begin(); current != work.end(); ++current) {
+            const auto& item = *current;
+            if (!LaneAvailable(item.lane))
+                continue;
+            if (item.due > now) {
+                needs_timer_keeper = true;
+                continue;
+            }
+            if (item.lane == "control") {
+                if (runnable_lanes == 0)
+                    runnable_lanes = 1;
+                break;
+            }
+            if (std::none_of(work.begin(), current, [&](const auto& earlier) {
+                    return earlier.due <= now && earlier.lane == item.lane;
+                }))
+                ++runnable_lanes;
+            if (active + runnable_lanes >= maximum_workers)
+                break;
+        }
+        const auto desired =
+            (std::min)(maximum_workers,
+                       active + runnable_lanes + static_cast<std::size_t>(needs_timer_keeper));
+        while (live_workers.load(std::memory_order_acquire) < desired &&
+               workers.size() / 2 < maximum_workers) {
+            try {
+                StartWorkerLocked();
+            } catch (...) {
+                return std::current_exception();
+            }
+        }
+        return {};
+    }
+
     void WorkerLoop(WorkerSlot& slot) {
         for (;;) {
             std::function<void()> action;
+            std::exception_ptr growth_failure;
             {
                 std::unique_lock lock(mutex);
                 const auto idle_deadline = std::chrono::steady_clock::now() + idle_timeout;
@@ -187,8 +230,13 @@ struct EditorWorkScheduler::Impl {
                         }
                     }
                     if (runnable == work.end()) {
-                        // 最后一个线程负责延迟保存/缓存任务；其他空闲线程可先退出。
-                        const bool can_retire = work.empty() || live_workers.load() > 1;
+                        // 保留一个真正空闲的计时keeper，而不是仅保留一个live线程。
+                        // 其他线程可能被慢服务器占用；它们不能负责唤醒独立lane的延迟任务。
+                        const auto active = static_cast<std::size_t>(
+                            std::count_if(workers.begin(), workers.end(), [](const auto& worker) {
+                                return worker->active;
+                            }));
+                        const bool can_retire = !next_due || live_workers.load() > active + 1;
                         if (can_retire && now >= idle_deadline) {
                             FinishWorkerLocked(slot);
                             return;
@@ -207,9 +255,13 @@ struct EditorWorkScheduler::Impl {
                     if (!runnable->key.empty())
                         latest.erase(runnable->key);
                     work.erase(runnable);
+                    // 延迟任务到期也要按可运行lane扩容，不能只在Enqueue时计算。
+                    growth_failure = GrowRunnableWorkersLocked();
                     break;
                 }
             }
+            if (growth_failure)
+                Report(std::move(growth_failure));
             try {
                 action();
             } catch (...) {
@@ -325,20 +377,9 @@ struct EditorWorkScheduler::Impl {
                     }
                 }
             }
-            const auto active = static_cast<std::size_t>(
-                std::count_if(workers.begin(), workers.end(), [](const auto& slot) {
-                    return slot->active;
-                }));
-            const auto desired = (std::min)(maximum_workers, active + work.size());
-            while (live_workers.load(std::memory_order_acquire) < desired &&
-                   workers.size() / 2 < maximum_workers) {
-                try {
-                    StartWorkerLocked();
-                } catch (...) {
-                    growth_failure = std::current_exception();
-                    break; // 原有worker继续消费队列，不回滚已接受的任务。
-                }
-            }
+            // 排队数量不等于可运行并发：同一服务器永远串行，control与所有lane互斥。
+            // 只为已经到期的独立lane扩容；延迟任务由现有的一个keeper负责唤醒。
+            growth_failure = GrowRunnableWorkersLocked();
         }
         ready.notify_all();
         if (growth_failure)

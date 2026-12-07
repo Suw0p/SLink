@@ -3,6 +3,9 @@
 #include "core/status.hpp"
 
 #include <memory>
+#ifdef SLINK_LOCAL_TERMINAL_TESTS
+#include <functional>
+#endif
 
 namespace SLink::ui {
 class TerminalControl;
@@ -26,8 +29,22 @@ public:
     [[nodiscard]] ui::TerminalControl* terminal() const noexcept;
 
 private:
+#ifdef SLINK_LOCAL_TERMINAL_TESTS
+    friend struct LocalTerminalSessionTestAccess;
+#endif
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+#ifdef SLINK_LOCAL_TERMINAL_TESTS
+struct LocalTerminalSessionTestAccess {
+    static void BeforeRead(LocalTerminalSession&, std::function<void()>);
+    static void BeforeWrite(LocalTerminalSession&, std::function<void()>);
+    static bool Stopping(const LocalTerminalSession&);
+    // 只在测试 I/O 闸门保持线程尚未退出时读取，不参与生产线程同步。
+    static bool ReadPipeOpen(const LocalTerminalSession&);
+    static bool WritePipeOpen(const LocalTerminalSession&);
+};
+#endif
 
 } // namespace SLink::app

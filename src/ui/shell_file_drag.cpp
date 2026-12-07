@@ -45,6 +45,28 @@ struct SelectionToken {
     DWORD process;
     std::uint64_t id;
 };
+// GetData 的所有权与 GlobalLock 的借用分别配对；路径解码/容器分配抛异常也会释放。
+struct StorageMedium final {
+    STGMEDIUM value{};
+    StorageMedium() = default;
+    StorageMedium(const StorageMedium&) = delete;
+    StorageMedium& operator=(const StorageMedium&) = delete;
+    ~StorageMedium() {
+        if (value.tymed != TYMED_NULL)
+            ReleaseStgMedium(&value);
+    }
+};
+struct LockedGlobal final {
+    HGLOBAL handle;
+    const void* data;
+    explicit LockedGlobal(HGLOBAL value) : handle(value), data(GlobalLock(value)) {}
+    LockedGlobal(const LockedGlobal&) = delete;
+    LockedGlobal& operator=(const LockedGlobal&) = delete;
+    ~LockedGlobal() {
+        if (data)
+            GlobalUnlock(handle);
+    }
+};
 std::atomic<std::uint64_t> next_export_id{};
 
 std::wstring Wide(const std::string_view text) {
@@ -1123,6 +1145,8 @@ public:
                                         DWORD,
                                         POINTL point,
                                         DWORD* effect) override {
+        if (!object || !effect)
+            return E_POINTER;
         selection_ = {};
         try {
             FORMATETC format{static_cast<CLIPFORMAT>(SelectionFormat()),
@@ -1130,26 +1154,26 @@ public:
                              DVASPECT_CONTENT,
                              -1,
                              TYMED_HGLOBAL};
-            STGMEDIUM medium{};
-            if (SUCCEEDED(object->GetData(&format, &medium))) {
-                if (medium.tymed == TYMED_HGLOBAL &&
-                    GlobalSize(medium.hGlobal) >= sizeof(SelectionToken)) {
-                    const auto* token =
-                        static_cast<const SelectionToken*>(GlobalLock(medium.hGlobal));
-                    if (token) {
-                        if (token->process == GetCurrentProcessId())
-                            if (auto data = runtime_->Find(token->id))
-                                selection_ = data->selection;
-                        GlobalUnlock(medium.hGlobal);
+            {
+                StorageMedium medium;
+                if (SUCCEEDED(object->GetData(&format, &medium.value))) {
+                    if (medium.value.tymed == TYMED_HGLOBAL &&
+                        GlobalSize(medium.value.hGlobal) >= sizeof(SelectionToken)) {
+                        LockedGlobal locked(medium.value.hGlobal);
+                        if (const auto* token = static_cast<const SelectionToken*>(locked.data)) {
+                            if (token->process == GetCurrentProcessId())
+                                if (auto data = runtime_->Find(token->id))
+                                    selection_ = data->selection;
+                        }
                     }
                 }
-                ReleaseStgMedium(&medium);
             }
             if (selection_.sources.empty()) {
                 format.cfFormat = CF_HDROP;
-                if (SUCCEEDED(object->GetData(&format, &medium))) {
-                    if (medium.tymed == TYMED_HGLOBAL) {
-                        const auto drop = static_cast<HDROP>(medium.hGlobal);
+                StorageMedium medium;
+                if (SUCCEEDED(object->GetData(&format, &medium.value))) {
+                    if (medium.value.tymed == TYMED_HGLOBAL) {
+                        const auto drop = static_cast<HDROP>(medium.value.hGlobal);
                         const UINT count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
                         for (UINT i = 0; i < count; ++i) {
                             const UINT length = DragQueryFileW(drop, i, nullptr, 0);
@@ -1164,7 +1188,6 @@ public:
                                 selection_.directories.push_back(uri);
                         }
                     }
-                    ReleaseStgMedium(&medium);
                 }
             }
             return Update(point, effect, false);

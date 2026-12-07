@@ -31,6 +31,10 @@ struct TerminalTransportSnapshot {
     std::uint64_t generation{};
 };
 
+struct TerminalFeedStatistics {
+    std::size_t pending_bytes{}, pending_blocks{};
+};
+
 // 候选绑定到当前本机命令区及已到达输出；不是远端 Readline 的权威快照。
 struct TerminalCompletionSnapshot {
     std::wstring prefix;
@@ -130,6 +134,7 @@ public:
     // FeedUtf8，避免在 GB18030 会话中被重复转码。两者均可从非 UI 线程调用。
     void FeedTransportBytes(std::string_view bytes);
     void FeedUtf8(std::string_view bytes);
+    [[nodiscard]] TerminalFeedStatistics pending_feed_statistics() const;
     void SetTransportEncoding(terminal::TerminalEncoding encoding);
     // 在 UI 线程消费编码切换事件后通知会话；不等待 SSH 或改变已有 Unicode 内容。
     void SetTransportEncodingCallback(std::function<void()> callback);

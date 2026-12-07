@@ -164,6 +164,8 @@ public:
 
     void set_concurrency(std::size_t concurrency);
     [[nodiscard]] std::size_t concurrency() const noexcept;
+    // 仅诊断活跃执行线程，不包含已结束但尚未回收的原生句柄。
+    [[nodiscard]] std::size_t background_thread_count() const noexcept;
     [[nodiscard]] std::optional<TransferJob> get(TransferId id) const;
     [[nodiscard]] std::vector<TransferJob> jobs() const;
     [[nodiscard]] TransferJobSnapshot job_snapshot(std::uint64_t after_revision = 0) const;

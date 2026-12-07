@@ -134,6 +134,10 @@ LRESULT CALLBACK PopupProc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         return 0;
     }
     case WM_LBUTTONUP: {
+        // 父窗口可以在同步 CBN_SELCHANGE 中销毁选择器。先完成弹层清理，再把通知
+        // 作为最后一步发送；之后绝不能再解引用 state 或操作已销毁的弹层。
+        const HWND control = state->window;
+        bool changed{};
         const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
         RECT bounds{};
         GetClientRect(window, &bounds);
@@ -142,12 +146,17 @@ LRESULT CALLBACK PopupProc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             if (index >= 0 && index < static_cast<int>(state->items.size()) &&
                 index != state->selected) {
                 state->selected = index;
-                NotifySelection(state->window);
-                InvalidateRect(state->window, nullptr, FALSE);
+                changed = true;
             }
         }
-        ReleaseCapture();
-        DestroyWindow(window);
+        if (GetCapture() == window)
+            ReleaseCapture();
+        if (IsWindow(window))
+            DestroyWindow(window);
+        if (changed && GetState(control) == state) {
+            InvalidateRect(control, nullptr, FALSE);
+            NotifySelection(control);
+        }
         return 0;
     }
     case WM_MOUSEWHEEL: {
@@ -328,8 +337,8 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wparam, LPARAM l
                     }
                     InvalidateRect(state->popup, nullptr, FALSE);
                 }
-                NotifySelection(window);
                 InvalidateRect(window, nullptr, FALSE);
+                NotifySelection(window); // 通知可能销毁本控件，此后不再访问 state。
             }
             return 0;
         }

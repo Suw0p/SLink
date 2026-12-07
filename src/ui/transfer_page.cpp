@@ -2,6 +2,7 @@
 // 冲突交互和可展开的传输队列详情。
 #include "ui/transfer_page.hpp"
 #include "core/perf_trace.hpp"
+#include "file_clipboard.hpp"
 
 #include "transfer/local_endpoint.hpp"
 #include "ui/background_executor.hpp"
@@ -26,6 +27,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <shellapi.h>
@@ -389,6 +391,115 @@ bool RegisterPathFrameClass(HINSTANCE instance) {
 
 } // namespace
 
+namespace detail {
+namespace {
+struct FileClipboardScope final {
+    const FileClipboardApi& api;
+    bool opened{};
+    FileClipboardScope(HWND owner, const FileClipboardApi& value)
+        : api(value), opened(api.open(owner) != FALSE) {}
+    FileClipboardScope(const FileClipboardScope&) = delete;
+    FileClipboardScope& operator=(const FileClipboardScope&) = delete;
+    ~FileClipboardScope() {
+        if (opened)
+            api.close();
+    }
+};
+struct FileClipboardMemory final {
+    const FileClipboardApi& api;
+    HGLOBAL handle{};
+    FileClipboardMemory(const FileClipboardApi& value, HGLOBAL memory)
+        : api(value), handle(memory) {}
+    FileClipboardMemory(const FileClipboardMemory&) = delete;
+    FileClipboardMemory& operator=(const FileClipboardMemory&) = delete;
+    ~FileClipboardMemory() {
+        if (handle)
+            api.free(handle);
+    }
+};
+struct FileClipboardLock final {
+    const FileClipboardApi& api;
+    HGLOBAL handle;
+    void* data;
+    FileClipboardLock(HGLOBAL value, const FileClipboardApi& functions)
+        : api(functions), handle(value), data(api.lock(handle)) {}
+    FileClipboardLock(const FileClipboardLock&) = delete;
+    FileClipboardLock& operator=(const FileClipboardLock&) = delete;
+    ~FileClipboardLock() {
+        if (data)
+            api.unlock(handle);
+    }
+};
+} // namespace
+
+bool CopyFilePathsToClipboard(HWND owner,
+                              std::span<const std::wstring> paths,
+                              const FileClipboardApi& api) noexcept {
+    try {
+        if (paths.empty())
+            return false;
+        std::size_t characters = 1;
+        constexpr auto maximum =
+            ((std::numeric_limits<SIZE_T>::max)() - sizeof(DROPFILES)) / sizeof(wchar_t);
+        for (const auto& path : paths) {
+            if (characters >= maximum || path.size() > maximum - characters - 1)
+                return false;
+            characters += path.size() + 1;
+        }
+        // 先准备完整数据再打开剪贴板，分配/解码失败不清空原有内容。
+        FileClipboardMemory memory{
+            api, api.allocate(GHND, sizeof(DROPFILES) + characters * sizeof(wchar_t))};
+        if (!memory.handle)
+            return false;
+        {
+            FileClipboardLock locked(memory.handle, api);
+            if (!locked.data)
+                return false;
+            auto* drop = static_cast<DROPFILES*>(locked.data);
+            drop->pFiles = sizeof(DROPFILES);
+            drop->fWide = TRUE;
+            auto* output = reinterpret_cast<wchar_t*>(static_cast<std::byte*>(locked.data) +
+                                                      sizeof(DROPFILES));
+            for (const auto& path : paths) {
+                output = std::copy(path.begin(), path.end(), output);
+                *output++ = L'\0';
+            }
+            *output = L'\0';
+        }
+        FileClipboardScope clipboard(owner, api);
+        if (!clipboard.opened || !api.empty() || !api.set(CF_HDROP, memory.handle))
+            return false;
+        memory.handle = nullptr; // 仅 SetClipboardData 成功后，所有权才归系统。
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::vector<transfer::FileUri> ReadClipboardFilePaths(HWND owner, const FileClipboardApi& api) {
+    std::vector<transfer::FileUri> result;
+    if (!api.available(CF_HDROP))
+        return result;
+    FileClipboardScope clipboard(owner, api);
+    if (!clipboard.opened)
+        return result;
+    const auto drop = static_cast<HDROP>(api.get(CF_HDROP));
+    if (drop) {
+        const UINT count = api.query(drop, 0xFFFFFFFFU, nullptr, 0);
+        for (UINT index = 0; index < count; ++index) {
+            const UINT length = api.query(drop, index, nullptr, 0);
+            std::wstring path(static_cast<std::size_t>(length) + 1, L'\0');
+            const UINT copied = api.query(drop, index, path.data(), length + 1);
+            if (copied != length)
+                throw std::runtime_error("Clipboard file path changed while reading");
+            path.resize(length);
+            result.push_back(transfer::FileUri::local(ToUtf8(path)));
+        }
+    }
+    return result; // 转换/分配抛异常同样先 CloseClipboard；剪贴板数据本身不归此函数释放。
+}
+} // namespace detail
+
 // 页面核心状态集中在一个 UI 线程对象中。Pane::load_generation 用于丢弃路径切换前
 // 返回的过期异步枚举结果；AsyncLifetime 让析构等待已投递任务越过安全边界，避免
 // 后台线程向已销毁 HWND 发送消息。目录行只保存快照，端点操作从不在绘制回调中执行。
@@ -415,6 +526,13 @@ struct TransferPage::Impl {
         bool loading{};
         ViewState view_state;
         std::uint64_t load_generation{};
+        // worker只能读取独立原子代次，不能触碰UI线程的Pane/rows。
+        std::shared_ptr<std::atomic_uint64_t> load_epoch{std::make_shared<std::atomic_uint64_t>(0)};
+        std::uint64_t NextLoadGeneration() {
+            const auto generation = ++load_generation;
+            load_epoch->store(generation, std::memory_order_release);
+            return generation;
+        }
         std::wstring title;
         transfer::FileUri location;
         std::shared_ptr<transfer::IFileEndpoint> endpoint;
@@ -1067,6 +1185,8 @@ struct TransferPage::Impl {
         KillTimer(window, kLayoutTimerId);
         KillTimer(window, kTabMotionTimerId);
         layout_timer_pending = false;
+        for (auto& pane : panes)
+            pane.NextLoadGeneration();
         {
             std::unique_lock lock(async_lifetime->mutex);
             async_lifetime->alive = false;
@@ -1806,7 +1926,7 @@ struct TransferPage::Impl {
                     // 使旧结果失效，并立即以新状态重新枚举；应用层的远程加载器也会
                     // 取消同一窗格上一次尚未完成的 Reactor 任务。
                     pane.loading = false;
-                    ++pane.load_generation;
+                    pane.NextLoadGeneration();
                     RequestList(pane, pane.location);
                     return true;
                 }
@@ -2488,34 +2608,20 @@ struct TransferPage::Impl {
             clipboard_uris.begin(), clipboard_uris.end(), [](const transfer::FileUri& uri) {
                 return uri.is_local();
             });
-        if (all_local && OpenClipboard(hwnd)) {
-            EmptyClipboard();
-            std::vector<std::wstring> paths;
-            std::size_t characters = 1;
-            for (const auto& uri : clipboard_uris) {
-                paths.push_back(FromUtf8(uri.path()));
-                characters += paths.back().size() + 1;
+        if (all_local) {
+            bool copied{};
+            try {
+                std::vector<std::wstring> paths;
+                paths.reserve(clipboard_uris.size());
+                for (const auto& uri : clipboard_uris)
+                    paths.push_back(FromUtf8(uri.path()));
+                copied = detail::CopyFilePathsToClipboard(hwnd, paths);
+            } catch (...) {}
+            if (!copied) {
+                clipboard_uris.clear();
+                Report(L"无法复制文件到剪贴板，请重试。");
+                return;
             }
-            const SIZE_T bytes = sizeof(DROPFILES) + characters * sizeof(wchar_t);
-            HGLOBAL memory = GlobalAlloc(GHND, bytes);
-            if (memory) {
-                auto* drop = static_cast<DROPFILES*>(GlobalLock(memory));
-                drop->pFiles = sizeof(DROPFILES);
-                drop->fWide = TRUE;
-                auto* output = reinterpret_cast<wchar_t*>(reinterpret_cast<std::byte*>(drop) +
-                                                          sizeof(DROPFILES));
-                for (const auto& path : paths) {
-                    std::copy(path.begin(), path.end(), output);
-                    output += path.size();
-                    *output++ = L'\0';
-                }
-                *output = L'\0';
-                GlobalUnlock(memory);
-                if (!SetClipboardData(CF_HDROP, memory)) {
-                    GlobalFree(memory);
-                }
-            }
-            CloseClipboard();
         }
         clipboard_sequence = GetClipboardSequenceNumber();
         Report(L"已复制 " + std::to_wstring(clipboard_uris.size()) + L" 个项目");
@@ -2535,23 +2641,7 @@ struct TransferPage::Impl {
         }
         clipboard_uris.clear();
         clipboard_move = false;
-        std::vector<transfer::FileUri> result;
-        if (!IsClipboardFormatAvailable(CF_HDROP) || !OpenClipboard(hwnd)) {
-            return result;
-        }
-        const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
-        if (drop) {
-            const UINT count = DragQueryFileW(drop, 0xFFFFFFFFU, nullptr, 0);
-            for (UINT index = 0; index < count; ++index) {
-                const UINT length = DragQueryFileW(drop, index, nullptr, 0);
-                std::wstring path(static_cast<std::size_t>(length) + 1, L'\0');
-                DragQueryFileW(drop, index, path.data(), length + 1);
-                path.resize(length);
-                result.push_back(transfer::FileUri::local(ToUtf8(path)));
-            }
-        }
-        CloseClipboard();
-        return result;
+        return detail::ReadClipboardFilePaths(hwnd);
     }
 
     void PasteInto(Pane& pane) {
@@ -3592,7 +3682,7 @@ struct TransferPage::Impl {
         }
         if (pane.local && location.is_local() && location.path() == "/") {
             pane.history.Record(pane.location, location);
-            ++pane.load_generation;
+            pane.NextLoadGeneration();
             PopulateThisPc(pane);
             return true;
         }
@@ -3614,7 +3704,8 @@ struct TransferPage::Impl {
         pane.showing_this_pc = false;
         pane.loading = true;
         pane.view_state = {ViewPhase::Loading, L"正在加载目录…", ViewRecoveryAction::None};
-        const std::uint64_t generation = ++pane.load_generation;
+        const std::uint64_t generation = pane.NextLoadGeneration();
+        const auto epoch = pane.load_epoch;
         SetWindowTextW(pane.path_control, PathText(location).c_str());
         if (pane.rows.empty() || location_changed) {
             ShowLoading(pane);
@@ -3627,22 +3718,28 @@ struct TransferPage::Impl {
         // 步骤 3：枚举完成后仍不直接修改 HWND；先在共享后台池整理、排序和转换行快照，
         // 再通过窗口消息交回 UI，避免十万项目录处理卡住绘制。
         DirectoryListCompletion completion =
-            [this, weak, pane_id, generation, location, show_hidden](
+            [this, weak, epoch, pane_id, generation, location, show_hidden](
                 std::vector<transfer::DirectoryEntry> entries, std::wstring error) mutable {
+                if (epoch->load(std::memory_order_acquire) != generation)
+                    return;
                 const auto work = BeginAsyncWork(weak);
                 if (!work) {
                     return;
                 }
                 try {
-                    const bool submitted =
-                        background_executor.Submit([weak,
-                                                    work,
-                                                    pane_id,
-                                                    generation,
-                                                    location,
-                                                    show_hidden,
-                                                    entries = std::move(entries),
-                                                    error = std::move(error)]() mutable {
+                    const bool submitted = background_executor.SubmitLatest(
+                        "directory-" + std::to_string(pane_id),
+                        [weak,
+                         epoch,
+                         work,
+                         pane_id,
+                         generation,
+                         location,
+                         show_hidden,
+                         entries = std::move(entries),
+                         error = std::move(error)]() mutable {
+                            if (epoch->load(std::memory_order_acquire) != generation)
+                                return;
                             auto result = std::make_unique<DirectoryResult>();
                             result->pane_id = pane_id;
                             result->generation = generation;
@@ -3702,15 +3799,28 @@ struct TransferPage::Impl {
             return false;
         }
         try {
-            const bool submitted = background_executor.Submit(
-                [weak, endpoint, pane_id, generation, location, show_hidden, work]() mutable {
+            const bool submitted = background_executor.SubmitLatest(
+                "directory-" + std::to_string(pane_id),
+                [weak,
+                 endpoint,
+                 epoch,
+                 pane_id,
+                 generation,
+                 location,
+                 show_hidden,
+                 work]() mutable {
+                    if (epoch->load(std::memory_order_acquire) != generation)
+                        return;
                     auto result = std::make_unique<DirectoryResult>();
                     result->pane_id = pane_id;
                     result->generation = generation;
                     result->location = location;
                     try {
-                        result->rows = detail::PrepareDirectoryRows(
-                            location, endpoint->list(location), show_hidden);
+                        auto entries = endpoint->list(location);
+                        if (epoch->load(std::memory_order_acquire) != generation)
+                            return;
+                        result->rows =
+                            detail::PrepareDirectoryRows(location, std::move(entries), show_hidden);
                     } catch (const std::exception& error) {
                         result->error = ExceptionText(error);
                     } catch (...) {
@@ -3873,6 +3983,7 @@ struct TransferPage::Impl {
         const unsigned closing_group = GroupOf(index);
         const TransferPaneId previous_active_id = active_pane_id;
         DestroyWindow(it->container);
+        it->NextLoadGeneration();
         panes.erase(it);
         if (index < pane_groups.size()) {
             pane_groups.erase(pane_groups.begin() + static_cast<std::ptrdiff_t>(index));

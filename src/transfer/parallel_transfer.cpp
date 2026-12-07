@@ -4,6 +4,7 @@
 
 #include "core/perf_trace.hpp"
 
+#include <windows.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -256,6 +257,8 @@ public:
     // 但不再为每个后续子项永久保存两份 URI 和状态字符串。
     static constexpr std::size_t kMaximumRetainedDetails = 8192;
     static constexpr std::size_t kMaximumSameServerCopies = 2;
+    static constexpr auto kWorkerIdleTimeout = std::chrono::seconds(3);
+    static constexpr std::size_t kDiscoveryQuantum = 64;
     static constexpr std::size_t kNoDetail = (std::numeric_limits<std::size_t>::max)();
 
     struct FileWork {
@@ -302,6 +305,30 @@ public:
         FileUri source;
         FileUri target;
         FileStat metadata;
+    };
+
+    struct RetiredMetadata {
+        std::vector<DirectoryFrame> frames;
+        std::vector<DirectoryFinalize> directories;
+        std::vector<CompletedFile> files;
+    };
+
+    struct ThreadSlot {
+        std::thread thread;
+        bool finished{};
+    };
+
+    struct FileBuffer {
+        std::unique_ptr<std::byte[]> bytes;
+        std::size_t capacity{};
+        std::span<std::byte> Get(std::size_t size) {
+            if (capacity < size) {
+                // 读流只可使用返回的有效字节，不必为每个小文件重复清零1-4MiB。
+                bytes = std::make_unique_for_overwrite<std::byte[]>(size);
+                capacity = size;
+            }
+            return {bytes.get(), size};
+        }
     };
 
     struct Control {
@@ -387,16 +414,58 @@ public:
     }
 
     void ensure_threads_locked() {
-        if (!discovery_thread.joinable()) {
-            discovery_thread = std::thread([this] {
-                discovery_loop();
+        if (stopping)
+            return;
+        const auto reap = [](auto& slots) {
+            std::erase_if(slots, [](const auto& slot) {
+                if (!slot->finished ||
+                    WaitForSingleObject(slot->thread.native_handle(), 0) != WAIT_OBJECT_0)
+                    return false;
+                slot->thread.join();
+                return true;
             });
+        };
+        reap(discovery_workers);
+        reap(workers);
+        const auto start = [this](auto& slots, bool discovery) {
+            auto slot = std::make_unique<ThreadSlot>();
+            auto* raw = slot.get();
+            slots.push_back(std::move(slot));
+            try {
+                raw->thread = std::thread([this, raw, discovery] {
+                    if (discovery)
+                        discovery_loop(*raw);
+                    else
+                        worker_loop(*raw);
+                });
+            } catch (...) {
+                slots.pop_back();
+                throw;
+            }
+            ++(discovery ? live_discovery_workers : live_file_workers);
+        };
+        // 两个发现槽允许另一台服务器/本地目录前进，同一服务器仍只扫描一个父任务。
+        std::size_t discovery_demand{},
+            file_demand = busy_file_workers + static_cast<std::size_t>(!metadata_cleanup.empty() ||
+                                                                       !temporary_cleanup.empty());
+        for (const auto& [id, control] : controls) {
+            if (terminal_state(control->job.state) || control->pause_requested ||
+                control->cancel_requested || !control->fatal_error.empty())
+                continue;
+            if (!control->discovery_complete)
+                ++discovery_demand;
+            file_demand += control->ready_files.size();
+            if (control->discovery_complete && !control->finalization_complete &&
+                !control->finalization_active && control->active_files == 0 &&
+                control->ready_files.empty())
+                ++file_demand;
         }
-        while (workers.size() < concurrency_limit) {
-            workers.emplace_back([this] {
-                worker_loop();
-            });
-        }
+        while (live_discovery_workers < (std::min)(std::size_t(2), discovery_demand) &&
+               discovery_workers.size() < 4)
+            start(discovery_workers, true);
+        while (live_file_workers < (std::min)(concurrency_limit, file_demand) &&
+               workers.size() < kMaxConcurrency * 2)
+            start(workers, false);
     }
 
     void queue_notification_locked(const TransferJob& snapshot) {
@@ -646,7 +715,6 @@ public:
                 queue_notification_locked(control->job);
                 notify = true;
             }
-            changed.notify_all();
         }
 #ifdef SLINK_ENABLE_PERF_TRACE
         core::RecordPerfSample("transfer_progress_lock_wait", progress_lock_wait_us);
@@ -659,6 +727,7 @@ public:
     struct Paused {};
     struct Stopped {};
     struct Aborted {};
+    struct DiscoveryYield {};
 
     void checkpoint(const std::shared_ptr<Control>& control,
                     const std::optional<std::size_t> detail = std::nullopt) {
@@ -756,13 +825,9 @@ public:
     }
 
     void wait_for_capacity(const std::shared_ptr<Control>& control) {
-        // 扫描线程最多提前生产 kMaximumReadyItems 个文件工作项。达到上限后在此背压，
-        // 避免十万文件目录一次性建立全部路径和详情对象而放大内存占用。
+        // 每个父任务最多提前生产kMaximumReadyItems个文件工作项；背压时让出发现槽，
+        // 保留帧/偏移，下次继续，不能卡住其他父任务或重复记账。
         std::unique_lock lock(mutex);
-        changed.wait(lock, [&] {
-            return stopping || control->cancel_requested || !control->fatal_error.empty() ||
-                   control->pause_requested || control->ready_files.size() < kMaximumReadyItems;
-        });
         if (control->cancel_requested)
             throw Cancelled{};
         if (stopping)
@@ -771,12 +836,17 @@ public:
             throw Aborted{};
         if (control->pause_requested)
             throw Paused{};
+        if (control->ready_files.size() >= kMaximumReadyItems)
+            throw DiscoveryYield{}; // 不把唯一扫描槽卡在某个父任务的背压上。
     }
 
     void enqueue_file(const std::shared_ptr<Control>& control, FileWork work) {
         {
             std::scoped_lock lock(mutex);
             control->ready_files.push_back(std::move(work));
+            // 长时间list返回时，先前等待的文件worker可能已空闲退出，按需重新唤起。
+            if (live_file_workers < concurrency_limit)
+                ensure_threads_locked();
         }
         changed.notify_all();
     }
@@ -865,7 +935,10 @@ public:
 
     void scan_directories(const std::shared_ptr<Control>& control) {
         // 显式 DFS 帧保存在父任务中：深树不占 C++ 调用栈，暂停也不占唯一扫描线程。
+        std::size_t consumed{};
         while (!control->discovery_stack.empty()) {
+            if (consumed++ == kDiscoveryQuantum)
+                throw DiscoveryYield{};
             checkpoint(control);
             auto& frame = control->discovery_stack.back();
             if (!frame.prepared)
@@ -874,7 +947,7 @@ public:
                 control->discovery_stack.pop_back();
                 continue;
             }
-            const auto& entry = frame.entries[frame.next_entry];
+            auto& entry = frame.entries[frame.next_entry];
             const FileUri child_target = frame.target.joined(entry.name);
             const TransferItemId child_parent_id =
                 frame.detail == kNoDetail ? frame.parent_id
@@ -885,7 +958,12 @@ public:
                 child.target = child_target;
                 child.metadata = entry.stat;
                 child.parent_id = child_parent_id;
+                entry = {}; // 消费过的URI/名称立即归还，不一直保留到整个目录传完。
                 ++frame.next_entry;
+                if (frame.next_entry == frame.entries.size()) {
+                    std::vector<DirectoryEntry>{}.swap(frame.entries);
+                    frame.next_entry = 0;
+                }
                 control->discovery_stack.push_back(std::move(child));
                 continue;
             }
@@ -895,6 +973,7 @@ public:
                 // 使收尾阶段保留源树，避免把未复制的链接随源目录一起删除。
                 std::scoped_lock lock(mutex);
                 control->job.skipped = true;
+                entry = {};
                 ++frame.next_entry;
                 continue;
             }
@@ -914,6 +993,7 @@ public:
             enqueue_file(
                 control,
                 {entry.uri, child_target, entry.stat, child_detail, aggregate_detail, false});
+            entry = {};
             ++frame.next_entry;
         }
     }
@@ -969,7 +1049,8 @@ public:
     void copy_file(const std::shared_ptr<Control>& control,
                    IFileEndpoint& source_endpoint,
                    IFileEndpoint& target_endpoint,
-                   FileWork& work) {
+                   FileWork& work,
+                   FileBuffer& reusable_buffer) {
         FileUri target = work.prepared ? work.actual_target : work.target;
         if (!work.root) {
             const auto boundary = target_endpoint.canonical(control->job.effective_target);
@@ -1084,7 +1165,7 @@ public:
                 auto output = target_endpoint.open_write(write_target, offset, offset == 0);
                 work.write_started = true;
                 output->set_cancellation_flag(control->cancellation_flag);
-                std::vector<std::byte> buffer(task_buffer_size);
+                auto buffer = reusable_buffer.Get(task_buffer_size);
                 try {
                     for (;;) {
                         checkpoint(control, work.detail);
@@ -1253,6 +1334,7 @@ public:
                 }
             }
             (void)set_state_locked(control, TransferState::Cancelled);
+            retire_execution_metadata_locked(control);
             return;
         }
         if (stopping) {
@@ -1261,6 +1343,7 @@ public:
         }
         if (!control->fatal_error.empty()) {
             (void)set_state_locked(control, TransferState::Failed);
+            retire_execution_metadata_locked(control);
             return;
         }
         if (control->pause_requested) {
@@ -1273,55 +1356,95 @@ public:
                     ? TransferManager::adaptive_buffer_size(control->job.bytes_total)
                     : configured_buffer_size;
             (void)set_state_locked(control, TransferState::Completed);
+            retire_execution_metadata_locked(control);
         }
     }
 
-    void discovery_loop() {
-        // 单独的发现线程一次只扫描一个父任务。扫描过程中发现普通文件便立即入队，
-        // 文件工作线程可同步开始复制；ready 队列上限通过 wait_for_capacity 提供背压。
+    void retire_execution_metadata_locked(const std::shared_ptr<Control>& control) {
+        if (control->discovery_stack.empty() && control->directories.empty() &&
+            control->copied_files.empty())
+            return;
+        try {
+            auto& retired = metadata_cleanup.emplace_back();
+            retired.frames.swap(control->discovery_stack);
+            retired.directories.swap(control->directories);
+            retired.files.swap(control->copied_files);
+            ensure_threads_locked();
+        } catch (...) {
+            // 回收调度失败不改变已确认的传输结果；残余快照最迟在退出时释放。
+        }
+    }
+
+    bool can_discover_locked(const std::shared_ptr<Control>& candidate) const {
+        if (terminal_state(candidate->job.state) || candidate->discovery_complete ||
+            candidate->discovery_active || candidate->pause_requested ||
+            candidate->cancel_requested || !candidate->fatal_error.empty() ||
+            candidate->ready_files.size() >= kMaximumReadyItems)
+            return false;
+        const auto shares_server = [](const FileUri& a, const FileUri& b) {
+            return a.is_sftp() && b.is_sftp() && a.authority() == b.authority();
+        };
+        for (const auto& [id, other] : controls) {
+            if (!other->discovery_active)
+                continue;
+            const auto& a = candidate->job.spec;
+            const auto& b = other->job.spec;
+            if (shares_server(a.source, b.source) || shares_server(a.source, b.target) ||
+                shares_server(a.target, b.source) || shares_server(a.target, b.target))
+                return false;
+        }
+        return true;
+    }
+
+    void discovery_loop(ThreadSlot& slot) {
+        // 最多两个发现槽，每个父任务/远程服务器同一时间仅由一个槽扫描；每64项轮转。
+        // 文件边发现边入队，ready上限处主动让出而不是阻塞发现线程。
         for (;;) {
             std::shared_ptr<Control> control;
             {
                 std::unique_lock lock(mutex);
-                changed.wait(lock, [this] {
+                const bool ready = changed.wait_for(lock, kWorkerIdleTimeout, [this] {
                     if (stopping)
                         return true;
                     return std::ranges::any_of(job_order, [this](const TransferId id) {
                         const auto found = controls.find(id);
                         if (found == controls.end())
                             return false;
-                        const auto& item = *found->second;
-                        return !terminal_state(item.job.state) && !item.discovery_complete &&
-                               !item.discovery_active && !item.pause_requested &&
-                               !item.cancel_requested && item.fatal_error.empty();
+                        return can_discover_locked(found->second);
                     });
                 });
-                if (stopping)
+                if (stopping || !ready) {
+                    slot.finished = true;
+                    --live_discovery_workers;
                     return;
-                for (const auto id : job_order) {
+                }
+                for (std::size_t offset = 0; offset < job_order.size(); ++offset) {
+                    const auto index = (discovery_round_robin + offset) % job_order.size();
+                    const auto id = job_order[index];
                     const auto found = controls.find(id);
                     if (found == controls.end())
                         continue;
                     auto candidate = found->second;
-                    if (terminal_state(candidate->job.state) || candidate->discovery_complete ||
-                        candidate->discovery_active || candidate->pause_requested ||
-                        candidate->cancel_requested || !candidate->fatal_error.empty()) {
+                    if (!can_discover_locked(candidate)) {
                         continue;
                     }
                     control = std::move(candidate);
                     control->discovery_started = true;
                     control->discovery_active = true;
+                    discovery_round_robin = (index + 1) % job_order.size();
                     (void)set_state_locked(control, TransferState::Running);
                     break;
                 }
             }
             dispatch_notifications();
 
-            bool paused{};
+            bool paused{}, yielded{};
             try {
                 discover(control);
             } catch (const Paused&) {
                 paused = true;
+            } catch (const DiscoveryYield&) {
+                yielded = true;
             } catch (const Cancelled&) {
             } catch (const Stopped&) {
             } catch (const Aborted&) {
@@ -1335,14 +1458,19 @@ public:
             {
                 std::scoped_lock lock(mutex);
                 control->discovery_active = false;
-                control->discovery_complete = !paused;
-                control->job.discovery_complete = !paused;
-                if (!paused)
+                control->discovery_complete = !paused && !yielded;
+                control->job.discovery_complete = control->discovery_complete;
+                if (control->discovery_complete)
                     control->discovery_stack.clear();
                 if (control->root_skipped && control->ready_files.empty()) {
                     control->finalization_complete = true;
                 }
                 finish_if_possible_locked(control);
+                try {
+                    ensure_threads_locked();
+                } catch (const std::exception& error) {
+                    fail_job_locked(control, error.what());
+                }
             }
             changed.notify_all();
             dispatch_notifications();
@@ -1410,7 +1538,7 @@ public:
     }
 
     bool has_worker_work_locked() const {
-        if (!temporary_cleanup.empty())
+        if (!temporary_cleanup.empty() || !metadata_cleanup.empty())
             return true;
         if (stopping)
             return true;
@@ -1487,31 +1615,52 @@ public:
         return false;
     }
 
-    void worker_loop() {
+    void worker_loop(ThreadSlot& slot) {
         // 工作线程只在锁内领取/更新状态，实际端点获取和文件 I/O 全部在锁外执行。
         // 完成后再汇总父任务与详情状态，observer 也始终在释放管理器锁后调用。
+        FileBuffer reusable_buffer; // 仅属于本线程，空闲退出时连同缓冲一起释放。
         for (;;) {
             std::shared_ptr<Control> control;
             FileWork file;
             WorkKind kind{WorkKind::None};
             std::optional<FileUri> cleanup;
+            std::optional<RetiredMetadata> retired;
             {
                 std::unique_lock lock(mutex);
-                changed.wait(lock, [this] {
+                const bool ready = changed.wait_for(lock, kWorkerIdleTimeout, [this] {
                     return has_worker_work_locked();
                 });
-                if (!temporary_cleanup.empty()) {
+                if (!ready) {
+                    slot.finished = true;
+                    --live_file_workers;
+                    return;
+                }
+                if (!metadata_cleanup.empty()) {
+                    retired.emplace(std::move(metadata_cleanup.front()));
+                    metadata_cleanup.pop_front();
+                } else if (!temporary_cleanup.empty()) {
                     cleanup = std::move(temporary_cleanup.front());
                     temporary_cleanup.pop_front();
                 } else {
-                    if (stopping)
+                    if (stopping) {
+                        slot.finished = true;
+                        --live_file_workers;
                         return;
+                    }
                     if (!select_work_locked(control, file, kind))
                         continue;
                 }
+                ++busy_file_workers;
             }
-            if (cleanup) {
-                cleanup_temporary(*cleanup);
+            if (cleanup || retired) {
+                if (cleanup)
+                    cleanup_temporary(*cleanup);
+                retired.reset(); // 大量字符串/元数据在后台且管理器锁外析构。
+                {
+                    std::scoped_lock lock(mutex);
+                    --busy_file_workers;
+                }
+                changed.notify_all();
                 continue;
             }
             changed.notify_all();
@@ -1536,7 +1685,7 @@ public:
                         source_endpoint = resolve_endpoint(control, file.source);
                         target_endpoint = resolve_endpoint(control, file.target);
                     }
-                    copy_file(control, *source_endpoint, *target_endpoint, file);
+                    copy_file(control, *source_endpoint, *target_endpoint, file, reusable_buffer);
                 } else {
                     finalize(control);
                 }
@@ -1555,6 +1704,7 @@ public:
 
             {
                 std::scoped_lock lock(mutex);
+                --busy_file_workers;
                 if (kind == WorkKind::File) {
                     --control->active_files;
                     --active_file_workers;
@@ -1620,10 +1770,12 @@ public:
         const auto caller = std::this_thread::get_id();
         {
             std::scoped_lock lock(mutex);
-            if ((discovery_thread.joinable() && discovery_thread.get_id() == caller) ||
-                std::ranges::any_of(workers, [caller](const std::thread& worker) {
-                    return worker.joinable() && worker.get_id() == caller;
-                })) {
+            const auto owns = [caller](const auto& slots) {
+                return std::ranges::any_of(slots, [caller](const auto& slot) {
+                    return slot->thread.joinable() && slot->thread.get_id() == caller;
+                });
+            };
+            if (owns(discovery_workers) || owns(workers)) {
                 throw std::logic_error(
                     "TransferManager::stop cannot be called from its worker thread");
             }
@@ -1649,11 +1801,12 @@ public:
             }
             changed.notify_all();
             dispatch_notifications();
-            if (discovery_thread.joinable())
-                discovery_thread.join();
+            for (auto& worker : discovery_workers)
+                if (worker->thread.joinable())
+                    worker->thread.join();
             for (auto& worker : workers) {
-                if (worker.joinable())
-                    worker.join();
+                if (worker->thread.joinable())
+                    worker->thread.join();
             }
             {
                 std::scoped_lock lock(mutex);
@@ -1677,15 +1830,18 @@ public:
     bool stopping{};
     std::once_flag stop_once;
     std::size_t active_file_workers{};
+    std::size_t busy_file_workers{};
     std::unordered_map<std::string, std::size_t> active_same_server_copies;
     std::deque<FileUri> temporary_cleanup;
+    std::deque<RetiredMetadata> metadata_cleanup;
     std::vector<std::weak_ptr<std::atomic_bool>> cleanup_cancellations;
     TransferId next_id{1};
     std::unordered_map<TransferId, std::shared_ptr<Control>> controls;
     std::vector<TransferId> job_order;
     std::size_t round_robin_index{};
-    std::thread discovery_thread;
-    std::vector<std::thread> workers;
+    std::size_t discovery_round_robin{};
+    std::vector<std::unique_ptr<ThreadSlot>> discovery_workers, workers;
+    std::size_t live_discovery_workers{}, live_file_workers{};
     TransferObserver observer;
     std::deque<TransferJob> notifications;
     bool dispatching_notifications{};
@@ -1715,6 +1871,11 @@ TransferManager::TransferManager(CancellableEndpointResolver resolver,
           std::move(resolver), concurrency, buffer_bytes, std::move(cleanup_resolver))) {}
 
 TransferManager::~TransferManager() = default;
+
+std::size_t TransferManager::background_thread_count() const noexcept {
+    std::scoped_lock lock(impl_->mutex);
+    return impl_->live_file_workers + impl_->live_discovery_workers;
+}
 
 TransferId TransferManager::enqueue(TransferSpec spec) {
     validate_transfer_paths(spec);

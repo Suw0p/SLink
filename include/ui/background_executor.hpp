@@ -1,12 +1,16 @@
 #pragma once
 
+#include <windows.h>
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -56,43 +60,55 @@ class BackgroundExecutor final {
 public:
     using ThreadFactory = std::function<std::jthread(std::function<void(std::stop_token)>)>;
 
-    explicit BackgroundExecutor(const std::size_t worker_count = 2, ThreadFactory factory = {}) {
-        const std::size_t count = std::max<std::size_t>(1, worker_count);
-        workers_.reserve(count);
-        try {
-            for (std::size_t index = 0; index < count; ++index) {
-                auto action = [this](const std::stop_token stop) {
-                    Run(stop);
-                };
-                workers_.push_back(factory ? factory(action) : std::jthread(action));
-            }
-        } catch (...) {
-            // 构造失败不会进入类析构；已启动的线程也必须先唤醒再 join。
-            Stop();
-            throw;
-        }
-    }
+    explicit BackgroundExecutor(const std::size_t worker_count = 2,
+                                ThreadFactory factory = {},
+                                std::chrono::milliseconds idle_timeout = std::chrono::seconds(3))
+        : maximum_workers_(std::max<std::size_t>(1, worker_count)), factory_(std::move(factory)),
+          idle_timeout_(std::max(idle_timeout, std::chrono::milliseconds(1))) {}
 
     ~BackgroundExecutor() {
         Stop();
     }
 
     void Stop() {
-        std::deque<std::function<void()>> cancelled;
+        std::deque<Work> cancelled;
+        std::vector<std::unique_ptr<Worker>> closing;
         {
-            std::scoped_lock lock(mutex_);
+            std::unique_lock lock(mutex_);
             stopping_ = true;
             cancelled.swap(tasks_);
-        }
-        for (auto& worker : workers_) {
-            worker.request_stop();
+            if (worker_owner_ == this) {
+                lock.unlock();
+                changed_.notify_all();
+                return;
+            }
+            if (joining_) {
+                if (join_owner_ == std::this_thread::get_id())
+                    return;
+                changed_.wait(lock, [&] {
+                    return joined_;
+                });
+                return;
+            }
+            if (joined_)
+                return;
+            joining_ = true;
+            join_owner_ = std::this_thread::get_id();
+            closing.swap(workers_);
         }
         changed_.notify_all();
         // 先归还未开始任务的计数，再等待仍在执行的线程，不能倒过来互相等待。
         cancelled.clear();
-        for (auto& worker : workers_)
-            if (worker.joinable())
-                worker.join();
+        for (auto& worker : closing)
+            if (worker->thread.joinable())
+                worker->thread.join();
+        {
+            std::scoped_lock lock(mutex_);
+            joined_ = true;
+            joining_ = false;
+            join_owner_ = {};
+        }
+        changed_.notify_all();
         // 任务捕获的端点/RAII 守卫可能阻塞或获取其他锁，在队列锁外析构。
     }
 
@@ -100,48 +116,136 @@ public:
     BackgroundExecutor& operator=(const BackgroundExecutor&) = delete;
 
     bool Submit(std::function<void()> task) {
+        return SubmitLatest({}, std::move(task));
+    }
+
+    // 同键尚未开始的目录请求仅保留最新一次；已开始的I/O由代次检查安全丢弃。
+    bool SubmitLatest(std::string key, std::function<void()> task) {
         if (!task) {
             return false;
         }
+        std::function<void()> replaced;
         {
             std::scoped_lock lock(mutex_);
             if (stopping_) {
                 return false;
             }
-            tasks_.push_back(std::move(task));
+            // 只回收原生句柄已signaled的线程，绝不在UI提交时等待慢TLS清理。
+            std::erase_if(workers_, [](const auto& worker) {
+                if (!worker->finished ||
+                    WaitForSingleObject(worker->thread.native_handle(), 0) != WAIT_OBJECT_0)
+                    return false;
+                worker->thread.join();
+                return true;
+            });
+            if (live_workers_ == 0)
+                StartWorkerLocked(); // 未接受任务时的创建失败可向调用者抛出。
+            const auto found =
+                key.empty() ? tasks_.end()
+                            : std::find_if(tasks_.begin(), tasks_.end(), [&](const auto& item) {
+                                  return item.key == key;
+                              });
+            if (found != tasks_.end()) {
+                replaced = std::move(found->action);
+                found->action = std::move(task);
+            } else {
+                // 先分配空节点；分配失败时task仍在参数中，捕获析构发生在解锁后。
+                auto& item = tasks_.emplace_back();
+                item.key = std::move(key);
+                item.action = std::move(task);
+            }
+            const auto desired = (std::min)(maximum_workers_, active_workers_ + tasks_.size());
+            while (live_workers_ < desired) {
+                try {
+                    StartWorkerLocked();
+                } catch (...) {
+                    break;
+                } // 已接受任务仍由存活线程执行，不能假报提交失败。
+            }
         }
         changed_.notify_one();
         return true;
     }
 
+    [[nodiscard]] std::size_t worker_count() const {
+        std::scoped_lock lock(mutex_);
+        return live_workers_;
+    }
+
 private:
-    void Run(const std::stop_token stop) noexcept {
+    struct Work {
+        std::string key;
+        std::function<void()> action;
+    };
+    struct Worker {
+        std::jthread thread;
+        bool finished{};
+    };
+    inline static thread_local BackgroundExecutor* worker_owner_{};
+
+    void StartWorkerLocked() {
+        if (workers_.size() / 2 >= maximum_workers_)
+            throw std::runtime_error("Background workers are still retiring");
+        auto slot = std::make_unique<Worker>();
+        auto* raw = slot.get();
+        workers_.push_back(std::move(slot));
+        try {
+            auto action = [this, raw](std::stop_token stop) {
+                worker_owner_ = this;
+                Run(*raw, stop);
+            };
+            raw->thread = factory_ ? factory_(action) : std::jthread(action);
+            if (!raw->thread.joinable())
+                throw std::runtime_error("Background worker factory returned no thread");
+        } catch (...) {
+            workers_.pop_back();
+            throw;
+        }
+        ++live_workers_;
+    }
+
+    void Run(Worker& slot, const std::stop_token stop) noexcept {
         for (;;) {
             std::function<void()> task;
             {
                 std::unique_lock lock(mutex_);
-                changed_.wait(lock, [this, stop] {
+                const bool ready = changed_.wait_for(lock, idle_timeout_, [this, stop] {
                     return stop.stop_requested() || stopping_ || !tasks_.empty();
                 });
-                if ((stop.stop_requested() || stopping_) && tasks_.empty()) {
+                if (!ready || stop.stop_requested() || stopping_) {
+                    slot.finished = true;
+                    --live_workers_;
                     return;
                 }
-                task = std::move(tasks_.front());
+                task = std::move(tasks_.front().action);
                 tasks_.pop_front();
+                ++active_workers_;
             }
             try {
                 task();
             } catch (...) {
                 // 任务应自行上报错误；此处只作为最后边界，防止共享工作线程退出。
             }
+            // 捕获资源的析构也算本次任务的一部分，且不可持队列锁。
+            task = {};
+            {
+                std::scoped_lock lock(mutex_);
+                --active_workers_;
+            }
         }
     }
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable changed_;
-    std::deque<std::function<void()>> tasks_;
-    std::vector<std::jthread> workers_;
+    std::deque<Work> tasks_;
+    std::vector<std::unique_ptr<Worker>> workers_;
+    const std::size_t maximum_workers_;
+    ThreadFactory factory_;
+    const std::chrono::milliseconds idle_timeout_;
+    std::size_t live_workers_{}, active_workers_{};
     bool stopping_{};
+    bool joining_{}, joined_{};
+    std::thread::id join_owner_;
 };
 
 } // namespace SLink::ui::detail
