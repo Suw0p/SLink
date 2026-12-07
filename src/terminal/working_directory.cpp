@@ -270,33 +270,41 @@ bool ChangesUnknownDirectory(const LiteralWords& words) noexcept {
     if (!words.valid || !words.count)
         return !words.valid;
     std::string_view first = words.words[0];
+    if (first.find('=') != first.npos)
+        return true;
+    first = Basename(first);
+    bool wrapped{};
     if (first == "command" || first == "builtin") {
         if (words.count < 2)
             return false;
         // 这些 Shell wrapper 可直接调用改变父 Shell cwd 的 builtin；不能将其当成
         // 普通外部程序。带选项/嵌套 wrapper 不在本轮语法范围内，直接撤销推测。
         first = words.words[1];
+        wrapped = true;
         if (first == "cd" || first == "command" || first == "builtin" || first.starts_with('-'))
             return true;
     }
-    for (const auto command : {"pushd",
-                               "popd",
-                               "ssh",
-                               "su",
-                               "exec",
-                               "source",
-                               ".",
-                               "eval",
-                               "bash",
-                               "sh",
-                               "zsh",
-                               "ksh",
-                               "export",
-                               "unset"})
+    if (first.find('=') != first.npos)
+        return true;
+    first = Basename(first);
+    if (first == "sudo" || first == "doas") {
+        // 无选项的普通外部命令不会改变父Shell cwd，不让日常sudo ls/cat丢失目录。
+        // -s/-i、带用户/复杂wrapper等暂不猜参数角色，等待绝对prompt或被动目录报告。
+        if (wrapped || words.count < 2 || words.words[1].starts_with('-'))
+            return true;
+        first = words.words[1];
+    }
+    // 先检查赋值，不能在取basename时丢掉HOME=/other里的'='。
+    if (first.find('=') != first.npos)
+        return true;
+    // /bin/bash等绝对路径入口与裸命令相同；新Shell的紧凑prompt可能仍是同一末级名。
+    first = Basename(first);
+    for (const auto command :
+         {"pushd", "popd", "ssh", "su",  "sudo", "doas", "login", "exec", "source", ".",
+          "eval",  "bash", "sh",  "zsh", "ksh",  "fish", "csh",   "tcsh", "export", "unset"})
         if (first == command)
             return true;
-    // 前导赋值可能改变 HOME/CDPATH，也可能通过函数/包装器改变目录。
-    return first.find('=') != first.npos;
+    return false;
 }
 
 } // namespace
@@ -435,13 +443,19 @@ std::vector<CompletionPathCandidate> UnsupportedTargets() {
 
 // 只读工具也不能把所有参数都当路径：grep 的首个操作数通常是模式，而 -n/-c 等
 // 选项的值属于计数。对不在白名单内的 CLI 方言拒绝推测，不退回裸参数历史建议。
-std::vector<CompletionPathCandidate> AnalyzeReadCommandTargets(
-    const LiteralWords& words,
-    KnownPathCommand command,
-    const WorkingDirectorySnapshot& directory,
-    std::string_view home,
-    bool known_path_argument) {
-    enum class ValueRole { Text, Count, Pattern, PatternFile, File };
+std::vector<CompletionPathCandidate>
+AnalyzeReadCommandTargets(const LiteralWords& words,
+                          KnownPathCommand command,
+                          const WorkingDirectorySnapshot& directory,
+                          std::string_view home,
+                          bool known_path_argument) {
+    enum class ValueRole {
+        Text,
+        Count,
+        Pattern,
+        PatternFile,
+        File
+    };
     std::vector<CompletionPathCandidate> targets;
     targets.reserve(kMaximumCompletionPathTargets);
     if (words.words[0].find('/') != std::string::npos)
@@ -494,10 +508,26 @@ std::vector<CompletionPathCandidate> AnalyzeReadCommandTargets(
                 if (count.empty() || digits == 0)
                     return false;
                 if (digits != count.npos &&
-                    (command == KnownPathCommand::Grep ||
-                     !listed(count.substr(digits), {"b", "K", "M", "G", "T", "P", "E",
-                                                   "KB", "MB", "GB", "TB", "PB", "EB",
-                                                   "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"})))
+                    (command == KnownPathCommand::Grep || !listed(count.substr(digits),
+                                                                  {"b",
+                                                                   "K",
+                                                                   "M",
+                                                                   "G",
+                                                                   "T",
+                                                                   "P",
+                                                                   "E",
+                                                                   "KB",
+                                                                   "MB",
+                                                                   "GB",
+                                                                   "TB",
+                                                                   "PB",
+                                                                   "EB",
+                                                                   "KiB",
+                                                                   "MiB",
+                                                                   "GiB",
+                                                                   "TiB",
+                                                                   "PiB",
+                                                                   "EiB"})))
                     return false;
             }
             if (role == ValueRole::Pattern || role == ValueRole::PatternFile)
@@ -506,7 +536,8 @@ std::vector<CompletionPathCandidate> AnalyzeReadCommandTargets(
                 option_files.push_back(argument);
             if (i + 1 == words.count)
                 last_argument_is_file =
-                    (role == ValueRole::PatternFile || role == ValueRole::File) && argument.text != "-";
+                    (role == ValueRole::PatternFile || role == ValueRole::File) &&
+                    argument.text != "-";
             return true;
         };
         if (word.text.starts_with("--")) {
@@ -529,21 +560,48 @@ std::vector<CompletionPathCandidate> AnalyzeReadCommandTargets(
                     role = ValueRole::File;
                 else if (listed(name, {"after-context", "before-context", "context", "max-count"}))
                     role = ValueRole::Count;
-                else if (listed(name, {"binary-files", "devices", "directories", "label",
-                                       "include", "exclude", "exclude-dir", "group-separator"}))
+                else if (listed(name,
+                                {"binary-files",
+                                 "devices",
+                                 "directories",
+                                 "label",
+                                 "include",
+                                 "exclude",
+                                 "exclude-dir",
+                                 "group-separator"}))
                     role = ValueRole::Text;
                 else if (listed(name, {"color", "colour"})) {
                     if (attached && !listed(attached_text, {"auto", "always", "never"}))
                         return UnsupportedTargets();
-                } else if (attached ||
-                           !listed(name, {"extended-regexp", "fixed-strings", "basic-regexp",
-                                          "perl-regexp", "ignore-case", "no-ignore-case",
-                                          "word-regexp", "line-regexp", "invert-match", "count",
-                                          "files-without-match", "files-with-matches", "only-matching",
-                                          "quiet", "silent", "no-messages", "byte-offset",
-                                          "with-filename", "no-filename", "line-number", "null",
-                                          "text", "recursive", "dereference-recursive", "binary",
-                                          "null-data", "line-buffered", "no-group-separator"}))
+                } else if (attached || !listed(name,
+                                               {"extended-regexp",
+                                                "fixed-strings",
+                                                "basic-regexp",
+                                                "perl-regexp",
+                                                "ignore-case",
+                                                "no-ignore-case",
+                                                "word-regexp",
+                                                "line-regexp",
+                                                "invert-match",
+                                                "count",
+                                                "files-without-match",
+                                                "files-with-matches",
+                                                "only-matching",
+                                                "quiet",
+                                                "silent",
+                                                "no-messages",
+                                                "byte-offset",
+                                                "with-filename",
+                                                "no-filename",
+                                                "line-number",
+                                                "null",
+                                                "text",
+                                                "recursive",
+                                                "dereference-recursive",
+                                                "binary",
+                                                "null-data",
+                                                "line-buffered",
+                                                "no-group-separator"}))
                     return UnsupportedTargets();
             } else if (command == KnownPathCommand::Head || command == KnownPathCommand::Tail) {
                 if (name == "lines" || name == "bytes" ||
@@ -558,8 +616,12 @@ std::vector<CompletionPathCandidate> AnalyzeReadCommandTargets(
                             !(command == KnownPathCommand::Tail && name == "retry")))
                     return UnsupportedTargets();
             } else {
-                if (attached || !listed(name, {"chop-long-lines", "quit-if-one-screen", "no-init",
-                                               "ignore-case", "line-numbers"}))
+                if (attached || !listed(name,
+                                        {"chop-long-lines",
+                                         "quit-if-one-screen",
+                                         "no-init",
+                                         "ignore-case",
+                                         "line-numbers"}))
                     return UnsupportedTargets();
             }
             if (role && !value(*role, attached_text, attached))
@@ -613,13 +675,17 @@ std::vector<CompletionPathCandidate> AnalyzeReadCommandTargets(
             return true; // 这些只读工具将 '-' 作为 stdin。
         if (operand.text.empty() || targets.size() == kMaximumCompletionPathTargets)
             return false;
-        auto path = Resolve(operand.text, directory, home, operand.expand_home).value_or(std::string{});
+        auto path =
+            Resolve(operand.text, directory, home, operand.expand_home).value_or(std::string{});
         const bool relative =
             operand.text.front() != '/' && !(operand.expand_home && operand.text.front() == '~');
         const auto leaf = Basename(operand.text);
         const bool is_directory = operand.text.ends_with('/') || leaf == "." || leaf == "..";
-        targets.push_back({is_directory ? CompletionPathKind::Directory : CompletionPathKind::FileArgument,
-                           std::move(path), relative, CompletionPathRequirement::Existing});
+        targets.push_back(
+            {is_directory ? CompletionPathKind::Directory : CompletionPathKind::FileArgument,
+             std::move(path),
+             relative,
+             CompletionPathRequirement::Existing});
         return true;
     };
     for (const auto file : option_files)
@@ -633,11 +699,11 @@ std::vector<CompletionPathCandidate> AnalyzeReadCommandTargets(
 
 // 只对白名单中明确支持的选项解释路径角色；未知命令仍走旧的首词/末词规则。
 // 这里只识别元数据需求，不宣称别名、函数、不同 CLI 方言或实际执行一定成功。
-std::optional<std::vector<CompletionPathCandidate>> AnalyzeKnownCommandTargets(
-    const LiteralWords& words,
-    const WorkingDirectorySnapshot& directory,
-    std::string_view home,
-    bool known_path_argument) {
+std::optional<std::vector<CompletionPathCandidate>>
+AnalyzeKnownCommandTargets(const LiteralWords& words,
+                           const WorkingDirectorySnapshot& directory,
+                           std::string_view home,
+                           bool known_path_argument) {
     const auto command = KnownCommand(words.words[0]);
     if (command == KnownPathCommand::None)
         return {};
@@ -920,7 +986,8 @@ AnalyzeCompletionPathTargets(std::string_view command,
     ParseWords(command, words, true);
     if (!words.valid || !words.count || words.words[0].empty())
         return UnsupportedTargets();
-    if (auto known = AnalyzeKnownCommandTargets(words, directory, verified_home, known_path_argument))
+    if (auto known =
+            AnalyzeKnownCommandTargets(words, directory, verified_home, known_path_argument))
         return std::move(*known);
     auto primary = AnalyzeParsedPathCandidate(words, directory, verified_home, false);
     if (primary.kind == CompletionPathKind::Unsupported ||

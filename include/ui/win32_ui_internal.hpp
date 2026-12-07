@@ -18,6 +18,20 @@
 
 namespace SLink::ui::detail {
 
+// 页面切换经常复用相同客户区。尺寸未变时不再发送WINDOWPOS/WM_SIZE，避免隐藏页
+// 重复重排文件表格、Scintilla与分屏；真正缩放和DPI变化仍提交新的像素尺寸。
+inline void SetChildBounds(HWND window, int x, int y, int width, int height) {
+    RECT current{};
+    if (GetWindowRect(window, &current)) {
+        MapWindowPoints(nullptr, GetParent(window), reinterpret_cast<POINT*>(&current), 2);
+        if (current.left == x && current.top == y && current.right - current.left == width &&
+            current.bottom - current.top == height)
+            return;
+    }
+    SetWindowPos(
+        window, nullptr, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+}
+
 // Win32 自绘控件的内部公共工具：DPI 缩放、主题刷、模态窗口 z-order、输入框/组合框
 // 边框以及 owner-draw 按钮。这里只保留视觉和窗口辅助逻辑，不承载业务状态。
 inline COLORREF& kWindowColor = theme::kWindowColor;

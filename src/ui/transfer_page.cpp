@@ -78,6 +78,7 @@ constexpr UINT kClosePaneMessage = WM_APP + 121;
 constexpr UINT kRefreshPaneMessage = WM_APP + 122;
 constexpr UINT kMutationResultMessage = WM_APP + 123;
 constexpr UINT kCommitInlineEditMessage = WM_APP + 124;
+constexpr UINT kQueueChangedMessage = WM_APP + 125;
 constexpr UINT kContextRefresh = 4201;
 constexpr UINT kContextCopy = 4202;
 constexpr UINT kContextPaste = 4203;
@@ -528,6 +529,9 @@ struct TransferPage::Impl {
         std::uint64_t load_generation{};
         // worker只能读取独立原子代次，不能触碰UI线程的Pane/rows。
         std::shared_ptr<std::atomic_uint64_t> load_epoch{std::make_shared<std::atomic_uint64_t>(0)};
+        // 导航不取消用户已确认的文件操作；仅重绑定、关闭或断线使剩余批次失效。
+        std::shared_ptr<std::atomic_uint64_t> mutation_epoch{
+            std::make_shared<std::atomic_uint64_t>(0)};
         std::uint64_t NextLoadGeneration() {
             const auto generation = ++load_generation;
             load_epoch->store(generation, std::memory_order_release);
@@ -573,6 +577,7 @@ struct TransferPage::Impl {
         detail::BackgroundActivity activity;
         bool alive{true};
         HWND window{};
+        bool queue_visible{}, queue_update_pending{};
     };
 
     struct DirectoryResult {
@@ -585,8 +590,10 @@ struct TransferPage::Impl {
 
     struct MutationResult {
         TransferPaneId pane_id{};
+        std::uint64_t binding_generation{};
+        transfer::FileUri location;
+        detail::FileMutationSummary summary;
         std::wstring success;
-        std::wstring error;
     };
 
     struct QueueDetailCache {
@@ -613,6 +620,8 @@ struct TransferPage::Impl {
     HWND hwnd{};
     detail::UiSurface surface;
     HWND queue_list{};
+    bool queue_timer_pending{};
+    ULONGLONG queue_refresh_deadline{};
     HWND concurrency_edit{};
     HWND inline_name_edit{};
     HWND resize_guide{};
@@ -707,6 +716,7 @@ struct TransferPage::Impl {
     PaneNavigatedCallback pane_navigated_callback;
     OpenRemoteSessionCallback open_remote_session_callback;
     StatusCallback status_callback;
+    std::wstring last_status;
     PaneActionCallback pane_action_callback;
     std::shared_ptr<AsyncLifetime> async_lifetime{std::make_shared<AsyncLifetime>()};
     detail::BackgroundExecutor background_executor;
@@ -793,7 +803,10 @@ struct TransferPage::Impl {
         }
         case WM_TIMER:
             if (wparam == kQueueTimerId) {
-                self->RefreshQueue();
+                if (self->queue_timer_pending && GetTickCount64() >= self->queue_refresh_deadline) {
+                    self->CancelQueueRefresh();
+                    self->RefreshQueue();
+                }
                 return 0;
             }
             if (wparam == kLayoutTimerId) {
@@ -805,6 +818,10 @@ struct TransferPage::Impl {
                 return 0;
             }
             break;
+        case kQueueChangedMessage: {
+            self->ScheduleQueueRefresh();
+            return 0;
+        }
         case WM_SETTINGCHANGE:
             self->tab_motion_enabled = ClientAnimationsEnabled();
             if (!self->tab_motion_enabled) {
@@ -969,6 +986,7 @@ struct TransferPage::Impl {
             return 1;
         case WM_PAINT:
             self->surface.Paint(detail::UiColor(detail::kWindowColor));
+            self->ScheduleQueueRefresh(); // PostMessage配额不足时，由更新区兜底唤醒。
             return 0;
         case WM_NCDESTROY:
             self->OnWindowDestroyed(window);
@@ -1187,6 +1205,7 @@ struct TransferPage::Impl {
             DestroyWindow(guide);
         shell_drag.Shutdown();
         KillTimer(window, kQueueTimerId);
+        queue_timer_pending = false;
         KillTimer(window, kLayoutTimerId);
         KillTimer(window, kTabMotionTimerId);
         layout_timer_pending = false;
@@ -1198,6 +1217,8 @@ struct TransferPage::Impl {
             std::unique_lock lock(async_lifetime->mutex);
             async_lifetime->alive = false;
             async_lifetime->window = nullptr;
+            async_lifetime->queue_visible = false;
+            async_lifetime->queue_update_pending = false;
         }
         async_lifetime->activity.WaitForIdle();
         MSG pending{};
@@ -1219,6 +1240,7 @@ struct TransferPage::Impl {
     }
 
     bool ReleasePaneEndpoint(Pane& pane) noexcept {
+        pane.mutation_epoch->fetch_add(1, std::memory_order_release);
         pane.endpoint_disabled = true;
         if (!pane.endpoint)
             return true;
@@ -1355,7 +1377,25 @@ struct TransferPage::Impl {
         return nullptr;
     }
 
-    void Report(std::wstring message) const {
+    void SaveStatus(const std::wstring_view message) {
+        last_status.assign(message.substr(0, 512));
+        if (!hwnd || drag_surface_geometry[0] <= 0)
+            return;
+        BuildSurface(drag_surface_geometry[0],
+                     drag_surface_geometry[1],
+                     drag_surface_geometry[2],
+                     drag_surface_geometry[3],
+                     drag_surface_geometry[4],
+                     drag_surface_geometry[5]);
+        const RECT status{drag_surface_geometry[1],
+                          drag_surface_geometry[2],
+                          drag_surface_geometry[4],
+                          drag_surface_geometry[2] + drag_surface_geometry[3]};
+        InvalidateRect(hwnd, &status, FALSE);
+    }
+
+    void Report(std::wstring message) {
+        SaveStatus(message);
         if (status_callback) {
             status_callback(std::move(message));
         }
@@ -3481,20 +3521,81 @@ struct TransferPage::Impl {
         return pane;
     }
 
-    void SetRows(Pane& pane, std::vector<FileRow> rows) {
+    struct FileUriHash {
+        std::size_t operator()(const transfer::FileUri& uri) const noexcept {
+            const auto path = std::hash<std::string_view>{}(uri.path());
+            const auto authority = std::hash<std::string_view>{}(uri.authority());
+            return path ^ (authority << 1) ^ static_cast<std::size_t>(uri.scheme());
+        }
+    };
+
+    struct RowsView {
+        std::unordered_set<transfer::FileUri, FileUriHash> selected;
+        std::optional<transfer::FileUri> top_uri;
+        table::ViewportPosition viewport;
+    };
+
+    RowsView CaptureRowsView(const Pane& pane) const {
+        RowsView view;
+        view.viewport = table::GetViewportPosition(pane.list);
+        if (view.viewport.top_row < pane.rows.size() &&
+            pane.rows[view.viewport.top_row].transferable)
+            view.top_uri = pane.rows[view.viewport.top_row].uri;
+        for (const int row : table::SelectedRows(pane.list)) {
+            if (row >= 0 && static_cast<std::size_t>(row) < pane.rows.size() &&
+                pane.rows[row].transferable)
+                view.selected.insert(pane.rows[row].uri);
+        }
+        return view;
+    }
+
+    void RestoreRowsView(Pane& pane, RowsView view) {
+        if (view.selected.empty() && !view.top_uri) {
+            table::SetSelectedRows(pane.list, {}, false);
+            table::SetViewportPosition(pane.list, view.viewport);
+            return;
+        }
+        std::vector<int> selected;
+        for (std::size_t index = 0; index < pane.rows.size(); ++index) {
+            const auto& row = pane.rows[index];
+            if (!row.transferable)
+                continue;
+            if (view.top_uri && row.uri == *view.top_uri)
+                view.viewport.top_row = index;
+            if (view.selected.contains(row.uri))
+                selected.push_back(static_cast<int>(index));
+        }
+        table::SetSelectedRows(pane.list, selected, false);
+        table::SetViewportPosition(pane.list, view.viewport);
+    }
+
+    void SetRows(Pane& pane, std::vector<FileRow> rows, const bool preserve_view = false) {
         if (inline_name_edit && inline_edit_pane_id == pane.id) {
             CancelInlineEdit();
         }
-        SendMessageW(pane.list, WM_SETREDRAW, FALSE, 0);
+        auto view = preserve_view ? CaptureRowsView(pane) : RowsView{};
+        // 排序可能申请临时缓冲，必须在修改当前模型和冻结绘制前完成。
+        detail::SortFileRows(rows, pane.sort_column, pane.sort_ascending);
+        const HWND list = pane.list;
         const auto previous_count = pane.rows.size();
         std::vector<FileRow> retired = std::move(pane.rows);
         pane.rows = std::move(rows);
-        SortPaneRows(pane, false);
-        if (pane.rows.size() != previous_count) {
-            table::SetRowCount(pane.list, pane.rows.size());
+        try {
+            table::ScopedRedraw redraw(list);
+            table::SetSortIndicator(list, pane.sort_column, pane.sort_ascending);
+            if (pane.rows.size() != previous_count)
+                table::SetRowCount(list, pane.rows.size());
+            try {
+                RestoreRowsView(pane, std::move(view));
+            } catch (...) {
+                // 选区恢复分配失败时宁可清空，不能保留指向其他文件的旧行号。
+                table::SetSelectedRows(list, {}, false);
+                throw;
+            }
+        } catch (...) {
+            ReleaseRowsAsync(std::move(retired));
+            throw;
         }
-        SendMessageW(pane.list, WM_SETREDRAW, TRUE, 0);
-        table::Refresh(pane.list);
         ReleaseRowsAsync(std::move(retired));
     }
 
@@ -3557,14 +3658,7 @@ struct TransferPage::Impl {
     }
 
     void SortPaneRows(Pane& pane, const bool preserve_selection) {
-        std::unordered_set<std::string> selected_uris;
-        if (preserve_selection) {
-            for (const int row : table::SelectedRows(pane.list)) {
-                if (row >= 0 && static_cast<std::size_t>(row) < pane.rows.size()) {
-                    selected_uris.insert(pane.rows[static_cast<std::size_t>(row)].uri.to_string());
-                }
-            }
-        }
+        auto view = preserve_selection ? CaptureRowsView(pane) : RowsView{};
 
         detail::SortFileRows(pane.rows, pane.sort_column, pane.sort_ascending);
 
@@ -3572,15 +3666,7 @@ struct TransferPage::Impl {
         if (!preserve_selection) {
             return;
         }
-        table::ClearSelection(pane.list);
-        bool first = true;
-        for (std::size_t row = 0; row < pane.rows.size(); ++row) {
-            if (!selected_uris.contains(pane.rows[row].uri.to_string())) {
-                continue;
-            }
-            table::SelectRow(pane.list, static_cast<int>(row), first);
-            first = false;
-        }
+        RestoreRowsView(pane, std::move(view));
         table::Refresh(pane.list);
     }
 
@@ -3644,6 +3730,10 @@ struct TransferPage::Impl {
             return;
         }
         const auto endpoint = pane.endpoint;
+        const auto epoch = pane.mutation_epoch;
+        const auto binding_generation = epoch->load(std::memory_order_acquire);
+        const auto location = pane.location;
+        const auto total = uris.size();
         const TransferPaneId pane_id = pane.id;
         const std::weak_ptr<AsyncLifetime> weak = async_lifetime;
         const auto work = BeginAsyncWork(weak);
@@ -3655,26 +3745,27 @@ struct TransferPage::Impl {
                 background_executor.Submit([weak,
                                             work,
                                             endpoint,
+                                            epoch,
+                                            binding_generation,
+                                            location,
                                             pane_id,
                                             uris = std::move(uris),
                                             operation = std::move(operation),
                                             success = std::move(success)]() mutable {
                     auto result = std::make_unique<MutationResult>();
                     result->pane_id = pane_id;
+                    result->binding_generation = binding_generation;
+                    result->location = location;
                     result->success = std::move(success);
-                    try {
-                        for (const auto& uri : uris) {
-                            operation(*endpoint, uri);
-                        }
-                    } catch (const std::exception& error) {
-                        result->error = ExceptionText(error);
-                    } catch (...) {
-                        result->error = L"文件操作发生未知错误";
-                    }
+                    result->summary = detail::RunFileMutationBatch(*endpoint, uris, operation, [&] {
+                        return epoch->load(std::memory_order_acquire) != binding_generation;
+                    });
                     PostMutationResult(weak, std::move(result));
                 });
             if (!submitted) {
                 Report(L"文件操作后台执行器已停止");
+            } else {
+                SaveStatus(L"正在处理 " + std::to_wstring(total) + L" 项…");
             }
         } catch (const std::exception& error) {
             Report(ExceptionText(error));
@@ -3901,7 +3992,7 @@ struct TransferPage::Impl {
 
         const bool same_rows = detail::SameFileRows(pane->rows, result->rows);
         if (!same_rows) {
-            SetRows(*pane, std::move(result->rows));
+            SetRows(*pane, std::move(result->rows), true);
         }
         if (pane_navigated_callback) {
             pane_navigated_callback(pane->id, pane->location);
@@ -3912,15 +4003,43 @@ struct TransferPage::Impl {
         if (!result) {
             return;
         }
-        if (!result->error.empty()) {
-            Report(L"文件操作失败：" + result->error);
+        Pane* pane = FindPane(result->pane_id);
+        if (!pane ||
+            pane->mutation_epoch->load(std::memory_order_acquire) != result->binding_generation) {
             return;
         }
-        if (!result->success.empty()) {
-            Report(result->success);
+        const auto& summary = result->summary;
+        std::wstring message;
+        if (summary.failed != 0) {
+            message = L"文件操作完成：成功 " + std::to_wstring(summary.succeeded) + L" 项，失败 " +
+                      std::to_wstring(summary.failed) + L" 项；" + summary.first_error;
+        } else if (!summary.cancelled && !result->success.empty()) {
+            message = result->success;
         }
-        if (Pane* pane = FindPane(result->pane_id)) {
-            RefreshPaneNow(pane->id);
+        // 外部状态回调可以关闭/重绑定窗格，甚至销毁整个Page。只在本路径复制回调，
+        // 返回后先验证独立生命周期，再重新找Pane，绝不沿用回调前的裸指针。
+        const std::weak_ptr<AsyncLifetime> weak = async_lifetime;
+        const auto callback = status_callback;
+        if (!message.empty())
+            SaveStatus(message);
+        if (callback && !message.empty())
+            callback(std::move(message));
+        const auto lifetime = weak.lock();
+        if (!lifetime)
+            return;
+        {
+            std::scoped_lock lock(lifetime->mutex);
+            if (!lifetime->alive || !lifetime->window)
+                return;
+        }
+        pane = FindPane(result->pane_id);
+        if (!pane ||
+            pane->mutation_epoch->load(std::memory_order_acquire) != result->binding_generation)
+            return;
+        if (pane->location == result->location) {
+            // 即使部分失败也须刷新；先使正在读取的旧快照失效，避免其覆盖操作后的目录。
+            pane->InvalidateDirectoryLoad();
+            RequestList(*pane, pane->location);
         }
     }
 
@@ -4139,6 +4258,30 @@ struct TransferPage::Impl {
         return true;
     }
 
+    void ScheduleQueueRefresh(bool refresh_on_timer_failure = true) {
+        bool pending{};
+        {
+            std::scoped_lock lock(async_lifetime->mutex);
+            pending = async_lifetime->queue_visible && async_lifetime->queue_update_pending;
+        }
+        if (!pending || queue_timer_pending)
+            return;
+        queue_refresh_deadline = GetTickCount64() + 250;
+        queue_timer_pending = SetTimer(hwnd, kQueueTimerId, 250, nullptr) != 0;
+        if (!queue_timer_pending) {
+            CancelQueueRefresh();
+            if (refresh_on_timer_failure)
+                RefreshQueue();
+        }
+    }
+
+    void CancelQueueRefresh() {
+        KillTimer(hwnd, kQueueTimerId);
+        queue_timer_pending = false;
+        std::scoped_lock lock(async_lifetime->mutex);
+        async_lifetime->queue_update_pending = false;
+    }
+
     void RefreshQueue() {
         core::PerfScope timing("transfer_queue_refresh");
         if (!queue_list) {
@@ -4316,6 +4459,16 @@ struct TransferPage::Impl {
                 }
             }
         }
+        // 运行期间仍需刷新按时间衰减的速度；终态/暂停后停止，不能把旧速度常驻。
+        // 从RefreshQueue内部启动时不递归兜底，避免SetTimer持续失败导致栈溢出。
+        if (!queue_active_jobs.empty()) {
+            {
+                std::scoped_lock lock(async_lifetime->mutex);
+                if (async_lifetime->queue_visible)
+                    async_lifetime->queue_update_pending = true;
+            }
+            ScheduleQueueRefresh(false);
+        }
     }
 
     void Relayout() {
@@ -4465,6 +4618,7 @@ struct TransferPage::Impl {
         layout.content_left = content_left;
         layout.queue_y = queue_y;
         layout.queue_toolbar_height = queue_toolbar_height;
+        layout.status_text = last_status;
         layout.queue_splitter_y = queue_splitter_y;
         layout.concurrency_label_x = concurrency_label_x;
         layout.concurrency_label_width = concurrency_label_width;
@@ -4866,16 +5020,18 @@ bool TransferPage::Create(HWND parent, HINSTANCE instance) {
 }
 
 void TransferPage::SetBounds(const int x, const int y, const int width, const int height) {
-    SetWindowPos(
-        impl_->hwnd, nullptr, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+    detail::SetChildBounds(impl_->hwnd, x, y, width, height);
 }
 
 void TransferPage::Show(const bool visible) {
+    {
+        std::scoped_lock lock(impl_->async_lifetime->mutex);
+        impl_->async_lifetime->queue_visible = visible;
+    }
     if (visible) {
         impl_->RefreshQueue();
-        SetTimer(impl_->hwnd, kQueueTimerId, 250, nullptr);
     } else {
-        KillTimer(impl_->hwnd, kQueueTimerId);
+        impl_->CancelQueueRefresh();
         impl_->CancelTabDrag();
     }
     ShowWindow(impl_->hwnd, visible ? SW_SHOW : SW_HIDE);
@@ -5018,6 +5174,7 @@ void TransferPage::SetAsyncDirectoryList(AsyncDirectoryList callback) {
 }
 
 void TransferPage::SetTransferManager(std::shared_ptr<transfer::TransferManager> manager) {
+    impl_->CancelQueueRefresh();
     if (impl_->transfer_manager != manager) {
         impl_->queue_details.clear();
         impl_->queue_job_speeds.clear();
@@ -5035,6 +5192,19 @@ void TransferPage::SetTransferManager(std::shared_ptr<transfer::TransferManager>
     impl_->SyncConcurrencyEdit();
     impl_->RefreshQueue();
     impl_->Relayout();
+}
+
+void TransferPage::NotifyQueueChanged() noexcept {
+    const auto& lifetime = impl_->async_lifetime;
+    std::scoped_lock lock(lifetime->mutex);
+    if (!lifetime->alive || !lifetime->window || !lifetime->queue_visible ||
+        lifetime->queue_update_pending)
+        return;
+    // 标记与PostMessage共用短锁；队列配额满时保留dirty，通过WM_PAINT兜底。
+    // 尤其不能漏掉最后一次完成通知，否则没有后续事件可修正列表。
+    lifetime->queue_update_pending = true;
+    if (!PostMessageW(lifetime->window, kQueueChangedMessage, 0, 0))
+        InvalidateRect(lifetime->window, nullptr, FALSE);
 }
 
 void TransferPage::SetShellDragResolver(transfer::CancellableEndpointResolver resolver) {

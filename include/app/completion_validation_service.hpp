@@ -101,6 +101,7 @@ private:
     friend struct CompletionValidationServiceTestAccess;
     struct Diagnostics {
         std::size_t running_workers{}, registered_threads{}, connections{}, retiring{};
+        std::size_t pending_requests{}, clients{}, latest_requests{};
     };
     [[nodiscard]] Diagnostics DiagnosticsForTests() const;
     struct Impl;

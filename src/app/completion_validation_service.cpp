@@ -137,11 +137,8 @@ struct CompletionValidationService::Impl {
             slot->connection.reset();
     }
 
-    static void ReleaseClient(State& state, std::uint64_t pane) noexcept {
-        const auto found = state.clients.find(pane);
-        if (found == state.clients.end())
-            return;
-        const auto& key = found->second.key;
+    static void
+    RetireClientIdentity(State& state, std::uint64_t pane, std::string_view key) noexcept {
         const bool shared = std::ranges::any_of(state.clients, [&](const auto& entry) {
             return entry.first != pane && entry.second.key == key;
         });
@@ -152,6 +149,13 @@ struct CompletionValidationService::Impl {
                     if (slot->active_cancellation)
                         slot->active_cancellation->store(true, std::memory_order_release);
                 }
+    }
+
+    static void ReleaseClient(State& state, std::uint64_t pane) noexcept {
+        const auto found = state.clients.find(pane);
+        if (found == state.clients.end())
+            return;
+        RetireClientIdentity(state, pane, found->second.key);
         state.clients.erase(found);
     }
 
@@ -672,7 +676,7 @@ CompletionValidationService::~CompletionValidationService() {
 bool CompletionValidationService::Request(std::uint64_t pane_id,
                                           CompletionValidationIdentity identity,
                                           std::vector<CompletionValidationTarget> targets,
-                                          Completion completion) {
+                                          Completion completion) try {
     if (pane_id == 0 || !completion || !identity.valid() || targets.size() > 5 ||
         std::ranges::any_of(targets, [](const auto& target) {
             return !target.valid();
@@ -690,6 +694,7 @@ bool CompletionValidationService::Request(std::uint64_t pane_id,
     request->identity = std::move(identity);
     request->targets = std::move(targets);
     request->completion = std::move(completion);
+    Impl::Client prepared_client{request->key, request->identity.profile.id};
     std::vector<std::shared_ptr<Impl::RequestState>> discarded_requests;
     {
         std::scoped_lock lock(state->mutex);
@@ -705,16 +710,31 @@ bool CompletionValidationService::Request(std::uint64_t pane_id,
         if (state->pending.size() >= 256)
             return false;
         request->id = ++state->serial;
-        const auto found = state->latest.find(pane_id);
-        if (found != state->latest.end())
-            found->second.stale->store(true, std::memory_order_release);
-        const auto client = state->clients.find(pane_id);
-        if (client != state->clients.end() && client->second.key != request->key)
-            Impl::ReleaseClient(*state, pane_id);
-        state->clients.insert_or_assign(pane_id,
-                                        Impl::Client{request->key, request->identity.profile.id});
-        state->latest[pane_id] = Impl::Latest{request->id, request->stale, request->cancellation};
+        // 队列和两张登记表都可能分配。全部准备成功后才撤销旧代次/身份；否则既不能
+        // 遗留无人消费的新请求，也不能让原请求因一次OOM永久丢失完成回调。
         state->pending.push_back(request);
+        bool inserted_client{};
+        try {
+            auto [client, inserted] =
+                state->clients.try_emplace(pane_id, std::move(prepared_client));
+            inserted_client = inserted;
+            auto [latest, inserted_latest] = state->latest.try_emplace(
+                pane_id, Impl::Latest{request->id, request->stale, request->cancellation});
+            if (!inserted_latest) {
+                latest->second.stale->store(true, std::memory_order_release);
+                latest->second = {request->id, request->stale, request->cancellation};
+            }
+            if (!inserted) {
+                if (client->second.key != request->key)
+                    Impl::RetireClientIdentity(*state, pane_id, client->second.key);
+                client->second = std::move(prepared_client);
+            }
+        } catch (...) {
+            if (inserted_client)
+                state->clients.erase(pane_id);
+            state->pending.pop_back(); // request局部引用让用户捕获在解锁后才析构。
+            throw;
+        }
     }
     state->changed.notify_all();
     if (!impl_->EnsureWorkers()) {
@@ -736,6 +756,9 @@ bool CompletionValidationService::Request(std::uint64_t pane_id,
         return false;
     }
     return true;
+} catch (...) {
+    // 资源不足仅拒绝本次可选补全，不影响已连接终端或上一轮已接收的请求。
+    return false;
 }
 
 CompletionValidationService::Diagnostics CompletionValidationService::DiagnosticsForTests() const {
@@ -749,6 +772,9 @@ CompletionValidationService::Diagnostics CompletionValidationService::Diagnostic
     std::scoped_lock state_lock(impl_->state->mutex);
     result.connections = impl_->state->slots.size();
     result.retiring = impl_->state->retiring;
+    result.pending_requests = impl_->state->pending.size();
+    result.clients = impl_->state->clients.size();
+    result.latest_requests = impl_->state->latest.size();
     return result;
 }
 

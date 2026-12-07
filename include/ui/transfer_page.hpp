@@ -81,6 +81,8 @@ public:
     // 它的 Reactor 所在线程。
     void SetAsyncDirectoryList(AsyncDirectoryList callback);
     void SetTransferManager(std::shared_ptr<transfer::TransferManager> manager);
+    // 传输观察者可从工作线程调用；通知合并到UI的一次节流刷新，隐藏页面不轮询。
+    void NotifyQueueChanged() noexcept;
     void SetShellDragResolver(transfer::CancellableEndpointResolver resolver);
     // 应用退出必须先停止外拖读取，再销毁传输连接池。
     void ShutdownShellDrags() noexcept;

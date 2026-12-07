@@ -688,14 +688,16 @@ void Draw(State& state, HDC target, const RECT& client, const RECT& dirty) {
               header.bottom,
               viewport_right,
               header.bottom + ViewportBodyHeight(state, client)};
-    const int first_row = std::max(
-        0, (static_cast<int>(std::max(body.top, dirty.top) - body.top) + state.scroll_y) /
-               state.row_height);
-    const int visible_rows = std::max(
-        0, (static_cast<int>(std::min(body.bottom, dirty.bottom) - body.top) + state.scroll_y +
-            state.row_height - 1) /
-                   state.row_height -
-               first_row);
+    const int first_row =
+        std::max(0,
+                 (static_cast<int>(std::max(body.top, dirty.top) - body.top) + state.scroll_y) /
+                     state.row_height);
+    const int visible_rows =
+        std::max(0,
+                 (static_cast<int>(std::min(body.bottom, dirty.bottom) - body.top) +
+                  state.scroll_y + state.row_height - 1) /
+                         state.row_height -
+                     first_row);
     const int last_row =
         std::min(static_cast<int>((std::min)(
                      state.rows, static_cast<std::size_t>((std::numeric_limits<int>::max)()))),
@@ -860,8 +862,15 @@ void Draw(State& state, HDC target, const RECT& client, const RECT& dirty) {
     }
 
     if (buffered) {
-        BitBlt(target, dirty.left, dirty.top, dirty.right - dirty.left,
-               dirty.bottom - dirty.top, buffer, dirty.left, dirty.top, SRCCOPY);
+        BitBlt(target,
+               dirty.left,
+               dirty.top,
+               dirty.right - dirty.left,
+               dirty.bottom - dirty.top,
+               buffer,
+               dirty.left,
+               dirty.top,
+               SRCCOPY);
     }
     if (previous_font) {
         SelectObject(buffer, previous_font);
@@ -1444,6 +1453,70 @@ void SelectRow(HWND table, int row, bool clear_existing) {
     }
 }
 
+void SetSelectedRows(HWND table, std::span<const int> rows, const bool notify) {
+    if (State* state = GetState(table)) {
+        std::vector<int> selected;
+        selected.reserve(state->single_selection ? std::min<std::size_t>(1, rows.size())
+                                                 : rows.size());
+        for (const int row : rows) {
+            if (row >= 0 && static_cast<std::size_t>(row) < state->rows) {
+                selected.push_back(row);
+                if (state->single_selection)
+                    break;
+            }
+        }
+        std::sort(selected.begin(), selected.end());
+        selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+        const bool changed = state->selected != selected;
+        state->selected = std::move(selected);
+        state->focused_row = state->selected.empty() ? -1 : state->selected.front();
+        state->anchor_row = state->focused_row;
+        if (changed && notify)
+            SelectionChanged(*state);
+        else if (changed)
+            InvalidateRect(table, nullptr, FALSE);
+    }
+}
+
+ScopedRedraw::ScopedRedraw(HWND table) noexcept : table_(table) {
+    // WM_SETREDRAW(TRUE)会设置WS_VISIBLE；隐藏标签不能因一次模型更新被意外显示。
+    suspended_ = (GetWindowLongPtrW(table_, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (suspended_)
+        SendMessageW(table_, WM_SETREDRAW, FALSE, 0);
+}
+
+ScopedRedraw::~ScopedRedraw() {
+    if (IsWindow(table_)) {
+        if (suspended_)
+            SendMessageW(table_, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(table_, nullptr, FALSE);
+    }
+}
+
+ViewportPosition GetViewportPosition(HWND table) {
+    const State* state = GetState(table);
+    if (!state)
+        return {};
+    return {static_cast<std::size_t>(state->scroll_y / state->row_height),
+            state->scroll_y % state->row_height,
+            state->scroll_x};
+}
+
+void SetViewportPosition(HWND table, ViewportPosition position) {
+    if (State* state = GetState(table)) {
+        const auto maximum_row =
+            static_cast<std::size_t>((std::numeric_limits<int>::max)() / state->row_height);
+        const auto vertical =
+            static_cast<std::int64_t>(std::min(position.top_row, maximum_row)) * state->row_height +
+            std::clamp(position.row_offset, 0, state->row_height - 1);
+        state->scroll_y =
+            static_cast<int>(std::min<std::int64_t>(vertical, (std::numeric_limits<int>::max)()));
+        state->scroll_x = std::max(0, position.horizontal_offset);
+        UpdateScrollbars(*state);
+        InvalidateRect(table, nullptr, FALSE);
+    }
+}
+
 void EnsureCellVisible(HWND table, const std::size_t row, const std::size_t column) {
     if (State* state = GetState(table)) {
         if (row >= state->rows || column >= state->columns.size())
@@ -1557,8 +1630,8 @@ void RefreshRows(HWND table, std::span<const std::size_t> rows) {
         if (row >= state->rows || row > static_cast<std::size_t>(INT_MAX / state->row_height)) {
             continue;
         }
-        const int top = state->header_height + static_cast<int>(row) * state->row_height -
-                        state->scroll_y;
+        const int top =
+            state->header_height + static_cast<int>(row) * state->row_height - state->scroll_y;
         if (top < body_bottom && top + state->row_height > state->header_height) {
             visible.push_back(row);
         }
@@ -1575,7 +1648,9 @@ void RefreshRows(HWND table, std::span<const std::size_t> rows) {
         const int last = state->header_height +
                          static_cast<int>(visible[end - 1] + 1) * state->row_height -
                          state->scroll_y;
-        RECT region{client.left, std::max(first, state->header_height), client.right,
+        RECT region{client.left,
+                    std::max(first, state->header_height),
+                    client.right,
                     std::min(last, body_bottom)};
         InvalidateRect(table, &region, FALSE);
         index = end;

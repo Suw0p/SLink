@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,5 +38,18 @@ PrepareDirectoryRows(const transfer::FileUri& location,
 [[nodiscard]] bool SameFileRows(const std::vector<TransferFileRow>& left,
                                 const std::vector<TransferFileRow>& right);
 void SortFileRows(std::vector<TransferFileRow>& rows, std::size_t column, bool ascending);
+
+struct FileMutationSummary {
+    std::size_t succeeded{};
+    std::size_t failed{};
+    bool cancelled{};
+    std::wstring first_error;
+};
+// 批量文件操作逐项汇总；单项失败不阻止其他项目，取消在下一项目边界生效。
+[[nodiscard]] FileMutationSummary RunFileMutationBatch(
+    transfer::IFileEndpoint& endpoint,
+    const std::vector<transfer::FileUri>& uris,
+    const std::function<void(transfer::IFileEndpoint&, const transfer::FileUri&)>& operation,
+    const std::function<bool()>& cancelled);
 
 } // namespace SLink::ui::detail

@@ -2563,6 +2563,8 @@ int Application::Run(HINSTANCE instance, int show_command) {
     // observer 可能从传输工作线程触发：这里只合并最新父任务快照并唤醒专用持久化线程；
     // 涉及页面和会话租约的操作仍必须再次投递回主窗口线程。
     impl_->transfer_manager->set_observer([application_state](transfer::TransferJob snapshot) {
+        if (application_state->main_window)
+            application_state->main_window->transfer_page().NotifyQueueChanged();
         if (application_state->transfer_persistence) {
             application_state->transfer_persistence->Queue(snapshot);
         }

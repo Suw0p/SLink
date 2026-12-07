@@ -2110,15 +2110,7 @@ bool TerminalPage::Create(HWND parent, HINSTANCE instance) {
 }
 
 void TerminalPage::SetBounds(int x, int y, int width, int height) {
-    RECT current{};
-    if (GetWindowRect(impl_->hwnd, &current)) {
-        MapWindowPoints(nullptr, GetParent(impl_->hwnd), reinterpret_cast<POINT*>(&current), 2);
-        if (current.left == x && current.top == y && current.right - current.left == width &&
-            current.bottom - current.top == height)
-            return;
-    }
-    SetWindowPos(
-        impl_->hwnd, nullptr, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+    detail::SetChildBounds(impl_->hwnd, x, y, width, height);
 }
 
 void TerminalPage::Show(bool visible) {

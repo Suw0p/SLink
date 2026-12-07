@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cwchar>
+#include <exception>
 
 namespace SLink::ui::detail {
 namespace {
@@ -17,6 +18,35 @@ bool NameLess(const TransferFileRow& left, const TransferFileRow& right) {
 }
 
 } // namespace
+
+FileMutationSummary RunFileMutationBatch(
+    transfer::IFileEndpoint& endpoint,
+    const std::vector<transfer::FileUri>& uris,
+    const std::function<void(transfer::IFileEndpoint&, const transfer::FileUri&)>& operation,
+    const std::function<bool()>& cancelled) {
+    FileMutationSummary summary;
+    for (const auto& uri : uris) {
+        if (cancelled && cancelled()) {
+            summary.cancelled = true;
+            break;
+        }
+        try {
+            operation(endpoint, uri);
+            ++summary.succeeded;
+        } catch (const std::exception& error) {
+            ++summary.failed;
+            if (summary.first_error.empty())
+                summary.first_error = FromUtf8(uri.filename()) + L"：" + FromUtf8(error.what());
+        } catch (...) {
+            ++summary.failed;
+            if (summary.first_error.empty())
+                summary.first_error = FromUtf8(uri.filename()) + L"：未知错误";
+        }
+        if (summary.first_error.size() > 512)
+            summary.first_error.resize(512);
+    }
+    return summary;
+}
 
 std::wstring FromUtf8(const std::string_view input) {
     if (input.empty()) {

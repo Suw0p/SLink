@@ -996,8 +996,8 @@ EditorStatus RemoteDocument::UpdateText(std::string text,
 }
 
 EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
-    // 步骤 1：只允许未关闭、可编辑且 dirty 的文档进入远端 I/O；干净文档直接成功，
-    // 避免无意义的 stat、下载和写回。
+    // 步骤 1：只允许未关闭、可编辑且 dirty 的文档进入远端 I/O；干净文档仅补齐
+    // 可能尚未提交的本地恢复元数据，避免无意义的 stat、下载和写回。
     if (impl_->closed) {
         return EditorResult<SaveResult>::Failure(
             EditorStatus::Error(EditorErrc::InvalidArgument, "Document is closed"));
@@ -1007,6 +1007,10 @@ EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
             EditorStatus::Error(EditorErrc::Unsupported, "Document is read-only"));
     }
     if (!impl_->dirty) {
+        // 远端写入成功而本地恢复元数据提交失败时，dirty已清除，但checkpoint仍待重试。
+        // 再次保存只补齐本地提交，不重新上传，也不能把旧dirty恢复记录误报为已处理。
+        if (auto status = impl_->checkpoint(); !status)
+            return EditorResult<SaveResult>::Failure(std::move(status));
         return EditorResult<SaveResult>::Success({});
     }
 
@@ -1314,17 +1318,22 @@ RemoteEditorService::Open(std::shared_ptr<IFileEndpoint> endpoint, FileUri uri) 
     const auto metadata_path = cache_dir_ / (stem + ".meta");
     if (std::filesystem::exists(NativeCachePath(metadata_path))) {
         auto bytes = ReadLocalFile(metadata_path, kMaxMetadataBytes);
-        if (bytes) {
-            auto metadata = DeserializeMetadata(bytes.value());
-            if (metadata && metadata.value().dirty && metadata.value().uri == uri.to_string()) {
-                return Recover(endpoint,
-                               {uri,
-                                CommittedContentPath(metadata_path, metadata.value()),
-                                metadata_path,
-                                metadata.value().encoding,
-                                metadata.value().eol,
-                                metadata.value().revision});
-            }
+        if (!bytes)
+            return EditorResult<std::unique_ptr<RemoteDocument>>::Failure(bytes.status());
+        auto metadata = DeserializeMetadata(bytes.value());
+        if (!metadata)
+            return EditorResult<std::unique_ptr<RemoteDocument>>::Failure(metadata.status());
+        if (metadata.value().uri != uri.to_string())
+            return EditorResult<std::unique_ptr<RemoteDocument>>::Failure(EditorStatus::Error(
+                EditorErrc::CorruptCache, "Recovery metadata URI does not match"));
+        if (metadata.value().dirty) {
+            return Recover(endpoint,
+                           {uri,
+                            CommittedContentPath(metadata_path, metadata.value()),
+                            metadata_path,
+                            metadata.value().encoding,
+                            metadata.value().eol,
+                            metadata.value().revision});
         }
     }
     auto lease = DocumentCacheLease::Acquire(cache_registry_, stem);
@@ -1393,14 +1402,17 @@ RemoteEditorService::Open(std::shared_ptr<IFileEndpoint> endpoint, FileUri uri) 
 
     if (std::filesystem::exists(NativeCachePath(impl->metadata_path))) {
         auto existing = ReadLocalFile(impl->metadata_path, kMaxMetadataBytes);
-        if (existing) {
-            auto metadata = DeserializeMetadata(existing.value());
-            if (metadata && metadata.value().dirty &&
-                metadata.value().uri == impl->uri.to_string()) {
-                return EditorResult<std::unique_ptr<RemoteDocument>>::Failure(
-                    EditorStatus::Error(EditorErrc::InvalidArgument,
-                                        "Unsaved recovery data exists for this remote file"));
-            }
+        if (!existing)
+            return EditorResult<std::unique_ptr<RemoteDocument>>::Failure(existing.status());
+        auto metadata = DeserializeMetadata(existing.value());
+        // 不把无法辨认的旧记录当成干净缓存覆盖。即使原内容还能人工取回，覆盖meta
+        // 也会丢掉草稿入口；读取远端期间记录被外部改变时同样遵守此规则。
+        if (!metadata || metadata.value().uri != impl->uri.to_string())
+            return EditorResult<std::unique_ptr<RemoteDocument>>::Failure(
+                EditorStatus::Error(EditorErrc::CorruptCache, "Recovery metadata does not match"));
+        if (metadata.value().dirty) {
+            return EditorResult<std::unique_ptr<RemoteDocument>>::Failure(EditorStatus::Error(
+                EditorErrc::InvalidArgument, "Unsaved recovery data exists for this remote file"));
         }
     }
     if (auto status = impl->checkpoint(); !status) {

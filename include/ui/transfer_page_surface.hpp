@@ -43,6 +43,7 @@ struct TransferSurfaceLayout {
     int concurrency_label_x{};
     int concurrency_label_width{};
     RECT concurrency_frame{};
+    std::wstring status_text;
     std::vector<TransferSurfaceTab> tabs;
     std::vector<TransferSurfaceGroup> groups;
     std::optional<RECT> split_separator;

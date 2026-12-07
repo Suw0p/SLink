@@ -7,7 +7,6 @@
 #include <functional>
 #include <optional>
 #include <span>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -80,6 +79,27 @@ void SetRowCount(HWND table, std::size_t rows, bool preserve_scroll = true);
 [[nodiscard]] int SelectedRow(HWND table);
 [[nodiscard]] bool IsRowSelected(HWND table, int row);
 void SelectRow(HWND table, int row, bool clear_existing = true);
+// 批量恢复选区，不逐项滚动，也只发送一次选择变化通知。
+void SetSelectedRows(HWND table, std::span<const int> rows, bool notify = true);
+// 临时合并表格绘制；异常退栈同样恢复绘制，不能让控件永久停留在冻结状态。
+class ScopedRedraw final {
+public:
+    explicit ScopedRedraw(HWND table) noexcept;
+    ~ScopedRedraw();
+    ScopedRedraw(const ScopedRedraw&) = delete;
+    ScopedRedraw& operator=(const ScopedRedraw&) = delete;
+
+private:
+    HWND table_{};
+    bool suspended_{};
+};
+struct ViewportPosition {
+    std::size_t top_row{};
+    int row_offset{};
+    int horizontal_offset{};
+};
+[[nodiscard]] ViewportPosition GetViewportPosition(HWND table);
+void SetViewportPosition(HWND table, ViewportPosition position);
 void EnsureCellVisible(HWND table, std::size_t row, std::size_t column);
 void ClearSelection(HWND table);
 void SetDropTargetRow(HWND table, int row);

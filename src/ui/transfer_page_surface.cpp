@@ -136,6 +136,18 @@ void BuildTransferPageSurface(UiSurface& surface, const TransferSurfaceLayout& l
         .text = L"并发",
         .alignment = UiTextAlign::center,
     });
+    const float status_left = static_cast<float>(layout.content_left) + 10.0F * scale;
+    const float status_right = static_cast<float>(layout.concurrency_label_x) - 10.0F * scale;
+    if (!layout.status_text.empty() && status_right > status_left) {
+        surface.Add({
+            .role = UiRole::muted,
+            .bounds = UiRect(status_left,
+                             static_cast<float>(layout.queue_y),
+                             status_right,
+                             static_cast<float>(layout.queue_y + layout.queue_toolbar_height)),
+            .text = layout.status_text,
+        });
+    }
     surface.Add({
         .role = UiRole::card,
         .bounds = UiRect(static_cast<float>(layout.concurrency_frame.left),

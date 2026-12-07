@@ -3915,8 +3915,7 @@ bool EditorPage::Create(HWND parent, HINSTANCE instance) {
 }
 
 void EditorPage::SetBounds(int x, int y, int width, int height) {
-    SetWindowPos(
-        impl_->hwnd, nullptr, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+    detail::SetChildBounds(impl_->hwnd, x, y, width, height);
 }
 
 void EditorPage::Show(bool visible) {
