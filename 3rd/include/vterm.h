@@ -301,6 +301,7 @@ typedef struct {
   unsigned int    doublewidth:1;     /* DECDWL or DECDHL line */
   unsigned int    doubleheight:2;    /* DECDHL line (1=top 2=bottom) */
   unsigned int    continuation:1;    /* Line is a flow continuation of the previous */
+  unsigned int    reflow_padding:1;  /* Last cell only pads a wide-character wrap */
 } VTermLineInfo;
 
 /* Copies of VTermState fields that the 'resize' callback might have reason to
@@ -311,6 +312,7 @@ typedef struct {
 typedef struct {
   VTermPos pos;                /* current cursor position */
   VTermLineInfo *lineinfos[2]; /* [1] may be NULL */
+  int cursor_reflowed;        /* Callback supplied the final deferred-wrap state */
 } VTermStateFields;
 
 typedef struct {
@@ -533,6 +535,20 @@ typedef struct {
   VTermColor fg, bg;
 } VTermScreenCell;
 
+/* Optional SLink primary-screen reflow, including application-owned history.
+ * The callback writes preallocated output arrays and commits history only on success. */
+typedef struct {
+  int old_rows, old_cols;
+  const VTermScreenCell *old_cells;
+  const VTermLineInfo *old_lineinfo;
+  int rows, cols;
+  VTermScreenCell *cells;
+  VTermLineInfo *lineinfo;
+  VTermPos cursor;
+  int cursor_phantom;
+  int active;
+} VTermScreenReflow;
+
 typedef struct {
   int (*damage)(VTermRect rect, void *user);
   int (*moverect)(VTermRect dest, VTermRect src, void *user);
@@ -546,6 +562,10 @@ typedef struct {
   /* Optional SLink extension; replaces sb_pushline when supplied. */
   int (*sb_pushline_info)(int cols, const VTermScreenCell *cells,
                         int continuation, int wrapped, void *user);
+  /* Optional SLink extension: restore line metadata when growing the screen. */
+  int (*sb_popline_info)(int cols, VTermScreenCell *cells,
+                       int *continuation, void *user);
+  int (*reflow_primary)(VTermScreenReflow *reflow, void *user);
 } VTermScreenCallbacks;
 
 VTermScreen *vterm_obtain_screen(VTerm *vt);

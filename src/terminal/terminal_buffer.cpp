@@ -197,6 +197,7 @@ struct TerminalBuffer::Impl {
     CursorPosition saved_cursor;
     std::deque<TerminalLine> history;
     std::size_t history_bytes{};
+    std::size_t history_records{};
     std::size_t history_byte_limit{TerminalBuffer::kMaximumScrollbackBytes};
     CellAttributes attributes;
     ParseState parse_state{ParseState::Ground};
@@ -255,11 +256,19 @@ struct TerminalBuffer::Impl {
     }
 
     void TrimHistory() {
-        while (!history.empty() && (history.size() > TerminalBuffer::kMaximumScrollbackLines ||
+        while (!history.empty() && (history_records > TerminalBuffer::kMaximumScrollbackLines ||
                                     history_bytes > history_byte_limit)) {
             history_bytes -= LineBytes(history.front());
+            if (history.size() == 1 || !history[1].continuation)
+                --history_records;
             history.pop_front();
         }
+    }
+
+    void AccountHistoryPopBack() {
+        history_bytes -= LineBytes(history.back());
+        if (history.size() == 1 || !history.back().continuation)
+            --history_records;
     }
 
     void PushHistory(TerminalLine line) {
@@ -274,8 +283,11 @@ struct TerminalBuffer::Impl {
             std::vector<TerminalCell> compact(line.cells.begin(), line.cells.end());
             line.cells.swap(compact);
         }
-        history_bytes += LineBytes(line);
+        const bool new_record = history.empty() || !line.continuation;
+        const auto bytes = LineBytes(line);
         history.push_back(std::move(line));
+        history_bytes += bytes;
+        history_records += new_record;
         TrimHistory();
     }
 
@@ -673,6 +685,7 @@ struct TerminalBuffer::Impl {
             if (mode == 3) {
                 history.clear();
                 history_bytes = 0;
+                history_records = 0;
             }
             return;
         }
@@ -898,7 +911,14 @@ struct TerminalBuffer::Impl {
                     }
                 }
                 while (screen.size() < rows) {
-                    screen.push_back(BlankLine(columns));
+                    if (preserve_history && !history.empty()) {
+                        AccountHistoryPopBack();
+                        screen.insert(screen.begin(), std::move(history.back()));
+                        history.pop_back();
+                        ++cursor.row;
+                    } else {
+                        screen.push_back(BlankLine(columns));
+                    }
                 }
             };
         resize_rows(main_screen, main_cursor, !alternate);
@@ -921,6 +941,7 @@ struct TerminalBuffer::Impl {
         saved_cursor = {};
         history.clear();
         history_bytes = 0;
+        history_records = 0;
         attributes = {};
         parse_state = ParseState::Ground;
         control.clear();
@@ -946,6 +967,7 @@ struct TerminalBuffer::Impl {
         saved_cursor = {};
         history.clear();
         history_bytes = 0;
+        history_records = 0;
         attributes = {};
         parse_state = ParseState::Ground;
         control.clear();
@@ -969,8 +991,11 @@ struct TerminalBuffer::Impl {
             std::vector<TerminalCell> compact(line.cells.begin(), line.cells.end());
             line.cells.swap(compact);
         }
-        history_bytes += LineBytes(line);
+        const bool new_record = history.empty() || !line.continuation;
+        const auto bytes = LineBytes(line);
         history.push_back(std::move(line));
+        history_bytes += bytes;
+        history_records += new_record;
         TrimHistory();
     }
 };
@@ -1012,6 +1037,25 @@ void TerminalBuffer::enable_state_tracking_only() {
 }
 void TerminalBuffer::push_scrollback_line(TerminalLine line) {
     impl_->PushExternalHistory(std::move(line));
+}
+bool TerminalBuffer::pop_scrollback_line(std::size_t maximum_columns, TerminalLine& line) {
+    if (impl_->history.empty() || impl_->history.back().cells.size() > maximum_columns)
+        return false;
+    impl_->AccountHistoryPopBack();
+    line = std::move(impl_->history.back());
+    impl_->history.pop_back();
+    return true;
+}
+void TerminalBuffer::replace_scrollback(std::deque<TerminalLine> lines) {
+    impl_->history.swap(lines);
+    impl_->history_bytes = 0;
+    impl_->history_records = 0;
+    for (const auto& line : impl_->history) {
+        impl_->history_bytes += Impl::LineBytes(line);
+        if (impl_->history_records == 0 || !line.continuation)
+            ++impl_->history_records;
+    }
+    impl_->TrimHistory();
 }
 void TerminalBuffer::set_scrollback_byte_limit(const std::size_t bytes) {
     impl_->history_byte_limit = std::min(bytes, kMaximumScrollbackBytes);

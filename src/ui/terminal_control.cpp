@@ -1795,6 +1795,10 @@ struct TerminalControl::Impl {
                 CommitPendingPtyResize();
             }
         } else {
+            // 重排后旧的物理行列不再对应原文字，不能保留选区去复制另一段内容。
+            selection_start.reset();
+            selection_end.reset();
+            selection_has_extent = selecting = false;
             model.resize(rows, columns);
             view_offset = std::min(view_offset, HistorySize());
         }
@@ -1813,6 +1817,9 @@ struct TerminalControl::Impl {
         command_tracker.Suspend();
         ClearCompletion();
         ++model_generation;
+        selection_start.reset();
+        selection_end.reset();
+        selection_has_extent = selecting = false;
         model.resize(rows, columns);
         view_offset = std::min(view_offset, HistorySize());
         const HWND window = hwnd;

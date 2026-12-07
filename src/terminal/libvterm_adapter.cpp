@@ -106,18 +106,16 @@ struct LibVTermAdapter::Impl {
         screen_callbacks.bell = &OnBell;
         screen_callbacks.resize = &OnResize;
         screen_callbacks.sb_pushline_info = &OnScrollbackPush;
-        screen_callbacks.sb_popline = &OnScrollbackPop;
+        screen_callbacks.sb_popline_info = &OnScrollbackPop;
+        screen_callbacks.reflow_primary = &OnReflowPrimary;
         vterm_screen_set_callbacks(vterm_screen, &screen_callbacks, this);
         // Keep each cached row coherent. Interactive line editors frequently
         // overwrite or insert at a wide-character boundary; cell-sized damage
         // can otherwise leave the continuation half of the old glyph cached.
         vterm_screen_set_damage_merge(vterm_screen, VTERM_DAMAGE_ROW);
         vterm_screen_enable_altscreen(vterm_screen, 1);
-        // libvterm 0.3.3 的历史行重排会在某些首行仍为 continuation 的
-        // 屏幕状态下进入危险的 resize_buffer 路径。SLink 的 PTY 仍会按
-        // 新尺寸调整，只有已经绘制的旧行不再重新换行，从而避免缩放导致
-        // UI 主线程越界崩溃。库内同时保留边界修复作为第二层保护。
-        vterm_screen_enable_reflow(vterm_screen, false);
+        // 首行continuation的边界已在库内保护；旧内容必须重排，否则缩窄直接丢列。
+        vterm_screen_enable_reflow(vterm_screen, true);
         vterm_screen_reset(vterm_screen, 1);
         fallback.enable_state_tracking_only();
         UpdateLineInfo();
@@ -374,8 +372,234 @@ struct LibVTermAdapter::Impl {
         return 1;
     }
 
-    static int OnScrollbackPop(int, VTermScreenCell*, void*) {
-        return 0;
+    static int OnScrollbackPop(int columns, VTermScreenCell* cells, int* continuation, void* user) {
+        auto* self = static_cast<Impl*>(user);
+        TerminalLine line;
+        if (!self || columns <= 0 || !cells ||
+            !self->fallback.pop_scrollback_line(static_cast<std::size_t>(columns), line))
+            return 0;
+        *continuation = line.continuation;
+        // 每个返回格必须有正步长，包括空格；库内按width递增，不能留下零宽死循环。
+        for (int col = 0; col < columns; ++col)
+            cells[col] = static_cast<std::size_t>(col) < line.cells.size()
+                             ? NativeCell(line.cells[col])
+                             : BlankNativeCell();
+        self->full_damage = true;
+        return 1;
+    }
+
+    static VTermScreenCell BlankNativeCell() {
+        VTermScreenCell cell{};
+        cell.width = 1;
+        cell.fg.type = VTERM_COLOR_DEFAULT_FG;
+        cell.bg.type = VTERM_COLOR_DEFAULT_BG;
+        return cell;
+    }
+
+    static VTermScreenCell NativeCell(const TerminalCell& source) {
+        auto cell = BlankNativeCell();
+        cell.chars[0] = source.codepoint;
+        cell.width = static_cast<char>(std::max<int>(1, source.width));
+        cell.attrs.bold = source.attributes.bold;
+        cell.attrs.italic = source.attributes.italic;
+        cell.attrs.underline = source.attributes.underline;
+        cell.attrs.reverse = source.attributes.inverse;
+        cell.attrs.strike = source.attributes.strike;
+        const auto color = [](const TerminalColor& source, VTermColor& target) {
+            if (source.kind == TerminalColor::Kind::Indexed)
+                vterm_color_indexed(&target, source.index);
+            else if (source.kind == TerminalColor::Kind::Rgb)
+                vterm_color_rgb(&target, source.red, source.green, source.blue);
+        };
+        color(source.attributes.foreground, cell.fg);
+        color(source.attributes.background, cell.bg);
+        return cell;
+    }
+
+    static bool EmptyNativeCell(const VTermScreenCell& cell) {
+        return !cell.chars[0] && VTERM_COLOR_IS_DEFAULT_FG(&cell.fg) &&
+               VTERM_COLOR_IS_DEFAULT_BG(&cell.bg) && !cell.attrs.bold && !cell.attrs.underline &&
+               !cell.attrs.italic && !cell.attrs.reverse && !cell.attrs.strike && !cell.attrs.blink;
+    }
+
+    // 主屏和应用历史一起重排，避免先把长行整组挤入历史、随后又因没有空余行而无法回填。
+    // 流式输出只缓存一屏原生格；更早的行立即压缩为有界历史，不复制整份历史为原生格。
+    static int OnReflowPrimary(VTermScreenReflow* request, void* user) noexcept {
+        auto& self = *static_cast<Impl*>(user);
+        try {
+            auto& r = *request;
+            struct Row {
+                std::vector<VTermScreenCell> cells;
+                int used{};
+                bool continuation{}, padding{};
+            };
+            const auto blank = BlankNativeCell();
+            std::deque<Row> visible;
+            std::deque<TerminalLine> history;
+            std::size_t history_bytes = 0, history_records = 0, emitted_rows = 0;
+            const auto budget = self.fallback.scrollback_byte_limit();
+            Row row{std::vector<VTermScreenCell>(r.cols, blank)};
+            bool started = false, cursor_found = false;
+            std::size_t cursor_row = 0;
+            int cursor_col = 0, cursor_phantom = 0;
+            const auto mark_cursor = [&] {
+                cursor_found = true;
+                cursor_row = emitted_rows;
+                cursor_col = std::min(row.used, r.cols - 1);
+                cursor_phantom = row.used == r.cols;
+            };
+            const auto finish = [&](bool wrapped) {
+                visible.push_back(std::move(row));
+                ++emitted_rows;
+                if (visible.size() > static_cast<std::size_t>(r.rows)) {
+                    const auto& oldest = visible.front();
+                    if (budget) {
+                        TerminalLine line;
+                        line.continuation = oldest.continuation;
+                        // 下一行的continuation才是软折行边界，中文补位不进入历史文本。
+                        line.wrapped = visible[1].continuation;
+                        line.cells.reserve(oldest.used);
+                        bool tail = false;
+                        for (int col = 0; col < oldest.used; ++col) {
+                            auto converted = ConvertCell(oldest.cells[col]);
+                            if (tail) {
+                                converted.codepoint = 0;
+                                converted.width = 0;
+                                tail = false;
+                            } else {
+                                tail = converted.width == 2;
+                            }
+                            line.cells.push_back(converted);
+                        }
+                        history_bytes +=
+                            sizeof(TerminalLine) + line.cells.capacity() * sizeof(TerminalCell);
+                        if (history.empty() || !line.continuation)
+                            ++history_records;
+                        history.push_back(std::move(line));
+                        while (!history.empty() &&
+                               (history_records > TerminalBuffer::kMaximumScrollbackLines ||
+                                history_bytes > budget)) {
+                            history_bytes -=
+                                sizeof(TerminalLine) +
+                                history.front().cells.capacity() * sizeof(TerminalCell);
+                            if (history.size() == 1 || !history[1].continuation)
+                                --history_records;
+                            history.pop_front();
+                        }
+                    }
+                    visible.pop_front();
+                }
+                row = Row{std::vector<VTermScreenCell>(r.cols, blank), 0, wrapped};
+            };
+            // 每个源行都保留显式空格，只有未使用的格和宽字符折行补位不计入逻辑长度。
+            const auto source_row = [&](int used, bool continuation, auto get_cell, int anchor) {
+                if (started && !continuation)
+                    finish(false);
+                if (!started) {
+                    started = true;
+                    row.continuation = continuation;
+                }
+                int col = 0;
+                while (col < used) {
+                    auto cell = get_cell(col);
+                    if (cell.chars[0] == UINT32_MAX) {
+                        ++col;
+                        continue;
+                    }
+                    const int width = std::clamp<int>(cell.width, 1, std::min(2, r.cols));
+                    if (row.used + width > r.cols) {
+                        row.padding = row.used < r.cols;
+                        finish(true);
+                    }
+                    if (anchor >= col && anchor < col + width) {
+                        mark_cursor();
+                        cursor_col += anchor - col;
+                    }
+                    cell.width = static_cast<char>(width);
+                    row.cells[row.used++] = cell;
+                    if (width == 2) {
+                        auto tail = cell;
+                        tail.chars[0] = UINT32_MAX;
+                        tail.chars[1] = 0;
+                        tail.width = 1;
+                        row.cells[row.used++] = tail;
+                    }
+                    col += std::max<int>(1, cell.width);
+                }
+                if (anchor >= used) {
+                    // 光标可由Tab/CSI移入未写入的空白列，空白偏移也必须跨行重排。
+                    while (anchor > used) {
+                        if (row.used == r.cols)
+                            finish(true);
+                        ++row.used;
+                        --anchor;
+                    }
+                    mark_cursor();
+                }
+            };
+            for (const auto& line : self.fallback.scrollback()) {
+                int used = SafeInt(line.cells.size());
+                while (used > 0 && !line.wrapped && line.cells[used - 1].codepoint == 0 &&
+                       line.cells[used - 1].attributes == CellAttributes{})
+                    --used;
+                source_row(
+                    used,
+                    line.continuation,
+                    [&](int col) {
+                        return NativeCell(line.cells[col]);
+                    },
+                    -1);
+            }
+            int last = std::clamp(r.cursor.row, 0, r.old_rows - 1);
+            for (int line = last + 1; line < r.old_rows; ++line)
+                for (int col = 0; col < r.old_cols; ++col)
+                    if (!EmptyNativeCell(r.old_cells[line * r.old_cols + col])) {
+                        last = line;
+                        break;
+                    }
+            for (int line = 0; line <= last; ++line) {
+                const auto* cells = r.old_cells + line * r.old_cols;
+                const bool continuation = r.old_lineinfo && r.old_lineinfo[line].continuation;
+                const bool wrapped = line + 1 < r.old_rows && r.old_lineinfo &&
+                                     r.old_lineinfo[line + 1].continuation;
+                const bool padding = r.old_lineinfo && r.old_lineinfo[line].reflow_padding &&
+                                     EmptyNativeCell(cells[r.old_cols - 1]);
+                int used = r.old_cols - (padding ? 1 : 0);
+                if (!wrapped)
+                    while (used && EmptyNativeCell(cells[used - 1]))
+                        --used;
+                const int anchor = line == r.cursor.row ? r.cursor.col + r.cursor_phantom : -1;
+                source_row(
+                    used,
+                    continuation,
+                    [&](int col) {
+                        return cells[col];
+                    },
+                    anchor);
+            }
+            finish(false);
+            std::fill(r.cells, r.cells + r.rows * r.cols, blank);
+            std::fill(r.lineinfo, r.lineinfo + r.rows, VTermLineInfo{});
+            int line = 0;
+            for (const auto& output : visible) {
+                std::copy(output.cells.begin(), output.cells.end(), r.cells + line * r.cols);
+                r.lineinfo[line].continuation = output.continuation;
+                r.lineinfo[line].reflow_padding = output.padding;
+                ++line;
+            }
+            const auto screen_start = emitted_rows - visible.size();
+            r.cursor.row = cursor_found && cursor_row >= screen_start
+                               ? static_cast<int>(cursor_row - screen_start)
+                               : 0;
+            r.cursor.row = std::clamp(r.cursor.row, 0, r.rows - 1);
+            r.cursor.col = std::clamp(cursor_col, 0, r.cols - 1);
+            r.cursor_phantom = cursor_phantom;
+            self.fallback.replace_scrollback(std::move(history));
+            return 1;
+        } catch (...) {
+            // 分配失败不提交历史；原有VT路径仍可保留旧屏幕，异常不能穿过C回调。
+            return 0;
+        }
     }
 };
 

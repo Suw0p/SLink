@@ -96,6 +96,7 @@ using TerminalEventCallback = std::function<void(const TerminalEvent&)>;
 // 行数和字节数同时设限，防止超长宽字符行绕过单纯的行数限制。
 class TerminalBuffer final {
 public:
+    // 按原始逻辑行计数；显示折行不额外消耗记录额度，实际内存仍受字节上限限制。
     static constexpr std::size_t kMaximumScrollbackLines = 10'000;
     static constexpr std::size_t kMaximumScrollbackBytes = 32ULL * 1024ULL * 1024ULL;
 
@@ -117,6 +118,10 @@ public:
     // 屏幕解析器，回滚行由 libvterm 回调提供。
     void enable_state_tracking_only();
     void push_scrollback_line(TerminalLine line);
+    // 扩大屏幕时取回最近的完整历史行；放不下时不弹出，避免截断旧行。
+    bool pop_scrollback_line(std::size_t maximum_columns, TerminalLine& line);
+    // 一次提交已按原预算整理的历史；不改变会话模式和事件解析状态。
+    void replace_scrollback(std::deque<TerminalLine> lines);
     void set_scrollback_byte_limit(std::size_t bytes);
     [[nodiscard]] std::size_t scrollback_byte_limit() const noexcept;
 

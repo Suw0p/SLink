@@ -2062,7 +2062,8 @@ static int on_resize(int rows, int cols, void *user)
   if(state->pos.col >= cols)
     state->pos.col = cols - 1;
 
-  updatecursor(state, &oldpos, 1);
+  /* A primary reflow already mapped both position and deferred wrap. */
+  updatecursor(state, &oldpos, !fields.cursor_reflowed);
 
   return 1;
 }
