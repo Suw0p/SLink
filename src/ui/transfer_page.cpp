@@ -533,6 +533,10 @@ struct TransferPage::Impl {
             load_epoch->store(generation, std::memory_order_release);
             return generation;
         }
+        void InvalidateDirectoryLoad() {
+            NextLoadGeneration();
+            loading = false;
+        }
         std::wstring title;
         transfer::FileUri location;
         std::shared_ptr<transfer::IFileEndpoint> endpoint;
@@ -1186,7 +1190,7 @@ struct TransferPage::Impl {
         KillTimer(window, kTabMotionTimerId);
         layout_timer_pending = false;
         for (auto& pane : panes)
-            pane.NextLoadGeneration();
+            pane.InvalidateDirectoryLoad();
         {
             std::unique_lock lock(async_lifetime->mutex);
             async_lifetime->alive = false;
@@ -3983,7 +3987,7 @@ struct TransferPage::Impl {
         const unsigned closing_group = GroupOf(index);
         const TransferPaneId previous_active_id = active_pane_id;
         DestroyWindow(it->container);
-        it->NextLoadGeneration();
+        it->InvalidateDirectoryLoad();
         panes.erase(it);
         if (index < pane_groups.size()) {
             pane_groups.erase(pane_groups.begin() + static_cast<std::ptrdiff_t>(index));
@@ -4931,6 +4935,8 @@ bool TransferPage::BindPaneEndpoint(const TransferPaneId id,
     if (!pane || !endpoint || !endpoint->accepts(location)) {
         return false;
     }
+    // 绑定是新的端点身份，即使URI相同也不能复用旧连接尚未返回的目录请求。
+    pane->InvalidateDirectoryLoad();
     pane->endpoint = std::move(endpoint);
     pane->view_state = {ViewPhase::Loading, L"正在加载目录…", ViewRecoveryAction::None};
     return impl_->RequestList(*pane, std::move(location));
@@ -4945,6 +4951,8 @@ void TransferPage::SetPaneViewState(const TransferPaneId id, ViewState state) {
     if (pane->view_state.phase == ViewPhase::Connecting ||
         pane->view_state.phase == ViewPhase::Disconnected ||
         pane->view_state.phase == ViewPhase::Error) {
+        pane->InvalidateDirectoryLoad();
+        pane->endpoint.reset();
         impl_->PopulateUnboundRemote(*pane);
     }
     InvalidateRect(impl_->hwnd, nullptr, FALSE);

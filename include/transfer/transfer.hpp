@@ -97,6 +97,11 @@ using CancellableEndpointResolver = std::function<std::shared_ptr<IFileEndpoint>
     const FileUri& uri, std::shared_ptr<const std::atomic_bool> cancellation)>;
 using TransferObserver = std::function<void(TransferJob snapshot)>;
 
+// 诊断用缓冲池快照，包含活动、闲置及正在归还的实际容量，不影响传输调度。
+struct TransferBufferStatistics {
+    std::size_t resident_bytes{}, cached_bytes{}, peak_bytes{};
+};
+
 // 文件级并行传输调度器。
 //
 // TransferJob 是持久化父任务；递归目录会被拆成仅驻内存的扫描、建目录、复制文件和
@@ -166,6 +171,10 @@ public:
     [[nodiscard]] std::size_t concurrency() const noexcept;
     // 仅诊断活跃执行线程，不包含已结束但尚未回收的原生句柄。
     [[nodiscard]] std::size_t background_thread_count() const noexcept;
+    [[nodiscard]] TransferBufferStatistics buffer_statistics() const noexcept;
+#ifdef SLINK_TRANSFER_TESTS
+    void FailThreadStartsForTesting(unsigned count);
+#endif
     [[nodiscard]] std::optional<TransferJob> get(TransferId id) const;
     [[nodiscard]] std::vector<TransferJob> jobs() const;
     [[nodiscard]] TransferJobSnapshot job_snapshot(std::uint64_t after_revision = 0) const;

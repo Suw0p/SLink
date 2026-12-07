@@ -15,6 +15,7 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -183,11 +184,10 @@ private:
 template <typename Checkpoint>
 std::array<std::uint8_t, 32> digest(IFileEndpoint& endpoint,
                                     const FileUri& uri,
-                                    const std::size_t buffer_size,
+                                    std::span<std::byte> buffer,
                                     Checkpoint checkpoint) {
     Sha256 hash;
     auto stream = endpoint.open_read(uri);
-    std::vector<std::byte> buffer(buffer_size);
     for (;;) {
         checkpoint();
         const auto count = stream->read(buffer);
@@ -207,10 +207,10 @@ template <typename Checkpoint>
 std::array<std::uint8_t, 32> prefix_digest(IFileEndpoint& endpoint,
                                            const FileUri& uri,
                                            std::uint64_t length,
+                                           std::span<std::byte> buffer,
                                            Checkpoint checkpoint) {
     Sha256 hash;
     auto input = endpoint.open_read(uri);
-    std::vector<std::byte> buffer(128 * 1024);
     while (length != 0) {
         checkpoint();
         const auto available =
@@ -321,14 +321,121 @@ public:
     struct FileBuffer {
         std::unique_ptr<std::byte[]> bytes;
         std::size_t capacity{};
-        std::span<std::byte> Get(std::size_t size) {
-            if (capacity < size) {
-                // 读流只可使用返回的有效字节，不必为每个小文件重复清零1-4MiB。
-                bytes = std::make_unique_for_overwrite<std::byte[]>(size);
-                capacity = size;
+    };
+
+    // 缓冲属于正在复制的文件，而非线程。等待连接租约的线程不能继续占用上一文件的缓冲。
+    // 全局驻留上限32MiB（8×4MiB），闲置缓存至多16MiB；最后一个文件worker退出时清空。
+    class FileBufferPool {
+    public:
+        static constexpr std::size_t kMaximumBytes = kMaxConcurrency * kMaxBufferBytes;
+        static constexpr std::size_t kMaximumCachedBytes = 4 * kMaxBufferBytes;
+        struct Lease {
+            FileBufferPool& owner;
+            FileBuffer buffer;
+            std::size_t requested{};
+            Lease(const Lease&) = delete;
+            Lease& operator=(const Lease&) = delete;
+            Lease(FileBufferPool& pool, FileBuffer value, std::size_t size) noexcept
+                : owner(pool), buffer(std::move(value)), requested(size) {}
+            ~Lease() {
+                owner.Return(std::move(buffer));
             }
-            return {bytes.get(), size};
+            std::span<std::byte> span() const noexcept {
+                return {buffer.bytes.get(), requested};
+            }
+        };
+
+        Lease Acquire(std::size_t size) {
+            for (;;) {
+                std::unique_lock lock(mutex_);
+                auto best = cached_.end();
+                for (auto item = cached_.begin(); item != cached_.end(); ++item)
+                    if (item->bytes && item->capacity >= size &&
+                        (best == cached_.end() || item->capacity < best->capacity))
+                        best = item;
+                if (best != cached_.end()) {
+                    auto buffer = std::move(*best);
+                    cached_bytes_ -= buffer.capacity;
+                    *best = {};
+                    return Lease(*this, std::move(buffer), size);
+                }
+                // 没有可复用的大块时先淘汰小块，避免混合文件大小使缓存碎片叠加到活动内存。
+                if (cached_bytes_ != 0) {
+                    lock.unlock();
+                    ClearIdle();
+                    continue;
+                }
+                if (size > kMaximumBytes - resident_bytes_ && retiring_bytes_ != 0) {
+                    changed_.wait(lock, [&] {
+                        return size <= kMaximumBytes - resident_bytes_ || retiring_bytes_ == 0;
+                    });
+                    continue;
+                }
+                if (size > kMaximumBytes - resident_bytes_)
+                    throw std::runtime_error("Transfer buffer budget exhausted");
+                resident_bytes_ += size; // 先预留预算；并发分配也不得突破总上限。
+                peak_bytes_ = (std::max)(peak_bytes_, resident_bytes_);
+                break;
+            }
+            try {
+                auto bytes = std::make_unique_for_overwrite<std::byte[]>(size);
+                return Lease(*this, {std::move(bytes), size}, size);
+            } catch (...) {
+                std::scoped_lock lock(mutex_);
+                resident_bytes_ -= size;
+                changed_.notify_all();
+                throw;
+            }
         }
+
+        void ClearIdle() noexcept {
+            std::array<FileBuffer, kMaxConcurrency> retired;
+            std::size_t released{};
+            {
+                std::scoped_lock lock(mutex_);
+                retired.swap(cached_);
+                released = cached_bytes_;
+                retiring_bytes_ += released;
+                cached_bytes_ = 0;
+            }
+            retired = {}; // 在物理释放完成之前仍占预算，不能让并发分配突破上限。
+            FinishRetiring(released);
+        }
+
+        TransferBufferStatistics Statistics() const noexcept {
+            std::scoped_lock lock(mutex_);
+            return {resident_bytes_, cached_bytes_, peak_bytes_};
+        }
+
+    private:
+        void Return(FileBuffer buffer) noexcept {
+            {
+                std::scoped_lock lock(mutex_);
+                const auto empty =
+                    std::find_if(cached_.begin(), cached_.end(), [](const auto& item) {
+                        return !item.bytes;
+                    });
+                if (buffer.capacity <= kMaximumCachedBytes - cached_bytes_ &&
+                    empty != cached_.end()) {
+                    cached_bytes_ += buffer.capacity;
+                    *empty = std::move(buffer);
+                    return;
+                }
+                retiring_bytes_ += buffer.capacity;
+            }
+            buffer.bytes.reset();
+            FinishRetiring(buffer.capacity);
+        }
+        void FinishRetiring(std::size_t bytes) noexcept {
+            std::scoped_lock lock(mutex_);
+            resident_bytes_ -= bytes;
+            retiring_bytes_ -= bytes;
+            changed_.notify_all();
+        }
+        mutable std::mutex mutex_;
+        std::condition_variable changed_;
+        std::array<FileBuffer, kMaxConcurrency> cached_;
+        std::size_t resident_bytes_{}, cached_bytes_{}, retiring_bytes_{}, peak_bytes_{};
     };
 
     struct Control {
@@ -406,11 +513,41 @@ public:
         return found->second;
     }
 
-    void add_job_order_locked(const TransferId id) {
-        if (std::ranges::find(job_order, id) == job_order.end()) {
+    void register_job_locked(const std::shared_ptr<Control>& control, bool start_threads) {
+        // 调度锁保证worker看不到半提交任务。所有可能抛异常的登记/通知/建线程完成后，
+        // 才推进修订号；任何失败都按反序撤回，既不遗留幽灵任务，也不影响已有任务。
+        if (job_revision > (std::numeric_limits<std::uint64_t>::max)() - 2)
+            throw std::overflow_error("Transfer revision space is exhausted");
+        const auto id = control->job.id;
+        const auto [item, inserted] = controls.emplace(id, control);
+        if (!inserted)
+            throw std::invalid_argument("Duplicate transfer id");
+        bool ordered{}, changed_record{}, notified{};
+        try {
             job_order.push_back(id);
-            job_structure_revision = ++job_revision;
+            ordered = true;
+            job_changes.emplace_back(job_revision + 2, id);
+            changed_record = true;
+            if (observer) {
+                notifications.push_back(control->job);
+                notified = true;
+            }
+            if (start_threads)
+                ensure_threads_locked();
+        } catch (...) {
+            if (notified)
+                notifications.pop_back();
+            if (changed_record)
+                job_changes.pop_back();
+            if (ordered)
+                job_order.pop_back();
+            controls.erase(item);
+            throw;
         }
+        job_structure_revision = job_revision + 1;
+        job_revision += 2;
+        while (job_changes.size() > kMaximumDetailChanges)
+            job_changes.pop_front();
     }
 
     void ensure_threads_locked() {
@@ -428,6 +565,13 @@ public:
         reap(discovery_workers);
         reap(workers);
         const auto start = [this](auto& slots, bool discovery) {
+#ifdef SLINK_TRANSFER_TESTS
+            if (rejected_thread_starts != 0) {
+                --rejected_thread_starts;
+                throw std::system_error(
+                    std::make_error_code(std::errc::resource_unavailable_try_again));
+            }
+#endif
             auto slot = std::make_unique<ThreadSlot>();
             auto* raw = slot.get();
             slots.push_back(std::move(slot));
@@ -485,7 +629,7 @@ public:
         }
         for (;;) {
             TransferJob snapshot;
-            TransferObserver callback;
+            std::shared_ptr<const TransferObserver> callback;
             {
                 std::scoped_lock lock(mutex);
                 if (notifications.empty()) {
@@ -499,7 +643,7 @@ public:
             if (!callback)
                 continue;
             try {
-                callback(std::move(snapshot));
+                (*callback)(std::move(snapshot));
             } catch (...) {}
         }
     }
@@ -1046,11 +1190,26 @@ public:
         scan_directories(control);
     }
 
+    template <typename Checkpoint>
+    auto
+    hash_file(IFileEndpoint& endpoint, const FileUri& uri, std::size_t size, Checkpoint check) {
+        auto lease = buffers.Acquire(size);
+        return digest(endpoint, uri, lease.span(), check);
+    }
+
+    template <typename Checkpoint>
+    auto hash_prefix(IFileEndpoint& endpoint,
+                     const FileUri& uri,
+                     std::uint64_t length,
+                     Checkpoint check) {
+        auto lease = buffers.Acquire(128 * 1024);
+        return prefix_digest(endpoint, uri, length, lease.span(), check);
+    }
+
     void copy_file(const std::shared_ptr<Control>& control,
                    IFileEndpoint& source_endpoint,
                    IFileEndpoint& target_endpoint,
-                   FileWork& work,
-                   FileBuffer& reusable_buffer) {
+                   FileWork& work) {
         FileUri target = work.prepared ? work.actual_target : work.target;
         if (!work.root) {
             const auto boundary = target_endpoint.canonical(control->job.effective_target);
@@ -1093,9 +1252,8 @@ public:
                         checkpoint(control, detail);
                     };
                     const auto source_prefix =
-                        prefix_digest(source_endpoint, work.source, offset, check);
-                    const auto target_prefix =
-                        prefix_digest(target_endpoint, target, offset, check);
+                        hash_prefix(source_endpoint, work.source, offset, check);
+                    const auto target_prefix = hash_prefix(target_endpoint, target, offset, check);
                     const auto source_now = source_endpoint.stat(work.source);
                     const auto target_now = target_endpoint.stat(target);
                     if (source_now.kind != FileKind::Regular ||
@@ -1136,8 +1294,8 @@ public:
                 checkpoint(control, detail);
             };
             if (work.position != 0 &&
-                prefix_digest(source_endpoint, work.source, work.position, check) !=
-                    prefix_digest(target_endpoint, work.write_target, work.position, check))
+                hash_prefix(source_endpoint, work.source, work.position, check) !=
+                    hash_prefix(target_endpoint, work.write_target, work.position, check))
                 throw std::runtime_error("Paused transfer prefix changed");
         }
         const bool staged = work.staged;
@@ -1161,11 +1319,13 @@ public:
                     ? TransferManager::adaptive_buffer_size(work.metadata.size)
                     : configured_buffer_size;
             if (!work.copy_complete) {
+                // 两端租约已取得才借缓冲；结束/异常先归还缓冲，再由调用者释放连接。
+                auto lease = buffers.Acquire(task_buffer_size);
+                auto buffer = lease.span();
                 auto input = source_endpoint.open_read(work.source, offset);
                 auto output = target_endpoint.open_write(write_target, offset, offset == 0);
                 work.write_started = true;
                 output->set_cancellation_flag(control->cancellation_flag);
-                auto buffer = reusable_buffer.Get(task_buffer_size);
                 try {
                     for (;;) {
                         checkpoint(control, work.detail);
@@ -1196,17 +1356,17 @@ public:
             }
             // 已有前缀可能在预检后被外部改写；续传必须做完整校验，不能以大小相同报成功。
             if ((control->job.spec.verify_sha256 || work.initial_offset != 0 || work.resumed) &&
-                digest(source_endpoint,
-                       work.source,
-                       task_buffer_size,
-                       [this, &control, detail = work.detail] {
-                           checkpoint(control, detail);
-                       }) != digest(target_endpoint,
-                                    write_target,
-                                    task_buffer_size,
-                                    [this, &control, detail = work.detail] {
-                                        checkpoint(control, detail);
-                                    })) {
+                hash_file(source_endpoint,
+                          work.source,
+                          task_buffer_size,
+                          [this, &control, detail = work.detail] {
+                              checkpoint(control, detail);
+                          }) != hash_file(target_endpoint,
+                                          write_target,
+                                          task_buffer_size,
+                                          [this, &control, detail = work.detail] {
+                                              checkpoint(control, detail);
+                                          })) {
                 throw std::runtime_error("SHA-256 verification failed");
             }
             checkpoint(control, work.detail);
@@ -1265,14 +1425,14 @@ public:
                 {
                     auto endpoint = resolve_endpoint(control, copied.target);
                     target_hash =
-                        digest(*endpoint, copied.target, kMinBufferBytes, [this, &control] {
+                        hash_file(*endpoint, copied.target, kMinBufferBytes, [this, &control] {
                             checkpoint(control);
                         });
                 }
                 auto endpoint = resolve_endpoint(control, copied.source);
                 const auto before = endpoint->stat(copied.source);
                 const auto source_hash =
-                    digest(*endpoint, copied.source, kMinBufferBytes, [this, &control] {
+                    hash_file(*endpoint, copied.source, kMinBufferBytes, [this, &control] {
                         checkpoint(control);
                     });
                 const auto after = endpoint->stat(copied.source);
@@ -1618,7 +1778,6 @@ public:
     void worker_loop(ThreadSlot& slot) {
         // 工作线程只在锁内领取/更新状态，实际端点获取和文件 I/O 全部在锁外执行。
         // 完成后再汇总父任务与详情状态，observer 也始终在释放管理器锁后调用。
-        FileBuffer reusable_buffer; // 仅属于本线程，空闲退出时连同缓冲一起释放。
         for (;;) {
             std::shared_ptr<Control> control;
             FileWork file;
@@ -1633,6 +1792,10 @@ public:
                 if (!ready) {
                     slot.finished = true;
                     --live_file_workers;
+                    const bool last = live_file_workers == 0;
+                    lock.unlock();
+                    if (last)
+                        buffers.ClearIdle();
                     return;
                 }
                 if (!metadata_cleanup.empty()) {
@@ -1685,7 +1848,7 @@ public:
                         source_endpoint = resolve_endpoint(control, file.source);
                         target_endpoint = resolve_endpoint(control, file.target);
                     }
-                    copy_file(control, *source_endpoint, *target_endpoint, file, reusable_buffer);
+                    copy_file(control, *source_endpoint, *target_endpoint, file);
                 } else {
                     finalize(control);
                 }
@@ -1761,9 +1924,16 @@ public:
     }
 
     void SetObserver(TransferObserver callback) {
-        std::scoped_lock lock(mutex);
-        observer = std::move(callback);
-        notifications.clear();
+        // 分配在更换前完成，消费通知时只复制shared_ptr。接受任务之后不应再因复制
+        // 大型std::function抛出bad_alloc，尤其不能穿出noexcept的dispatch入口。
+        auto replacement =
+            callback ? std::make_shared<const TransferObserver>(std::move(callback)) : nullptr;
+        {
+            std::scoped_lock lock(mutex);
+            observer.swap(replacement);
+            notifications.clear();
+        }
+        // 旧回调可能捕获会重入管理器的资源，在锁外析构。
     }
 
     void Stop() {
@@ -1808,6 +1978,7 @@ public:
                 if (worker->thread.joinable())
                     worker->thread.join();
             }
+            buffers.ClearIdle();
             {
                 std::scoped_lock lock(mutex);
                 for (auto& [id, control] : controls) {
@@ -1825,6 +1996,7 @@ public:
     CleanupEndpointResolver cleanup_resolver;
     std::size_t concurrency_limit;
     std::size_t configured_buffer_size;
+    FileBufferPool buffers;
     mutable std::mutex mutex;
     mutable std::condition_variable changed;
     bool stopping{};
@@ -1842,7 +2014,10 @@ public:
     std::size_t discovery_round_robin{};
     std::vector<std::unique_ptr<ThreadSlot>> discovery_workers, workers;
     std::size_t live_discovery_workers{}, live_file_workers{};
-    TransferObserver observer;
+#ifdef SLINK_TRANSFER_TESTS
+    unsigned rejected_thread_starts{};
+#endif
+    std::shared_ptr<const TransferObserver> observer;
     std::deque<TransferJob> notifications;
     bool dispatching_notifications{};
     std::uint64_t job_revision{1};
@@ -1877,6 +2052,17 @@ std::size_t TransferManager::background_thread_count() const noexcept {
     return impl_->live_file_workers + impl_->live_discovery_workers;
 }
 
+TransferBufferStatistics TransferManager::buffer_statistics() const noexcept {
+    return impl_->buffers.Statistics();
+}
+
+#ifdef SLINK_TRANSFER_TESTS
+void TransferManager::FailThreadStartsForTesting(unsigned count) {
+    std::scoped_lock lock(impl_->mutex);
+    impl_->rejected_thread_starts = count;
+}
+#endif
+
 TransferId TransferManager::enqueue(TransferSpec spec) {
     validate_transfer_paths(spec);
     TransferId id{};
@@ -1889,15 +2075,12 @@ TransferId TransferManager::enqueue(TransferSpec spec) {
             throw std::overflow_error("Transfer id space is exhausted");
         }
         id = impl_->next_id;
-        impl_->next_id = id == (std::numeric_limits<TransferId>::max)() ? 0 : id + 1;
         auto control = std::make_shared<Impl::Control>();
         control->job.id = id;
         control->job.effective_target = spec.target;
         control->job.spec = std::move(spec);
-        impl_->controls.emplace(id, control);
-        impl_->add_job_order_locked(id);
-        impl_->ensure_threads_locked();
-        impl_->queue_notification_locked(control->job);
+        impl_->register_job_locked(control, true);
+        impl_->next_id = id == (std::numeric_limits<TransferId>::max)() ? 0 : id + 1;
     }
     impl_->changed.notify_all();
     impl_->dispatch_notifications();
@@ -1932,12 +2115,10 @@ TransferId TransferManager::restore(TransferJob snapshot) {
         control->job.id = id;
         control->restored = true;
         control->pause_requested = control->job.state == TransferState::Paused;
-        impl_->controls.emplace(id, control);
-        impl_->add_job_order_locked(id);
+        impl_->register_job_locked(control, false);
         if (impl_->next_id != 0 && id >= impl_->next_id) {
             impl_->next_id = id == (std::numeric_limits<TransferId>::max)() ? 0 : id + 1;
         }
-        impl_->queue_notification_locked(control->job);
     }
     impl_->changed.notify_all();
     impl_->dispatch_notifications();
