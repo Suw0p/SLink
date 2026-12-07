@@ -66,6 +66,15 @@ class IFileEndpoint {
 public:
     virtual ~IFileEndpoint() = default;
 
+    // UI归还持有的引用。普通/本地端点可直接释放；阻塞或线程亲和的代理必须重写。
+    // 成功会清空owner；调度失败必须保留原引用，调用方禁用端点后可重试，不能在UI强行析构。
+    virtual bool try_release_async(std::shared_ptr<IFileEndpoint>& owner) noexcept {
+        if (owner.get() != this)
+            return false;
+        owner.reset();
+        return true;
+    }
+
     [[nodiscard]] virtual bool accepts(const FileUri& uri) const noexcept = 0;
     [[nodiscard]] virtual bool available() const noexcept = 0;
     [[nodiscard]] virtual std::vector<DirectoryEntry> list(const FileUri& directory) = 0;

@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <thread>
+#include <utility>
 
 namespace SLink::ssh {
 
@@ -96,6 +97,20 @@ public:
     NetworkReactor& operator=(const NetworkReactor&) = delete;
 
     [[nodiscard]] ReactorTaskHandle submit(ReactorTask task, ReactorCompletion completion = {});
+    // 只转移所有权，不等远程I/O。成功入队后清空value；失败保持value不变。
+    // 即使shutdown取消了该任务，捕获对象仍在Reactor线程、退出前销毁。
+    // Reactor本身须由外部所有者保留到shutdown/join完成，不能用于回收Reactor自身。
+    template <typename T> void release_on_reactor(std::shared_ptr<T>& value) {
+        if (!value)
+            return;
+        if (is_reactor_thread()) {
+            value.reset();
+            return;
+        }
+        release_on_reactor_impl([&value](std::shared_ptr<void>& destination) noexcept {
+            destination = std::move(value);
+        });
+    }
     // 纯唤醒闭包，不借用尚未从 submit 返回/发布的任务句柄；关闭后安全失效。
     [[nodiscard]] std::function<void()> make_waker() const;
     void shutdown();
@@ -128,6 +143,7 @@ public:
     bind_session_waiter_non_interruptible(const std::shared_ptr<SshSession>& session);
 
 private:
+    void release_on_reactor_impl(const std::function<void(std::shared_ptr<void>&)>& transfer);
     class Impl;
     std::shared_ptr<Impl> impl_;
 };

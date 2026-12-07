@@ -540,6 +540,7 @@ struct TransferPage::Impl {
         std::wstring title;
         transfer::FileUri location;
         std::shared_ptr<transfer::IFileEndpoint> endpoint;
+        bool endpoint_disabled{}; // 释放提交失败时仍保留引用，但不能继续用于浏览或文件操作。
         HWND container{};
         HWND title_control{};
         HWND up_button{};
@@ -1189,8 +1190,10 @@ struct TransferPage::Impl {
         KillTimer(window, kLayoutTimerId);
         KillTimer(window, kTabMotionTimerId);
         layout_timer_pending = false;
-        for (auto& pane : panes)
+        for (auto& pane : panes) {
             pane.InvalidateDirectoryLoad();
+            (void)ReleasePaneEndpoint(pane);
+        }
         {
             std::unique_lock lock(async_lifetime->mutex);
             async_lifetime->alive = false;
@@ -1213,6 +1216,16 @@ struct TransferPage::Impl {
             return pane.id == id;
         });
         return it == panes.end() ? nullptr : &*it;
+    }
+
+    bool ReleasePaneEndpoint(Pane& pane) noexcept {
+        pane.endpoint_disabled = true;
+        if (!pane.endpoint)
+            return true;
+        if (pane.endpoint->try_release_async(pane.endpoint))
+            return true;
+        OutputDebugStringW(L"SLink: endpoint retirement deferred; owner queue is unavailable.\n");
+        return false;
     }
 
     const Pane* FindPane(const TransferPaneId id) const {
@@ -2807,8 +2820,8 @@ struct TransferPage::Impl {
                                      : MF_ENABLED),
                     kContextPaste,
                     L"粘贴\tCtrl+V");
-        const bool can_create =
-            pane.endpoint && !pane.showing_this_pc && (!pane.local || pane.location.path() != "/");
+        const bool can_create = pane.endpoint && !pane.endpoint_disabled && !pane.showing_this_pc &&
+                                (!pane.local || pane.location.path() != "/");
         AppendMenuW(create_menu, MF_STRING, kContextCreateDirectory, L"新建文件夹");
         AppendMenuW(create_menu, MF_STRING, kContextCreateFile, L"新建文件");
         AppendMenuW(menu,
@@ -3144,7 +3157,8 @@ struct TransferPage::Impl {
 
     void BeginCreate(Pane& pane, const bool directory) {
         CancelInlineEdit();
-        if (!pane.endpoint || pane.showing_this_pc || (pane.local && pane.location.path() == "/")) {
+        if (!pane.endpoint || pane.endpoint_disabled || pane.showing_this_pc ||
+            (pane.local && pane.location.path() == "/")) {
             Report(L"当前目录不能新建项目");
             return;
         }
@@ -3625,7 +3639,7 @@ struct TransferPage::Impl {
                 std::vector<transfer::FileUri> uris,
                 std::function<void(transfer::IFileEndpoint&, const transfer::FileUri&)> operation,
                 std::wstring success) {
-        if (!pane.endpoint || uris.empty()) {
+        if (!pane.endpoint || pane.endpoint_disabled || uris.empty()) {
             Report(L"没有可操作的文件");
             return;
         }
@@ -3681,7 +3695,7 @@ struct TransferPage::Impl {
         if (!hwnd) {
             return false;
         }
-        if (pane.loading && pane.location == location) {
+        if (pane.loading && pane.location == location && !pane.endpoint_disabled) {
             return true;
         }
         if (pane.local && location.is_local() && location.path() == "/") {
@@ -3690,7 +3704,7 @@ struct TransferPage::Impl {
             PopulateThisPc(pane);
             return true;
         }
-        if (!pane.endpoint) {
+        if (!pane.endpoint || pane.endpoint_disabled) {
             PopulateUnboundRemote(pane);
             Report(L"该面板尚未绑定文件端点");
             return false;
@@ -3980,6 +3994,10 @@ struct TransferPage::Impl {
             return pane.id == id;
         });
         if (it == panes.end() || it->local) {
+            return false;
+        }
+        if (!ReleasePaneEndpoint(*it)) {
+            Report(L"文件端点暂时无法释放，请稍后重试关闭");
             return false;
         }
         const std::size_t index = static_cast<std::size_t>(it - panes.begin());
@@ -4937,7 +4955,10 @@ bool TransferPage::BindPaneEndpoint(const TransferPaneId id,
     }
     // 绑定是新的端点身份，即使URI相同也不能复用旧连接尚未返回的目录请求。
     pane->InvalidateDirectoryLoad();
+    if (!impl_->ReleasePaneEndpoint(*pane))
+        return false;
     pane->endpoint = std::move(endpoint);
+    pane->endpoint_disabled = false;
     pane->view_state = {ViewPhase::Loading, L"正在加载目录…", ViewRecoveryAction::None};
     return impl_->RequestList(*pane, std::move(location));
 }
@@ -4952,7 +4973,7 @@ void TransferPage::SetPaneViewState(const TransferPaneId id, ViewState state) {
         pane->view_state.phase == ViewPhase::Disconnected ||
         pane->view_state.phase == ViewPhase::Error) {
         pane->InvalidateDirectoryLoad();
-        pane->endpoint.reset();
+        (void)impl_->ReleasePaneEndpoint(*pane);
         impl_->PopulateUnboundRemote(*pane);
     }
     InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -5022,6 +5043,18 @@ void TransferPage::SetShellDragResolver(transfer::CancellableEndpointResolver re
 
 void TransferPage::ShutdownShellDrags() noexcept {
     impl_->shell_drag.Shutdown();
+}
+
+void TransferPage::ReleaseFileEndpoints() noexcept {
+    for (auto& pane : impl_->panes) {
+        pane.InvalidateDirectoryLoad();
+        if (!impl_->ReleasePaneEndpoint(pane)) {
+            // 此入口仅供最终退出，Reactor仍存活。极端OOM导致交接失败时必须在
+            // 所有者关闭前同步归还，不能让Page残留借用已销毁Reactor的代理。
+            // 日常状态切换/关闭窗格不走此兜底，仍保留并禁用端点以便稍后重试。
+            pane.endpoint.reset();
+        }
+    }
 }
 
 void TransferPage::SetRemoteEditCallback(RemoteEditCallback callback) {

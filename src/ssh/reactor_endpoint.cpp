@@ -277,6 +277,17 @@ ReactorEndpoint::ReactorEndpoint(NetworkReactor& reactor,
 
 ReactorEndpoint::~ReactorEndpoint() = default;
 
+bool ReactorEndpoint::try_release_async(std::shared_ptr<transfer::IFileEndpoint>& owner) noexcept {
+    if (owner.get() != this)
+        return false;
+    try {
+        impl_->reactor.release_on_reactor(owner);
+        return true;
+    } catch (...) {
+        return false; // OOM/已停止时不夺走引用，也不回退到UI同步析构。
+    }
+}
+
 bool ReactorEndpoint::accepts(const transfer::FileUri& uri) const noexcept {
     try {
         return invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri] {

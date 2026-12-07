@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Suw0p/SLink/releases/latest">下载最新版</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="#主要功能">主要功能</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -63,7 +64,7 @@ Windows SSH 和本机 CMD 暂不启用此补全。目录判断、校验时效与
 ## 快速开始
 
 1. **准备程序目录**
-   将 `SLink.exe`、`Scintilla.dll` 和 `Lexilla.dll` 放在同一个可写目录。若尚无编译包，可按下方步骤从源码构建。
+   从[最新版](https://github.com/Suw0p/SLink/releases/latest)下载程序包，解压到可写目录，保持 `SLink.exe`、`Scintilla.dll` 和 `Lexilla.dll` 在同一目录。
 2. **添加服务器**
    在服务器管理中填写主机、端口、用户名和认证方式。支持密码、私钥、Windows OpenSSH Agent 与 Keyboard-interactive；首次连接时核对主机指纹。
 3. **双击打开**
@@ -107,7 +108,7 @@ out/
 ```
 
 `-Clean` 只清理 `out/build`，不会删除 `out/bin` 中已经生成的便携数据和凭据。
-版本统一来自 CMake，Windows 文件属性与设置页保持一致；当前发布目录为 **V1.2.5**。
+版本统一来自 CMake，Windows 文件属性与设置页保持一致。
 
 ## 使用前了解
 

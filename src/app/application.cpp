@@ -337,6 +337,8 @@ struct Application::Impl {
             terminal_workspace->SetClosingCallback({});
             terminal_workspace->SetCreatedCallback({});
         }
+        if (main_window)
+            main_window->transfer_page().ReleaseFileEndpoints();
         // 页面也持有调度器；异常退出同样必须在持久化成员开始析构前停止全部生产者。
         if (transfer_manager) {
             transfer_manager->stop();
@@ -1949,6 +1951,8 @@ struct Application::Impl {
         }
         if (main_window)
             main_window->transfer_page().SetTransferManager({});
+        if (main_window)
+            main_window->transfer_page().ReleaseFileEndpoints();
         transfer_manager.reset();
         // TransferManager 析构会发出最后的暂停快照；等它停止后再刷新并关闭持久化线程。
         if (transfer_persistence) {

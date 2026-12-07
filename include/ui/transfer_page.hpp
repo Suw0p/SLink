@@ -84,6 +84,9 @@ public:
     void SetShellDragResolver(transfer::CancellableEndpointResolver resolver);
     // 应用退出必须先停止外拖读取，再销毁传输连接池。
     void ShutdownShellDrags() noexcept;
+    // 仅用于最终退出，在FileSessionController/Reactor停止前调用。优先异步归还，
+    // 入队失败时同步释放，不能把借用Reactor的代理保留到其所有者销毁之后。
+    void ReleaseFileEndpoints() noexcept;
     void SetRemoteEditCallback(RemoteEditCallback callback);
     void SetPaneClosedCallback(PaneClosedCallback callback);
     void SetPaneNavigatedCallback(PaneNavigatedCallback callback);

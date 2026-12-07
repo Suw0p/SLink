@@ -198,6 +198,27 @@ public:
         }
     }
 
+    void release_resource(const std::function<void(std::shared_ptr<void>&)>& transfer) {
+        // 空holder及队列节点全部准备好后，才在同一队列锁内接收引用。worker在解锁前
+        // 不可能消费它，避免“后台先释放、最后一份引用反而在UI析构”的竞态。
+        auto holder = std::make_shared<std::shared_ptr<void>>();
+        ReactorTask task = [holder](const CancellationToken&) {
+            return Status::ok();
+        };
+        auto cancellation = std::make_shared<std::atomic_bool>(false);
+        {
+            std::scoped_lock lock(mutex);
+            if (stopping)
+                throw std::logic_error("NetworkReactor is shutting down");
+            queue.push_back({next_id, std::move(task), {}, std::move(cancellation)});
+            task = {};         // 不依赖std::function移动后的状态；UI局部捕获在交接前全部清空。
+            transfer(*holder); // 只调用头文件内的noexcept shared_ptr移动，不分配内存。
+            holder.reset();    // 解锁前仅队列拥有holder；取消任务时也在run中释放。
+            ++next_id;
+        }
+        wake();
+    }
+
     ReactorTaskHandle submit(ReactorTask task, ReactorCompletion completion) {
         // 为每个任务分配独立原子取消状态，入队后唤醒 Reactor。返回句柄只持有弱唤醒
         // 回调，因此句柄晚于 Reactor 销毁也不会延长整个网络线程生命周期。
@@ -322,6 +343,11 @@ NetworkReactor::~NetworkReactor() {
     } catch (...) {
         std::terminate();
     }
+}
+
+void NetworkReactor::release_on_reactor_impl(
+    const std::function<void(std::shared_ptr<void>&)>& transfer) {
+    impl_->release_resource(transfer);
 }
 
 ReactorTaskHandle NetworkReactor::submit(ReactorTask task, ReactorCompletion completion) {

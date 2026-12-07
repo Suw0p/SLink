@@ -42,6 +42,7 @@ public:
                     std::shared_ptr<transfer::IFileEndpoint> endpoint,
                     ReactorEndpointBinder binder = {});
     ~ReactorEndpoint() override;
+    bool try_release_async(std::shared_ptr<transfer::IFileEndpoint>& owner) noexcept override;
 
     ReactorEndpoint(const ReactorEndpoint&) = delete;
     ReactorEndpoint& operator=(const ReactorEndpoint&) = delete;
