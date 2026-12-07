@@ -25,7 +25,9 @@ namespace {
 constexpr wchar_t kHostClass[] = L"SLink.TerminalWorkspace.Host";
 constexpr wchar_t kDispatchClass[] = L"SLink.TerminalWorkspace.Dispatch";
 constexpr UINT kDockMessage = WM_APP + 0x647;
-constexpr DWORD kHostStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+// 原生标题/边框已全部自绘，不再让 WS_CAPTION 在激活、置顶时补画系统浅蓝外框。
+constexpr DWORD kHostStyle =
+    WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
 constexpr UINT kPinSystemCommand = 0x1fe0;
 constexpr int kCaptionHeightDip = 32, kCaptionButtonWidthDip = 40;
 enum class CaptionButton {
@@ -366,14 +368,8 @@ struct TerminalWorkspace::Impl {
             auto* tab = Tab(host.tab);
             if (!tab)
                 return;
-            auto title = tab->title.empty() ? std::wstring(L"终端") : tab->title;
-            if (tab->view_state.phase == ViewPhase::Connecting)
-                title += L" · 连接中";
-            else if (tab->view_state.phase == ViewPhase::Disconnected)
-                title += L" · 已断开";
-            else if (tab->view_state.phase == ViewPhase::Error)
-                title += L" · 连接失败";
-            SetWindowTextW(host.window, title.c_str());
+            // 独立窗口沿用服务器标签名；连接反馈留在终端正文，不混入窗口标题。
+            SetWindowTextW(host.window, tab->title.empty() ? L"终端" : tab->title.c_str());
         } catch (...) {}
     }
     void SelectorFont(Host& host, TerminalTab& tab) {
@@ -480,7 +476,7 @@ struct TerminalWorkspace::Impl {
         InvalidateRect(window, &bounds, FALSE);
     }
     static void RefreshCaptionFont(Host& host) noexcept {
-        if (const auto font = detail::CreateUiFont(detail::WindowDpi(host.window), 9)) {
+        if (const auto font = detail::CreateUiFont(detail::WindowDpi(host.window), 10, true)) {
             const auto previous = std::exchange(host.caption_font, font);
             if (previous)
                 DeleteObject(previous);
@@ -564,52 +560,56 @@ struct TerminalWorkspace::Impl {
         for (int index = 0; index < 4; ++index) {
             const auto button = static_cast<CaptionButton>(index);
             const auto box = ButtonBounds(window, button);
+            const int cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
             const bool selected = button == CaptionButton::Pin && Pinned(window);
             const bool hot = host.hovered == button && IsWindowEnabled(window);
-            if (selected || hot) {
+            if (hot) {
                 RECT fill = box;
-                InflateRect(&fill, -scale(4), -scale(4));
-                const auto color = button == CaptionButton::Close && hot ? RGB(196, 43, 28)
-                                   : selected                            ? theme::kSelectedRowColor
-                                                                         : theme::kPanelHoverColor;
+                if (button == CaptionButton::Pin) {
+                    // 保留完整点击热区，只收紧图钉的视觉底色，与其余窗口按钮区分层级。
+                    fill = {cx - scale(12), cy - scale(12), cx + scale(12), cy + scale(12)};
+                } else {
+                    InflateRect(&fill, -scale(4), -scale(4));
+                }
+                const auto color =
+                    button == CaptionButton::Close ? RGB(196, 43, 28) : theme::kPanelHoverColor;
                 const auto fill_brush = CreateSolidBrush(color);
                 const auto old_brush = SelectObject(dc, fill_brush);
                 const auto old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                RoundRect(dc, fill.left, fill.top, fill.right, fill.bottom, scale(7), scale(7));
+                const int corner = scale(button == CaptionButton::Pin ? 6 : 7);
+                RoundRect(dc, fill.left, fill.top, fill.right, fill.bottom, corner, corner);
                 SelectObject(dc, old_pen);
                 SelectObject(dc, old_brush);
                 DeleteObject(fill_brush);
             }
             const auto color = !IsWindowEnabled(window)                ? theme::kMutedTextColor
                                : button == CaptionButton::Close && hot ? RGB(255, 255, 255)
-                               : selected                              ? theme::kAccentColor
-                                                                       : theme::kTextColor;
+                               : button == CaptionButton::Pin && !hot && !selected
+                                   ? theme::kMutedTextColor
+                                   : theme::kTextColor;
             const auto pen = CreatePen(PS_SOLID, std::max(1, scale(1)), color);
             const auto old_pen = SelectObject(dc, pen);
             const auto old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            const int cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
             const auto line = [&](int x1, int y1, int x2, int y2) {
                 MoveToEx(dc, cx + scale(x1), cy + scale(y1), nullptr);
                 LineTo(dc, cx + scale(x2), cy + scale(y2));
             };
             if (button == CaptionButton::Pin) {
-                // 统一线宽的图钉：未置顶倾斜，置顶时竖直并常亮；不依赖系统图标字体。
+                // E款「向上置顶」：顶线加向上箭头，置顶时实心箭头，不使用彩色底框。
+                line(-7, -8, 7, -8);
+                line(0, 8, 0, -3);
                 if (selected) {
-                    line(-3, -6, 4, -6);
-                    line(-2, -6, -2, 0);
-                    line(3, -6, 3, 0);
-                    line(-2, 0, -5, 3);
-                    line(3, 0, 6, 3);
-                    line(-5, 3, 6, 3);
-                    line(0, 3, 0, 8);
+                    const POINT arrow[]{{cx, cy - scale(3)},
+                                        {cx - scale(4), cy + scale(1)},
+                                        {cx + scale(4), cy + scale(1)}};
+                    const auto fill = CreateSolidBrush(color);
+                    const auto previous = SelectObject(dc, fill);
+                    Polygon(dc, arrow, static_cast<int>(std::size(arrow)));
+                    SelectObject(dc, previous);
+                    DeleteObject(fill);
                 } else {
-                    line(0, -7, 6, -1);
-                    line(1, -6, -3, -2);
-                    line(5, -2, 1, 2);
-                    line(-3, -2, -6, -2);
-                    line(1, 2, 1, 5);
-                    line(-6, -2, 1, 5);
-                    line(-3, 2, -7, 6);
+                    line(-4, 1, 0, -3);
+                    line(0, -3, 4, 1);
                 }
             } else if (button == CaptionButton::Minimize) {
                 line(-5, 0, 6, 0);
