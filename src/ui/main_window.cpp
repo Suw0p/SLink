@@ -441,6 +441,9 @@ struct MainWindow::Impl {
             self->surface.CancelPointer();
             return 0;
         case WM_SETCURSOR:
+            // 非客户区交回系统设置缩放光标，不能被导航/侧栏残留的悬停状态覆盖。
+            if (LOWORD(lparam) != HTCLIENT)
+                break;
             if (self->SetSidebarResizeCursor()) {
                 return TRUE;
             }
@@ -536,15 +539,21 @@ struct MainWindow::Impl {
         return true;
     }
 
+    int ResizeBorder() const noexcept {
+        if (!hwnd || IsZoomed(hwnd))
+            return 0;
+        const UINT dpi = detail::WindowDpi(hwnd);
+        return GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
+               GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    }
+
     LRESULT NonClientHitTest(const POINT screen) const noexcept {
         if (!hwnd || IsZoomed(hwnd)) {
             return HTCLIENT;
         }
         RECT window_rect{};
         GetWindowRect(hwnd, &window_rect);
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const int frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
-                          GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        const int frame = ResizeBorder();
         const bool left = screen.x < window_rect.left + frame;
         const bool right = screen.x >= window_rect.right - frame;
         const bool top = screen.y < window_rect.top + frame;
@@ -1725,22 +1734,31 @@ struct MainWindow::Impl {
         const UINT dpi = detail::WindowDpi(hwnd);
         const int nav_height = detail::ScaleForDpi(40, dpi);
         title_bar_height = nav_height;
-        const int content_height = std::max(0, height - nav_height);
+        // 自绘外框仍属于客户区：所有页面都要让出与命中测试相同的左右/底边。
+        // 否则鼠标会先命中子页面，主窗口根本收不到 WM_NCHITTEST。最大化不留空边。
+        const int frame = ResizeBorder();
+        const int page_left = std::min(frame, width);
+        const int page_right = std::max(page_left, width - frame);
+        const int content_bottom = std::max(0, height - frame);
+        const int content_height = std::max(0, content_bottom - nav_height);
         const bool show_sidebar = UsesSharedServerSidebar();
         const int sidebar_width =
-            show_sidebar ? detail::ScaleForDpi(server_sidebar_width_dip, dpi) : 0;
+            show_sidebar ? std::min(page_right, detail::ScaleForDpi(server_sidebar_width_dip, dpi))
+                         : 0;
         const int content_gap = show_sidebar ? detail::ScaleForDpi(1, dpi) : 0;
-        const int content_x = sidebar_width + content_gap;
-        const int content_width = std::max(0, width - content_x);
+        const int content_x = std::clamp(sidebar_width + content_gap, page_left, page_right);
+        const int content_width = page_right - content_x;
         if (show_sidebar) {
-            const int pad = detail::ScaleForDpi(theme::kServerSidebarPadding, dpi);
+            const int pad = std::max(frame, detail::ScaleForDpi(theme::kServerSidebarPadding, dpi));
             int list_top = nav_height + pad;
-            if (sidebar_width >= detail::ScaleForDpi(150, dpi)) {
-                const int inset = detail::ScaleForDpi(theme::kServerSearchInset, dpi);
-                const int search_height = detail::ScaleForDpi(theme::kServerSearchHeight, dpi);
+            const int search_top = nav_height + detail::ScaleForDpi(11, dpi);
+            const int search_height = detail::ScaleForDpi(theme::kServerSearchHeight, dpi);
+            if (sidebar_width >= detail::ScaleForDpi(150, dpi) &&
+                search_top + search_height <= content_bottom) {
+                const int inset =
+                    std::max(frame, detail::ScaleForDpi(theme::kServerSearchInset, dpi));
                 const int button_gap = detail::ScaleForDpi(theme::kCompactControlGap, dpi);
                 const int button_size = detail::ScaleForDpi(26, dpi);
-                const int search_top = nav_height + detail::ScaleForDpi(11, dpi);
                 const int search_width = sidebar_width - inset * 2 - button_size - button_gap;
                 server_search_frame = {
                     inset, search_top, inset + search_width, search_top + search_height};
@@ -1766,20 +1784,19 @@ struct MainWindow::Impl {
                 list_top = server_search_frame.bottom + button_gap;
                 ShowWindow(server_search, SW_SHOWNOACTIVATE);
             } else {
-                // 拖窄时先收起搜索和管理控件，避免它们越过侧栏边界。
+                // 空间不足时收起搜索和管理控件，不能让子窗口盖住缩放边缘。
                 server_search_frame = {};
                 server_manager_button = {};
                 ShowWindow(server_search, SW_HIDE);
             }
-            MoveWindow(server_list,
-                       pad,
-                       list_top,
-                       std::max(1, sidebar_width - pad * 2),
-                       std::max(1, height - list_top - pad),
-                       FALSE);
-            server_list_frame = {
-                pad, list_top, std::max(pad + 1, sidebar_width - pad), height - pad};
-            ShowWindow(server_list, visible_server_count == 0 ? SW_HIDE : SW_SHOWNOACTIVATE);
+            const int list_width = std::max(0, sidebar_width - pad * 2);
+            const int list_height = std::max(0, content_bottom - pad - list_top);
+            MoveWindow(server_list, pad, list_top, list_width, list_height, FALSE);
+            server_list_frame = {pad, list_top, pad + list_width, list_top + list_height};
+            ShowWindow(server_list,
+                       visible_server_count != 0 && list_width > 0 && list_height > 0
+                           ? SW_SHOWNOACTIVATE
+                           : SW_HIDE);
         } else {
             server_search_frame = {};
             server_manager_button = {};
@@ -1798,7 +1815,7 @@ struct MainWindow::Impl {
             editor->SetBounds(content_x, nav_height, content_width, content_height);
             break;
         case MainPage::PortForward:
-            port_forward->SetBounds(0, nav_height, width, content_height);
+            port_forward->SetBounds(page_left, nav_height, page_right - page_left, content_height);
             break;
         case MainPage::Settings:
             break;
