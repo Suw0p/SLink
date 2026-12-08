@@ -73,6 +73,7 @@ public:
         std::chrono::milliseconds failure_cooldown{30'000};
         std::chrono::milliseconds query_timeout{1'000};
         // 内部资源策略，不对应界面设置；最后一个worker须先完成连接物理回收才退出。
+        // 所有标签取消且无活动/排队/退役资源时立即退出，不受此空闲宽限限制。
         std::chrono::milliseconds worker_idle_timeout{60'000};
     };
 
@@ -85,6 +86,8 @@ public:
     CompletionValidationService& operator=(const CompletionValidationService&) = delete;
 
     // 同一 pane 只保留最新请求；空 targets 也可建立连接并返回 SFTP 主目录快照。
+    // 原生线程仍在收尾且占满容量时立即拒绝，不等待TLS、不保留本次身份/回调；
+    // 调用方可在后续输入时重试，不能把false当成已经接受的后台工作。
     [[nodiscard]] bool Request(std::uint64_t pane_id,
                                CompletionValidationIdentity identity,
                                std::vector<CompletionValidationTarget> targets,
@@ -102,6 +105,7 @@ private:
     struct Diagnostics {
         std::size_t running_workers{}, registered_threads{}, connections{}, retiring{};
         std::size_t pending_requests{}, clients{}, latest_requests{};
+        std::size_t native_finished_threads{};
     };
     [[nodiscard]] Diagnostics DiagnosticsForTests() const;
     struct Impl;

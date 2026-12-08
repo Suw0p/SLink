@@ -52,6 +52,10 @@ struct EditorDocumentDescriptor {
     EditorDocumentKind kind{EditorDocumentKind::Text};
     bool read_only{};
     bool dirty{};
+    // 控制器可传共享的同版本正文，避免跨层复制；content保留兼容直接调用者。
+    std::shared_ptr<const std::string> shared_content;
+    std::function<std::shared_ptr<const std::string>()> reload_content;
+    std::function<bool()> release_clean_content;
 };
 
 struct EditorSaveRequest {
@@ -106,6 +110,9 @@ public:
     EditorPage& operator=(const EditorPage&) = delete;
 
     bool Create(HWND parent, HINSTANCE instance);
+    [[nodiscard]] std::size_t resident_document_bytes() const noexcept;
+    // 仅释放有安全本地恢复代次的非活动干净文档；不会回收未保存内容。
+    void ReclaimInactiveCleanDocuments(std::size_t budget_bytes = 16U * 1024U * 1024U);
     void SetBounds(int x, int y, int width, int height);
     void Show(bool visible);
     void ApplyTheme();

@@ -16,6 +16,7 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -35,6 +36,7 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr auto kKeepaliveInterval = 60s;
+constexpr auto kMaintenanceIdleGrace = 3s;
 
 Status CancelledStatus() {
     return {ErrorCode::cancelled, L"SFTP file session was cancelled."};
@@ -446,7 +448,10 @@ struct FileSessionController::Impl {
     std::mutex keepalive_mutex;
     std::condition_variable keepalive_changed;
     bool keepalive_stopping{};
-    std::thread keepalive_worker;
+    bool keepalive_running{};
+    std::size_t keepalive_admissions{};
+    // 一个执行中的维护者加一个尚在原生TLS收尾的登记，禁止在UI上等待慢线程退出。
+    std::array<std::thread, 2> keepalive_workers;
 
     Impl(std::shared_ptr<ssh::IUiDispatcher> dispatcher,
          std::filesystem::path known_hosts_path,
@@ -461,14 +466,58 @@ struct FileSessionController::Impl {
         state = std::make_shared<ControlState>();
         state->dispatcher = std::move(dispatcher);
         state->path_cache = std::move(path_cache);
-        keepalive_worker = std::thread([this] {
-            KeepaliveLoop();
-        });
     }
 
     ~Impl() {
         Shutdown();
     }
+
+    bool BeginMaintenanceAdmission() {
+        std::scoped_lock lock(keepalive_mutex);
+        if (keepalive_stopping)
+            return false;
+        for (auto& worker : keepalive_workers)
+            if (worker.joinable() && worker.get_id() != std::this_thread::get_id() &&
+                WaitForSingleObject(worker.native_handle(), 0) == WAIT_OBJECT_0)
+                worker.join();
+        if (!keepalive_running) {
+            const auto slot = std::ranges::find_if(keepalive_workers, [](const auto& worker) {
+                return !worker.joinable();
+            });
+            if (slot == keepalive_workers.end())
+                return false;
+            keepalive_running = true;
+            try {
+                *slot = std::thread([this] {
+                    KeepaliveLoop();
+                });
+            } catch (...) {
+                keepalive_running = false;
+                return false;
+            }
+        }
+        ++keepalive_admissions;
+        return true;
+    }
+
+    void EndMaintenanceAdmission() noexcept {
+        {
+            std::scoped_lock lock(keepalive_mutex);
+            --keepalive_admissions;
+        }
+        keepalive_changed.notify_all();
+    }
+
+    struct MaintenanceAdmission {
+        Impl& owner;
+        bool acquired{};
+        explicit MaintenanceAdmission(Impl& value)
+            : owner(value), acquired(value.BeginMaintenanceAdmission()) {}
+        ~MaintenanceAdmission() {
+            if (acquired)
+                owner.EndMaintenanceAdmission();
+        }
+    };
 
     static void PostOpen(const std::shared_ptr<ControlState>& state,
                          OpenCompletion completion,
@@ -881,7 +930,7 @@ struct FileSessionController::Impl {
         }
     }
 
-    void QueueKeepaliveSweep() noexcept {
+    void QueueKeepaliveSweep() noexcept try {
         const auto local_state = state;
         if (!local_state) {
             return;
@@ -945,14 +994,28 @@ struct FileSessionController::Impl {
                 record->keepalive_pending = false;
             }
         }
-    }
+    } catch (...) {} // 可选保活快照分配失败不得终止维护线程或整个进程。
 
     void KeepaliveLoop() noexcept {
         auto next_keepalive = std::chrono::steady_clock::now() + kKeepaliveInterval;
+        auto last_demand = std::chrono::steady_clock::now();
         std::unique_lock lock(keepalive_mutex);
-        while (!keepalive_changed.wait_for(lock, 1s, [this] {
-            return keepalive_stopping;
-        })) {
+        while (!keepalive_stopping) {
+            {
+                std::scoped_lock state_lock(state->mutex);
+                const auto now = std::chrono::steady_clock::now();
+                if (keepalive_admissions || !state->sessions.empty() || !state->reactors.empty())
+                    last_demand = now;
+                else if (now - last_demand >= kMaintenanceIdleGrace) {
+                    keepalive_running = false;
+                    return;
+                }
+            }
+            // 准入租约覆盖“维护者已启动、SessionRecord尚未登记”的窗口。短宽限还避免
+            // 快速开关文件标签反复创建线程；超时后只留下至多两个小型原生句柄登记。
+            keepalive_changed.wait_for(lock, 1s);
+            if (keepalive_stopping)
+                break;
             lock.unlock();
             if (std::chrono::steady_clock::now() >= next_keepalive) {
                 QueueKeepaliveSweep();
@@ -978,18 +1041,23 @@ struct FileSessionController::Impl {
             } catch (...) {}
             lock.lock();
         }
+        keepalive_running = false;
     }
 
     void StopKeepaliveWorker() noexcept {
+        std::array<std::thread, 2> closing;
         {
             std::scoped_lock lock(keepalive_mutex);
             keepalive_stopping = true;
+            for (std::size_t index = 0; index < keepalive_workers.size(); ++index)
+                if (keepalive_workers[index].joinable() &&
+                    keepalive_workers[index].get_id() != std::this_thread::get_id())
+                    closing[index] = std::move(keepalive_workers[index]);
         }
         keepalive_changed.notify_all();
-        if (keepalive_worker.joinable() &&
-            keepalive_worker.get_id() != std::this_thread::get_id()) {
-            keepalive_worker.join();
-        }
+        for (auto& worker : closing)
+            if (worker.joinable())
+                worker.join();
     }
 
     static void FinishOpen(std::weak_ptr<ControlState> weak_state,
@@ -1262,6 +1330,17 @@ struct FileSessionController::Impl {
             PostOpen(state,
                      std::move(completion),
                      {{ErrorCode::unsupported, L"当前构建未包含 libssh2，无法建立 SFTP 连接。"},
+                      nullptr,
+                      std::nullopt});
+            return {};
+        }
+
+        MaintenanceAdmission maintenance(*this);
+        if (!maintenance.acquired) {
+            ClearAuthentication(authentication);
+            PostOpen(state,
+                     std::move(completion),
+                     {{ErrorCode::io_error, L"文件会话后台资源仍在回收，请稍后重试。"},
                       nullptr,
                       std::nullopt});
             return {};

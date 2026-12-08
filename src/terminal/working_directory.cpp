@@ -243,6 +243,8 @@ std::optional<std::string> Resolve(std::string_view path,
     if (path.front() == '/')
         return std::string(path);
     if (expand_home && path.front() == '~') {
+        if (!directory.home_context_trusted)
+            return {};
         if (path.size() > 1 && path[1] != '/')
             return {};
         if (home.empty() || home.front() != '/' || !ValidText(home))
@@ -266,45 +268,69 @@ std::optional<std::string> Resolve(std::string_view path,
     return result;
 }
 
-bool ChangesUnknownDirectory(const LiteralWords& words) noexcept {
+struct DirectoryChange {
+    bool unknown_directory{};
+    bool unknown_home_context{};
+};
+
+DirectoryChange ClassifyDirectoryChange(const LiteralWords& words) noexcept {
     if (!words.valid || !words.count)
-        return !words.valid;
+        return {!words.valid, !words.valid};
     std::string_view first = words.words[0];
     if (first.find('=') != first.npos)
-        return true;
+        return {true, true};
     first = Basename(first);
     bool wrapped{};
     if (first == "command" || first == "builtin") {
         if (words.count < 2)
-            return false;
+            return {};
         // 这些 Shell wrapper 可直接调用改变父 Shell cwd 的 builtin；不能将其当成
         // 普通外部程序。带选项/嵌套 wrapper 不在本轮语法范围内，直接撤销推测。
         first = words.words[1];
         wrapped = true;
-        if (first == "cd" || first == "command" || first == "builtin" || first.starts_with('-'))
-            return true;
+        if (first == "cd")
+            return {true, false}; // 只是不猜wrapper的cwd效果，不等于切换HOME身份。
+        if (first == "command" || first == "builtin" || first.starts_with('-'))
+            return {true, true};
     }
     if (first.find('=') != first.npos)
-        return true;
+        return {true, true};
     first = Basename(first);
     if (first == "sudo" || first == "doas") {
         // 无选项的普通外部命令不会改变父Shell cwd，不让日常sudo ls/cat丢失目录。
         // -s/-i、带用户/复杂wrapper等暂不猜参数角色，等待绝对prompt或被动目录报告。
         if (wrapped || words.count < 2 || words.words[1].starts_with('-'))
-            return true;
+            return {true, true};
         first = words.words[1];
     }
     // 先检查赋值，不能在取basename时丢掉HOME=/other里的'='。
     if (first.find('=') != first.npos)
-        return true;
+        return {true, true};
     // /bin/bash等绝对路径入口与裸命令相同；新Shell的紧凑prompt可能仍是同一末级名。
     first = Basename(first);
-    for (const auto command :
-         {"pushd", "popd", "ssh", "su",  "sudo", "doas", "login", "exec", "source", ".",
-          "eval",  "bash", "sh",  "zsh", "ksh",  "fish", "csh",   "tcsh", "export", "unset"})
+    if (first == "pushd" || first == "popd")
+        return {true, false};
+    for (const auto command : {"ssh",
+                               "su",
+                               "sudo",
+                               "doas",
+                               "login",
+                               "exec",
+                               "source",
+                               ".",
+                               "eval",
+                               "bash",
+                               "sh",
+                               "zsh",
+                               "ksh",
+                               "fish",
+                               "csh",
+                               "tcsh",
+                               "export",
+                               "unset"})
         if (first == command)
-            return true;
-    return false;
+            return {true, true};
+    return {};
 }
 
 } // namespace
@@ -1040,6 +1066,16 @@ void WorkingDirectoryTracker::SetSymbolic(std::string path) {
     ++current_.revision;
 }
 
+void WorkingDirectoryTracker::RevokeHomeContext() noexcept {
+    if (current_.home_context_trusted) {
+        current_.home_context_trusted = false;
+        ++current_.revision;
+    }
+    Wipe(previous_path_);
+    Wipe(symbolic_path_);
+    Wipe(previous_symbolic_path_);
+}
+
 void WorkingDirectoryTracker::SetVerifiedHomeDirectory(std::string_view home) {
     auto logical = LogicalPath(home);
     if (!logical)
@@ -1049,7 +1085,7 @@ void WorkingDirectoryTracker::SetVerifiedHomeDirectory(std::string_view home) {
     Wipe(home_);
     home_ = std::move(*logical);
     // 元数据连接可能在初次提示符之后才建立。只重放当前提示符，不重演命令。
-    if (home_anchor_allowed_ && !symbolic_path_.empty()) {
+    if (current_.home_context_trusted && !symbolic_path_.empty()) {
         auto path = Resolve(symbolic_path_, current_, home_, true);
         if (path)
             if (auto normalized = LogicalPath(*path))
@@ -1080,6 +1116,12 @@ void WorkingDirectoryTracker::ObservePrompt(std::string_view prompt_directory,
         Invalidate();
         return;
     }
+    LiteralWords words;
+    if (submitted_command)
+        ParseWords(*submitted_command, words);
+    const auto change = submitted_command ? ClassifyDirectoryChange(words) : DirectoryChange{};
+    if (change.unknown_home_context)
+        RevokeHomeContext();
     if (reported_fresh_) {
         // 报告可能位于命令输出与新prompt之间，不能再从已经更新的cwd重演一次cd。
         // 只有后来的完整绝对prompt可覆盖矛盾报告；basename/~简写不覆盖完整报告。
@@ -1089,8 +1131,6 @@ void WorkingDirectoryTracker::ObservePrompt(std::string_view prompt_directory,
                 Set(std::move(*explicit_path), WorkingDirectoryConfidence::Explicit);
         }
         if (submitted_command && report_origin_.usable() && report_origin_.path != current_.path) {
-            LiteralWords words;
-            ParseWords(*submitted_command, words);
             if (words.valid && words.count && words.words[0] == "cd" &&
                 AnalyzeParsedPathCandidate(words, report_origin_, home_, false).kind ==
                     CompletionPathKind::Directory) {
@@ -1109,11 +1149,8 @@ void WorkingDirectoryTracker::ObservePrompt(std::string_view prompt_directory,
     std::optional<std::string> expected;
     std::optional<std::string> symbolic_expected;
     bool is_cd = false;
-    bool invalidate = false;
+    bool invalidate = change.unknown_directory;
     if (submitted_command) {
-        LiteralWords words;
-        ParseWords(*submitted_command, words);
-        invalidate = ChangesUnknownDirectory(words);
         if (words.valid && words.count && words.words[0] == "cd") {
             is_cd = true;
             if (words.count == 2 && words.words[1] == "-") {
@@ -1125,19 +1162,23 @@ void WorkingDirectoryTracker::ObservePrompt(std::string_view prompt_directory,
                 if (candidate.kind == CompletionPathKind::Directory && !candidate.path.empty())
                     expected = LogicalPath(candidate.path);
             }
-            symbolic_expected = SymbolicCdTarget(words, symbolic_path_, previous_symbolic_path_);
+            if (current_.home_context_trusted)
+                symbolic_expected =
+                    SymbolicCdTarget(words, symbolic_path_, previous_symbolic_path_);
             if (!expected && !symbolic_expected)
                 invalidate = true;
         }
     }
-    if (invalidate)
+    if (invalidate) {
         Invalidate();
+    }
     if (!invalidate && !is_cd && current_.confidence == WorkingDirectoryConfidence::Reported &&
         prompt_directory == prompt_directory_)
         return; // 同一简写prompt下的普通命令不会把声明目录降回SFTP home猜测。
-    home_anchor_allowed_ = !invalidate;
-    auto prompt_symbolic =
-        !invalidate ? SymbolicPath(prompt_directory) : std::optional<std::string>{};
+    // 普通命令/下一次~prompt不能重新授权旧home；完整cwd只证明当前位置，不证明HOME。
+    auto prompt_symbolic = !invalidate && current_.home_context_trusted
+                               ? SymbolicPath(prompt_directory)
+                               : std::optional<std::string>{};
     if (prompt_symbolic)
         SetSymbolic(*prompt_symbolic);
     // 完整路径优先于命令推测：cd 失败仍可能回到原目录，不能把输入当成功证明。
@@ -1211,7 +1252,13 @@ void WorkingDirectoryTracker::Reset() noexcept {
     Invalidate();
     Wipe(home_);
     Wipe(prompt_directory_);
-    home_anchor_allowed_ = true;
+    current_.home_context_trusted = true;
+}
+
+void WorkingDirectoryTracker::ClearDirectoryContext() noexcept {
+    const bool home_context_trusted = current_.home_context_trusted;
+    Reset();
+    current_.home_context_trusted = home_context_trusted;
 }
 
 } // namespace SLink::terminal

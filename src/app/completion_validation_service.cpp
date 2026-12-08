@@ -318,7 +318,12 @@ struct CompletionValidationService::Impl {
                                 last_work + state->options.worker_idle_timeout;
                             const bool can_exit = state->running_workers > 1 ||
                                                   (state->slots.empty() && state->retiring == 0);
-                            if (can_exit && Clock::now() >= worker_deadline) {
+                            // 最后标签已关闭时没有复用价值：先完成真实连接回收，再立即
+                            // 退出，不为无人消费的服务保留最多60秒的线程栈/TLS。
+                            const bool unused = state->clients.empty() && state->latest.empty() &&
+                                                state->pending.empty() && state->slots.empty() &&
+                                                state->retiring == 0;
+                            if (can_exit && (unused || Clock::now() >= worker_deadline)) {
                                 // 在队列锁内发布退出意图，Request不能把即将退出的线程
                                 // 当成仍会消费新请求的worker而漏掉重启。
                                 signal->exiting.store(true, std::memory_order_release);
@@ -514,10 +519,13 @@ struct CompletionValidationService::Impl {
                 (cooldown == state.cooldown.end() || cooldown->second <= now))
                 add(request->key);
         }
-        return count == 0 && pending ? 1 : count;
+        // Request入队后、EnsureWorkers之前可被Cancel撤销。即使已经没有有效请求，
+        // 仍须有一个worker在锁外释放最后一批取消载荷，不能滞留到下次输入/退出。
+        return count == 0 && (pending || !state.pending.empty()) ? 1 : count;
     }
 
-    // 按仍有消费价值的身份启动线程，空闲退出的旧线程先 join 再补位，不新增常驻清理线程。
+    // 按仍有消费价值的身份启动线程。只join原生线程已完成的记录，不等慢TLS收尾；
+    // 正在收尾的记录仍计入总上限，资源不足时拒绝本次可选补全，不阻塞终端输入。
     bool EnsureWorkers() {
         for (;;) {
             JoiningThreads joining;
@@ -525,29 +533,25 @@ struct CompletionValidationService::Impl {
                 std::scoped_lock lock(workers_mutex);
                 for (auto it = workers.begin(); it != workers.end();) {
                     if (it->signal->exiting.load(std::memory_order_acquire) &&
-                        it->thread.get_id() != std::this_thread::get_id()) {
+                        it->thread.get_id() != std::this_thread::get_id() &&
+                        WaitForSingleObject(it->thread.native_handle(), 0) == WAIT_OBJECT_0) {
                         joining.threads[joining.count++] = std::move(it->thread);
                         it = workers.erase(it);
                     } else
                         ++it;
                 }
             }
-            // exiting在队列锁内发布；正常空闲退出之后不再操作网络或销毁用户捕获。
+            // 原生handle已signaled才可join；finished/exiting均早于运行库TLS析构。
             // join时既不持registry锁也不持队列锁，重入Request不会形成锁环。
             joining.Join();
             std::scoped_lock lock(workers_mutex);
             std::scoped_lock state_lock(state->mutex);
             if (state->stopping)
                 return false;
-            // 回收锁释放期间另一个worker也可能刚宣布退出，不能把它计入消费能力。
-            if (std::ranges::any_of(workers, [](const auto& worker) {
-                    return worker.signal->exiting.load(std::memory_order_acquire) &&
-                           worker.thread.get_id() != std::this_thread::get_id();
-                }))
-                continue;
             const auto desired = DesiredWorkers(*state);
             try {
-                while (workers.size() < desired) {
+                while (state->running_workers < desired &&
+                       workers.size() < state->options.maximum_connections) {
                     auto signal = std::make_shared<WorkerSignal>();
                     ++state->running_workers;
                     try {
@@ -764,10 +768,12 @@ bool CompletionValidationService::Request(std::uint64_t pane_id,
 CompletionValidationService::Diagnostics CompletionValidationService::DiagnosticsForTests() const {
     Diagnostics result;
     std::scoped_lock workers_lock(impl_->workers_mutex);
-    for (const auto& worker : impl_->workers) {
+    for (auto& worker : impl_->workers) {
         ++result.registered_threads;
         if (!worker.signal->finished.load(std::memory_order_acquire))
             ++result.running_workers;
+        if (WaitForSingleObject(worker.thread.native_handle(), 0) == WAIT_OBJECT_0)
+            ++result.native_finished_threads;
     }
     std::scoped_lock state_lock(impl_->state->mutex);
     result.connections = impl_->state->slots.size();

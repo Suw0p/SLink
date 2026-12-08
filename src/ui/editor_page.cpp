@@ -887,6 +887,11 @@ struct EditorPage::Impl {
         std::wstring server_name;
         std::wstring remote_path;
         std::string content;
+        std::shared_ptr<const std::string> shared_content;
+        std::function<std::shared_ptr<const std::string>()> reload_content;
+        std::function<bool()> release_clean_content;
+        std::uint64_t last_use{};
+        bool text_unloaded{};
         std::wstring preview;
         EditorTextEncoding encoding{EditorTextEncoding::Utf8};
         EditorEolStyle eol{EditorEolStyle::None};
@@ -928,6 +933,12 @@ struct EditorPage::Impl {
     };
 
     HINSTANCE instance{};
+    std::uint64_t text_use_clock{};
+    // 回收/恢复回调可能重入编辑页；UI生命周期与文档代次必须独立于vector元素。
+    std::shared_ptr<unsigned char> memory_lifetime{std::make_shared<unsigned char>()};
+    std::uint64_t memory_epoch{};
+    bool memory_callback_active{};
+    std::wstring document_load_error;
     HWND hwnd{};
     detail::UiSurface surface;
     HWND path_frame{};
@@ -1002,7 +1013,8 @@ struct EditorPage::Impl {
     float tab_motion_progress{1.0F};
     std::vector<DocumentState> documents;
     std::vector<EditorFileEntry> file_entries;
-    ViewState directory_state;
+    ViewState directory_state{
+        ViewPhase::Idle, L"双击侧栏服务器以打开文件", ViewRecoveryAction::None};
     ViewActionCallback view_action;
     int file_column_width{-1};
 
@@ -1190,6 +1202,11 @@ struct EditorPage::Impl {
             SetBkColor(dc, detail::kPanelColor);
             return reinterpret_cast<LRESULT>(detail::PanelThemeBrush());
         }
+        case WM_NCDESTROY:
+            self->memory_lifetime.reset();
+            self->hwnd = nullptr;
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            return DefWindowProcW(window, message, wparam, lparam);
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
@@ -1848,7 +1865,7 @@ struct EditorPage::Impl {
         if (document->encoding == target)
             return;
         SyncActiveContent();
-        std::string text = document->content;
+        std::string text = Text(*document);
         if (document->encoding == EditorTextEncoding::Legacy8Bit) {
             if (target == EditorTextEncoding::Gb2312) {
                 auto decoded = editor::DecodeGb2312(text);
@@ -1893,6 +1910,8 @@ struct EditorPage::Impl {
         }
         const bool reload = document->encoding == EditorTextEncoding::Legacy8Bit;
         document->content = std::move(text);
+        document->shared_content.reset();
+        document->text_unloaded = false;
         document->encoding = target;
         document->dirty = true;
         EditorSaveRequest request{
@@ -2530,12 +2549,125 @@ struct EditorPage::Impl {
         return result;
     }
 
+    static const std::string& Text(const DocumentState& document) {
+        return document.shared_content ? *document.shared_content : document.content;
+    }
+
+    bool EnsureDocumentText(EditorDocumentId id) {
+        auto* document = FindDocument(id);
+        if (!document)
+            return false;
+        if (!document->text_unloaded)
+            return true;
+        if (memory_callback_active)
+            return false;
+        const std::weak_ptr<unsigned char> weak = memory_lifetime;
+        const auto epoch = memory_epoch;
+        try {
+            const auto reload = document->reload_content;
+            memory_callback_active = true;
+            auto loaded = reload ? reload() : nullptr;
+            if (weak.expired())
+                return false;
+            memory_callback_active = false;
+            if (memory_epoch != epoch)
+                return false;
+            document = FindDocument(id);
+            if (!document || !document->text_unloaded)
+                return false;
+            if (!loaded)
+                throw std::runtime_error("Local editor snapshot is unavailable");
+            document->shared_content = std::move(loaded);
+            document->text_unloaded = false;
+            ++memory_epoch;
+            return true;
+        } catch (const std::exception& error) {
+            if (weak.expired())
+                return false;
+            memory_callback_active = false;
+            if (memory_epoch != epoch)
+                return false;
+            document_load_error =
+                L"本地缓存读取失败，当前内容保持不变 · " + Utf8ToWide(error.what());
+            UpdateStatus();
+            return false;
+        } catch (...) {
+            if (!weak.expired())
+                memory_callback_active = false;
+            return false;
+        }
+    }
+
+    void ReclaimInactiveCleanDocuments(std::size_t budget_bytes) noexcept try {
+        if (memory_callback_active)
+            return;
+        struct Candidate {
+            EditorDocumentId id{};
+            std::uint64_t last_use{};
+        };
+        std::vector<Candidate> candidates;
+        std::size_t retained{};
+        for (const auto& document : documents) {
+            if (active_id == document.id || document.dirty || document.saving || document.closing ||
+                document.kind != EditorDocumentKind::Text || !document.reload_content ||
+                !document.release_clean_content || document.text_unloaded)
+                continue;
+            retained += Text(document).capacity();
+            candidates.push_back({document.id, document.last_use});
+        }
+        std::ranges::sort(candidates, {}, &Candidate::last_use);
+        const std::weak_ptr<unsigned char> weak = memory_lifetime;
+        for (const auto& candidate : candidates) {
+            if (weak.expired())
+                return;
+            if (retained <= budget_bytes)
+                break;
+            auto* document = FindDocument(candidate.id);
+            if (!document || active_id == document->id || document->dirty || document->saving ||
+                document->closing || document->text_unloaded)
+                continue;
+            const auto release = document->release_clean_content;
+            const auto epoch = memory_epoch;
+            memory_callback_active = true;
+            bool released{};
+            try {
+                released = release();
+            } catch (...) {
+                if (weak.expired())
+                    return;
+                memory_callback_active = false;
+                throw;
+            }
+            if (weak.expired())
+                return;
+            memory_callback_active = false;
+            if (memory_epoch != epoch)
+                return; // 回调已重开/关闭/编辑文档，旧结果无权卸载新版本。
+            document = FindDocument(candidate.id);
+            if (!released || !document || active_id == document->id || document->dirty ||
+                document->saving || document->closing || document->text_unloaded)
+                continue;
+            retained -= Text(*document).capacity();
+            std::string{}.swap(document->content);
+            document->shared_content.reset();
+            document->text_unloaded = true;
+            ++memory_epoch;
+        }
+    } catch (...) {
+        // 回收只是优化，OOM或外部租约拒绝时继续保留文档，不阻断标签切换。
+        OutputDebugStringW(L"SLink: inactive editor cache reclamation deferred.\n");
+    }
+
     void SyncActiveContent() {
         auto* document = ActiveDocument();
         if (!document || document->kind != EditorDocumentKind::Text || !scintilla_available) {
             return;
         }
-        document->content = EditorText();
+        if (document->dirty || !document->shared_content) {
+            ++memory_epoch;
+            document->content = EditorText();
+            document->shared_content.reset();
+        }
         document->changed_lines.clear();
         for (LRESULT line = SendMessageW(editor, kSciMarkerNext, 0, kChangeMarkerMask); line >= 0;
              line = SendMessageW(editor, kSciMarkerNext, line + 1, kChangeMarkerMask))
@@ -2557,7 +2689,7 @@ struct EditorPage::Impl {
         const auto* document = ActiveDocument();
         if (!document) {
             SetWindowTextW(status_bar, L"未打开文件");
-            SetWindowTextW(status_details, L"");
+            SetWindowTextW(status_details, document_load_error.c_str());
             return;
         }
         std::wstring status;
@@ -2601,7 +2733,8 @@ struct EditorPage::Impl {
                                           ? document->title
                                           : document->server_name + L" · " + document->title;
         SetWindowTextW(status_bar, location.c_str());
-        SetWindowTextW(status_details, status.c_str());
+        SetWindowTextW(status_details,
+                       document_load_error.empty() ? status.c_str() : document_load_error.c_str());
     }
 
     void UpdateConflictBar() {
@@ -2672,12 +2805,10 @@ struct EditorPage::Impl {
                                                                                       : kScCpUtf8,
                                  0);
                     SendMessageW(editor, kSciSetEolMode, ScintillaEol(document->eol), 0);
-                    SendMessageA(editor,
-                                 kSciSetText,
-                                 0,
-                                 reinterpret_cast<LPARAM>(document->content.c_str()));
+                    SendMessageA(
+                        editor, kSciSetText, 0, reinterpret_cast<LPARAM>(Text(*document).c_str()));
                     SendMessageW(
-                        editor, kSciSetScrollWidth, EstimatedTextWidth(document->content), 0);
+                        editor, kSciSetScrollWidth, EstimatedTextWidth(Text(*document)), 0);
                 } else {
                     std::wstring preview_text = document->preview;
                     if (document->kind == EditorDocumentKind::ReadOnlyLarge &&
@@ -2752,7 +2883,8 @@ struct EditorPage::Impl {
             SyncActiveContent();
         }
         return {document.id,
-                native_owns_text ? std::move(document.content) : document.content,
+                native_owns_text && !document.shared_content ? std::move(document.content)
+                                                             : Text(document),
                 document.encoding,
                 document.eol};
     }
@@ -2791,13 +2923,13 @@ struct EditorPage::Impl {
 
     bool CloseDocument(EditorDocumentId id) {
         const int index = DocumentIndex(id);
-        if (index < 0) {
+        if (index < 0)
             return false;
-        }
+        ++memory_epoch;
+        const std::weak_ptr<unsigned char> weak = memory_lifetime;
         const bool closing_active = active_id && *active_id == id;
-        if (closing_active) {
+        if (closing_active)
             SyncActiveContent();
-        }
         documents.erase(documents.begin() + index);
         if (documents.empty()) {
             active_id.reset();
@@ -2805,30 +2937,55 @@ struct EditorPage::Impl {
             return true;
         }
         if (!closing_active && active_id && FindDocument(*active_id)) {
-            // 非活动标签的关闭只改变标签栏。当前文本由 Scintilla 持有，
-            // DocumentState::content 此时为空；重新加载会把可见文件清空。
             UpdateConflictBar();
             return true;
         }
-        const int next_index = (std::min)(index, static_cast<int>(documents.size()) - 1);
-        active_id = documents[static_cast<std::size_t>(next_index)].id;
+        const auto next_index = (std::min)(static_cast<std::size_t>(index), documents.size() - 1);
+        const auto next_id = documents[next_index].id;
+        const auto epoch = memory_epoch;
+        if (!EnsureDocumentText(next_id)) {
+            if (weak.expired())
+                return true;
+            // 回调已自行改变文档/活动标签时保留其结果；IO失败则保留余下标签供重试。
+            if (memory_epoch == epoch) {
+                active_id.reset();
+                LoadActiveDocument();
+            }
+            return true;
+        }
+        if (weak.expired() || !FindDocument(next_id))
+            return true;
+        active_id = next_id;
+        ++memory_epoch;
+        FindDocument(next_id)->last_use = ++text_use_clock;
         LoadActiveDocument();
-        InvokeSafely(active_document_changed, *active_id);
+        const auto callback = active_document_changed;
+        InvokeSafely(callback, next_id);
         return true;
     }
 
     bool ActivateDocument(EditorDocumentId id) {
-        const int index = DocumentIndex(id);
-        if (index < 0) {
+        if (!FindDocument(id))
             return false;
-        }
-        if (active_id && *active_id == id) {
+        if (active_id && *active_id == id)
             return true;
-        }
+        const std::weak_ptr<unsigned char> weak = memory_lifetime;
+        if (!EnsureDocumentText(id) || weak.expired())
+            return false;
+        auto* next = FindDocument(id);
+        if (!next)
+            return false;
         SyncActiveContent();
         active_id = id;
+        ++memory_epoch;
+        next->last_use = ++text_use_clock;
+        document_load_error.clear();
         LoadActiveDocument();
-        InvokeSafely(active_document_changed, id);
+        ReclaimInactiveCleanDocuments(16U * 1024U * 1024U);
+        if (weak.expired())
+            return false;
+        const auto callback = active_document_changed;
+        InvokeSafely(callback, id);
         return true;
     }
 
@@ -2899,6 +3056,7 @@ struct EditorPage::Impl {
                 return false;
             }
             if (header.code == kScnModified) {
+                ++memory_epoch;
                 last_search_document.reset();
                 const auto& notification =
                     reinterpret_cast<const ScintillaNotificationPrefix&>(header);
@@ -2927,6 +3085,7 @@ struct EditorPage::Impl {
                 return false;
             }
             if (header.code == kScnSavePointLeft) {
+                ++memory_epoch;
                 if (batch_replacing)
                     return false;
                 document->dirty = true;
@@ -2934,6 +3093,7 @@ struct EditorPage::Impl {
                 return false;
             }
             if (header.code == kScnSavePointReached && !document->saving) {
+                ++memory_epoch;
                 if (batch_replacing)
                     return false;
                 if (document->trusted_savepoint && document->encoding == document->saved_encoding) {
@@ -3914,6 +4074,17 @@ bool EditorPage::Create(HWND parent, HINSTANCE instance) {
     return true;
 }
 
+void EditorPage::ReclaimInactiveCleanDocuments(std::size_t budget_bytes) {
+    impl_->ReclaimInactiveCleanDocuments(budget_bytes);
+}
+std::size_t EditorPage::resident_document_bytes() const noexcept {
+    std::size_t bytes{};
+    for (const auto& document : impl_->documents)
+        bytes += document.content.capacity() +
+                 (document.shared_content ? document.shared_content->capacity() : 0);
+    return bytes;
+}
+
 void EditorPage::SetBounds(int x, int y, int width, int height) {
     detail::SetChildBounds(impl_->hwnd, x, y, width, height);
 }
@@ -4103,6 +4274,7 @@ bool EditorPage::ActivateServer(const std::string_view server_id) {
 }
 
 EditorDocumentId EditorPage::OpenDocument(EditorDocumentDescriptor document) {
+    ++impl_->memory_epoch;
     if (document.kind == EditorDocumentKind::Binary) {
         return OpenBinaryDocument(std::move(document), {});
     }
@@ -4116,6 +4288,14 @@ EditorDocumentId EditorPage::OpenDocument(EditorDocumentDescriptor document) {
         impl_->BindDocumentServer(*existing, std::move(document.server_id));
         existing->remote_path = std::move(document.remote_path);
         existing->content = std::move(document.content);
+        existing->shared_content =
+            document.shared_content
+                ? std::move(document.shared_content)
+                : std::make_shared<const std::string>(std::move(existing->content));
+        existing->reload_content = std::move(document.reload_content);
+        existing->release_clean_content = std::move(document.release_clean_content);
+        existing->text_unloaded = false;
+        existing->last_use = ++impl_->text_use_clock;
         existing->encoding = document.encoding;
         existing->eol = document.eol;
         existing->kind = document.kind;
@@ -4125,7 +4305,7 @@ EditorDocumentId EditorPage::OpenDocument(EditorDocumentDescriptor document) {
         existing->changed_lines.clear();
         existing->touched_mark_count = 0;
         existing->preview = document.kind == EditorDocumentKind::ReadOnlyLarge
-                                ? Utf8ToWide(existing->content)
+                                ? Utf8ToWide(Impl::Text(*existing))
                                 : std::wstring{};
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
         if (impl_->active_id && *impl_->active_id == existing->id) {
@@ -4133,7 +4313,7 @@ EditorDocumentId EditorPage::OpenDocument(EditorDocumentDescriptor document) {
         } else {
             impl_->ActivateDocument(existing->id);
         }
-        return existing->id;
+        return document.id;
     }
 
     Impl::DocumentState state;
@@ -4142,13 +4322,18 @@ EditorDocumentId EditorPage::OpenDocument(EditorDocumentDescriptor document) {
     impl_->BindDocumentServer(state, std::move(document.server_id));
     state.remote_path = std::move(document.remote_path);
     state.content = std::move(document.content);
+    state.shared_content = document.shared_content
+                               ? std::move(document.shared_content)
+                               : std::make_shared<const std::string>(std::move(state.content));
+    state.reload_content = std::move(document.reload_content);
+    state.release_clean_content = std::move(document.release_clean_content);
     state.encoding = document.encoding;
     state.eol = document.eol;
     state.kind = document.kind;
     state.read_only = document.read_only || document.kind == EditorDocumentKind::ReadOnlyLarge;
     state.dirty = document.dirty;
-    if (state.kind == EditorDocumentKind::ReadOnlyLarge && !state.content.empty()) {
-        state.preview = Utf8ToWide(state.content);
+    if (state.kind == EditorDocumentKind::ReadOnlyLarge && !Impl::Text(state).empty()) {
+        state.preview = Utf8ToWide(Impl::Text(state));
     }
     impl_->documents.push_back(std::move(state));
 
@@ -4158,6 +4343,7 @@ EditorDocumentId EditorPage::OpenDocument(EditorDocumentDescriptor document) {
 
 EditorDocumentId EditorPage::OpenBinaryDocument(EditorDocumentDescriptor document,
                                                 std::span<const std::byte> bytes) {
+    ++impl_->memory_epoch;
     document.kind = EditorDocumentKind::Binary;
     document.read_only = true;
     if (document.id == 0) {
@@ -4237,11 +4423,14 @@ bool EditorPage::SetDocumentContent(EditorDocumentId id,
                                     EditorDocumentKind kind,
                                     bool read_only,
                                     bool dirty) {
+    ++impl_->memory_epoch;
     auto* document = impl_->FindDocument(id);
     if (!document) {
         return false;
     }
     document->content = std::move(content);
+    document->shared_content.reset();
+    document->text_unloaded = false;
     document->encoding = encoding;
     document->eol = eol;
     document->kind = kind;
@@ -4262,6 +4451,7 @@ bool EditorPage::SetDocumentContent(EditorDocumentId id,
 }
 
 void EditorPage::SetDocumentSaving(EditorDocumentId id, bool saving) {
+    ++impl_->memory_epoch;
     auto* document = impl_->FindDocument(id);
     if (!document) {
         return;
@@ -4278,6 +4468,7 @@ void EditorPage::SetDocumentSaving(EditorDocumentId id, bool saving) {
 }
 
 void EditorPage::SetDocumentClosing(EditorDocumentId id, bool closing) {
+    ++impl_->memory_epoch;
     auto* document = impl_->FindDocument(id);
     if (!document)
         return;
@@ -4295,6 +4486,8 @@ void EditorPage::SetDocumentClosing(EditorDocumentId id, bool closing) {
 }
 
 void EditorPage::MarkDocumentSaved(EditorDocumentId id) {
+    ++impl_->memory_epoch;
+    const std::weak_ptr<unsigned char> weak = impl_->memory_lifetime;
     auto* document = impl_->FindDocument(id);
     if (!document) {
         return;
@@ -4313,6 +4506,41 @@ void EditorPage::MarkDocumentSaved(EditorDocumentId id) {
     }
     document->dirty = false;
     document->saving = false;
+    if (document->reload_content && !impl_->memory_callback_active) {
+        const auto reload = document->reload_content;
+        const auto epoch = impl_->memory_epoch;
+        impl_->memory_callback_active = true;
+        try {
+            auto loaded = reload();
+            if (weak.expired())
+                return;
+            impl_->memory_callback_active = false;
+            if (impl_->memory_epoch != epoch)
+                return;
+            document = impl_->FindDocument(id);
+            if (!document)
+                return;
+            if (loaded) {
+                document->shared_content = std::move(loaded);
+                std::string{}.swap(document->content);
+            }
+        } catch (...) {
+            if (weak.expired())
+                return;
+            impl_->memory_callback_active = false;
+            if (impl_->memory_epoch != epoch)
+                return;
+            document = impl_->FindDocument(id);
+            if (!document)
+                return;
+            // 保存已完成；快照重取失败时保留已有副本/活动Scintilla正文。
+        }
+    }
+    if (weak.expired())
+        return;
+    document = impl_->FindDocument(id);
+    if (!document)
+        return;
     document->trusted_savepoint = true;
     document->saved_encoding = document->encoding;
     document->changed_lines.clear();
@@ -4326,6 +4554,7 @@ void EditorPage::MarkDocumentSaved(EditorDocumentId id) {
     InvalidateRect(impl_->hwnd, nullptr, FALSE);
     impl_->UpdateStatus();
     impl_->UpdateConflictBar();
+    impl_->ReclaimInactiveCleanDocuments(16U * 1024U * 1024U);
 }
 
 void EditorPage::SetDocumentLocation(EditorDocumentId id,
@@ -4349,6 +4578,7 @@ bool EditorPage::DocumentDirty(EditorDocumentId id) const noexcept {
 }
 
 void EditorPage::SetDocumentDirty(EditorDocumentId id, bool dirty) {
+    ++impl_->memory_epoch;
     if (!dirty) {
         MarkDocumentSaved(id);
     } else if (auto* document = impl_->FindDocument(id)) {
@@ -4383,6 +4613,7 @@ void EditorPage::ClearDocumentConflict(EditorDocumentId id) {
 }
 
 std::optional<std::string> EditorPage::DocumentText(EditorDocumentId id) {
+    const std::weak_ptr<unsigned char> weak = impl_->memory_lifetime;
     auto* document = impl_->FindDocument(id);
     if (!document || document->kind != EditorDocumentKind::Text) {
         return std::nullopt;
@@ -4390,7 +4621,10 @@ std::optional<std::string> EditorPage::DocumentText(EditorDocumentId id) {
     if (impl_->active_id && *impl_->active_id == id) {
         impl_->SyncActiveContent();
     }
-    return document->content;
+    if (!impl_->EnsureDocumentText(id) || weak.expired())
+        return std::nullopt;
+    document = impl_->FindDocument(id);
+    return document ? std::optional<std::string>(Impl::Text(*document)) : std::nullopt;
 }
 
 bool EditorPage::DocumentSaving(EditorDocumentId id) const noexcept {

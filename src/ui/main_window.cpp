@@ -1,6 +1,7 @@
 // 无传统标题栏的主窗口、顶层菜单、自绘导航、页面切换、DPI/主题变化和 UI 任务消息
 // 分发实现。
 #include "ui/main_window.hpp"
+#include "ui/table_control.hpp"
 
 #include "resource.h"
 #include "slink_version.hpp"
@@ -253,6 +254,7 @@ struct MainWindow::Impl {
                 // 最小化不是内容布局：保留最后有效尺寸，并撤销尚未提交的缩放计时器。
                 // 否则零尺寸或图标尺寸会破坏绘制资源/终端网格，恢复后又没有子窗口重绘。
                 self->CancelScheduledLayout();
+                table::ReleaseSharedBackBuffer();
                 return 0;
             }
             // MAXHIDE/MAXSHOW 是其他窗口最大化/还原时的广播，不是本窗口恢复。
@@ -1216,6 +1218,8 @@ struct MainWindow::Impl {
             }
         }
         active_page = page;
+        if (page == MainPage::Terminal || page == MainPage::Settings)
+            table::ReleaseSharedBackBuffer();
         // Size the destination while it is still hidden. Showing a
         // page before its new bounds were committed left newly exposed areas
         // unpainted, so sibling terminal pixels could remain visible beneath

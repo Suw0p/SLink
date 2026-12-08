@@ -874,6 +874,10 @@ struct TerminalSessionController::Impl {
         if (!completion_validation || !pane.completion_home.empty() ||
             !pane.home_query_lifetime.expired())
             return;
+        // 新Shell/用户上下文已撤销认证home资格时，SFTP仍只能返回原账户home。
+        // 不为必然无法用于当前补全的路径额外建连，迟到回调也由tracker资格约束。
+        if (!pane.terminal->completion_working_directory().home_context_trusted)
+            return;
         const auto generation = pane.generation;
         const std::weak_ptr weak_controller = callback_lifetime;
         const std::weak_ptr weak_pane = pane.lifetime;

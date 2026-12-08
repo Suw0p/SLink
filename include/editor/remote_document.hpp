@@ -165,7 +165,12 @@ public:
     [[nodiscard]] DocumentMode mode() const noexcept;
     [[nodiscard]] TextEncoding encoding() const noexcept;
     [[nodiscard]] EolStyle eol() const noexcept;
-    [[nodiscard]] const std::string& text() const noexcept;
+    // 正文快照按版本共享；冷文档只从已校验的本地恢复代次重新载入，不访问远端。
+    [[nodiscard]] const std::string& text() const;
+    [[nodiscard]] std::shared_ptr<const std::string> SharedText() const;
+    // 只卸载已成功checkpoint的干净可编辑文档，未保存内容绝不参与回收。
+    bool ReleaseCleanText() noexcept;
+    [[nodiscard]] std::size_t resident_text_bytes() const noexcept;
     [[nodiscard]] bool dirty() const noexcept;
     [[nodiscard]] const std::filesystem::path& cache_path() const noexcept;
     // 只读取打开/保存时保留的本地基线，不访问当前远端版本。

@@ -87,6 +87,7 @@ struct FileDirectoryListResult {
 //
 // ReactorEndpoint 的 shared_ptr 可以延长 Reactor 生命周期。应用退出时应先销毁传输、
 // 编辑工作线程、流和所有端点副本，再销毁本控制器，确保连接及时释放。
+// 保活/回收维护者直到首次有效打开才启动；最后的会话及Reactor借用释放后空闲退场。
 class FileSessionController final {
 public:
     using OpenCompletion = std::function<void(FileSessionOpenResult)>;

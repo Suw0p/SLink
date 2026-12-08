@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,8 +56,135 @@ static_assert(sizeof(TerminalCell) <= 16,
               "TerminalCell must remain compact because scrollback stores "
               "millions of cells");
 
+// 活动屏幕使用可写单元格；进入历史后可切成Unicode标量、宽度位图和样式段。
+// const读取按值解码单个单元格，不创建整行/整段历史的隐藏展开缓存。
+class TerminalCells final {
+public:
+    class const_iterator {
+    public:
+        using value_type = TerminalCell;
+        using difference_type = std::ptrdiff_t;
+        using reference = TerminalCell;
+        using pointer = void;
+        using iterator_category = std::random_access_iterator_tag;
+
+        const_iterator() = default;
+        reference operator*() const noexcept {
+            return (*owner_)[index_];
+        }
+        reference operator[](difference_type offset) const noexcept {
+            return *(*this + offset);
+        }
+        const_iterator& operator++() noexcept {
+            ++index_;
+            return *this;
+        }
+        const_iterator operator++(int) noexcept {
+            auto old = *this;
+            ++*this;
+            return old;
+        }
+        const_iterator& operator--() noexcept {
+            --index_;
+            return *this;
+        }
+        const_iterator operator--(int) noexcept {
+            auto old = *this;
+            --*this;
+            return old;
+        }
+        const_iterator& operator+=(difference_type offset) noexcept {
+            index_ = static_cast<std::size_t>(static_cast<difference_type>(index_) + offset);
+            return *this;
+        }
+        const_iterator& operator-=(difference_type offset) noexcept {
+            return *this += -offset;
+        }
+        friend const_iterator operator+(const_iterator value, difference_type offset) noexcept {
+            return value += offset;
+        }
+        friend const_iterator operator+(difference_type offset, const_iterator value) noexcept {
+            return value += offset;
+        }
+        friend const_iterator operator-(const_iterator value, difference_type offset) noexcept {
+            return value -= offset;
+        }
+        friend difference_type operator-(const_iterator left, const_iterator right) noexcept {
+            return static_cast<difference_type>(left.index_) -
+                   static_cast<difference_type>(right.index_);
+        }
+        friend bool operator==(const const_iterator&, const const_iterator&) = default;
+        friend bool operator<(const_iterator left, const_iterator right) noexcept {
+            return left.index_ < right.index_;
+        }
+        friend bool operator>(const_iterator left, const_iterator right) noexcept {
+            return right < left;
+        }
+        friend bool operator<=(const_iterator left, const_iterator right) noexcept {
+            return !(right < left);
+        }
+        friend bool operator>=(const_iterator left, const_iterator right) noexcept {
+            return !(left < right);
+        }
+
+    private:
+        friend class TerminalCells;
+        const_iterator(const TerminalCells* owner, std::size_t index) noexcept
+            : owner_(owner), index_(index) {}
+        const TerminalCells* owner_{};
+        std::size_t index_{};
+    };
+
+    TerminalCells();
+    ~TerminalCells();
+    TerminalCells(const TerminalCells&);
+    TerminalCells& operator=(const TerminalCells&);
+    TerminalCells(TerminalCells&&) noexcept;
+    TerminalCells& operator=(TerminalCells&&) noexcept;
+    std::size_t size() const noexcept;
+    std::size_t capacity() const noexcept;
+    bool empty() const noexcept {
+        return size() == 0;
+    }
+    TerminalCell operator[](std::size_t index) const noexcept;
+    TerminalCell& operator[](std::size_t index);
+    TerminalCell back() const noexcept {
+        return (*this)[size() - 1];
+    }
+    TerminalCell& back() {
+        return (*this)[size() - 1];
+    }
+    void reserve(std::size_t size);
+    void resize(std::size_t size);
+    void push_back(TerminalCell value);
+    void pop_back();
+    void clear() noexcept;
+    void swap(std::vector<TerminalCell>& other);
+    const_iterator begin() const noexcept {
+        return {this, 0};
+    }
+    const_iterator end() const noexcept {
+        return {this, size()};
+    }
+    std::vector<TerminalCell>::iterator begin();
+    std::vector<TerminalCell>::iterator end();
+    // 压缩是优化而非功能前提，内存不足/高熵样式不节省时保留原始表示。
+    void CompactForHistory() noexcept;
+    std::size_t storage_bytes() const noexcept;
+    bool compact() const noexcept {
+        return packed_ != nullptr;
+    }
+    friend bool operator==(const TerminalCells& left, const TerminalCells& right) noexcept;
+
+private:
+    struct Packed;
+    void EnsureDense();
+    std::vector<TerminalCell> dense_;
+    std::unique_ptr<Packed> packed_;
+};
+
 struct TerminalLine {
-    std::vector<TerminalCell> cells;
+    TerminalCells cells;
     bool wrapped{};
     // 当前行是上一行自动折行的延续；不包括用户输出的 CR/LF。
     bool continuation{};

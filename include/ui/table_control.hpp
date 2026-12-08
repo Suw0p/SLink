@@ -107,6 +107,10 @@ void SetDropTargetRow(HWND table, int row);
 [[nodiscard]] std::optional<RECT> CellTextRect(HWND table, std::size_t row, std::size_t column);
 
 void Refresh(HWND table, bool erase = false);
+// 仅UI线程调用；隐藏所有表格的页面后归还共享绘制缓存，不影响行数据/选区。
+// 若在绘制回调中重入请求，延后到本次绘制结束再归还。
+void ReleaseSharedBackBuffer() noexcept;
+[[nodiscard]] std::size_t SharedBackBufferBytes() noexcept;
 // 仅使当前可见的指定行失效；连续行合并为一个绘制区域。
 void RefreshRows(HWND table, std::span<const std::size_t> rows);
 void ApplyTheme(HWND table);

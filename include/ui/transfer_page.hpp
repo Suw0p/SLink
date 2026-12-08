@@ -96,6 +96,10 @@ public:
     bool ActivateServer(std::string_view server_id);
     void SetOpenRemoteSessionCallback(OpenRemoteSessionCallback callback);
     void SetStatusCallback(StatusCallback callback);
+    // UI线程读取当前简短状态；返回副本，不借用可被后续回调替换的字符串。
+    [[nodiscard]] std::wstring status_message() const;
+    // UI线程诊断，估算详情载荷与条目索引，不包含顶层map和Manager任务记录。
+    [[nodiscard]] std::size_t detail_cache_bytes() const noexcept;
     std::size_t pane_count() const noexcept;
     [[nodiscard]] std::optional<TransferPaneId> pane_id_at(std::size_t index) const noexcept;
     HWND hwnd() const noexcept;

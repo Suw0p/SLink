@@ -40,6 +40,10 @@ public:
     [[nodiscard]] const std::vector<TerminalLine>& screen() const noexcept;
     [[nodiscard]] CursorPosition cursor() const noexcept;
     [[nodiscard]] const TerminalBuffer& fallback_state() const noexcept;
+#ifdef SLINK_TERMINAL_MODEL_TESTS
+    // 仅独立模型测试编译，用预分配原生行直接验证C回调的无分配恢复约束。
+    bool pop_native_history_for_tests(std::size_t columns, void* cells, int& continuation) noexcept;
+#endif
 
 private:
     struct Impl;

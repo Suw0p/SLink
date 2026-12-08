@@ -22,6 +22,9 @@ struct WorkingDirectorySnapshot {
     std::string path;
     WorkingDirectoryConfidence confidence{WorkingDirectoryConfidence::Unknown};
     std::uint64_t revision{};
+    // SSH认证账户的SFTP home不等于切换用户/新Shell后的HOME。资格在本会话内
+    // 只可撤销，Reset新会话才恢复；明确cwd仍可用于相对路径，不恢复旧home展开。
+    bool home_context_trusted{true};
 
     [[nodiscard]] bool usable() const noexcept {
         return confidence != WorkingDirectoryConfidence::Unknown && !path.empty() &&
@@ -97,11 +100,14 @@ public:
                        std::optional<std::string_view> submitted_command = {});
     void NotifySubmission() noexcept;
     void Invalidate() noexcept;
+    // 本地开关/错误处理清除目录载荷，但不能冒充新会话恢复已撤销的home身份资格。
+    void ClearDirectoryContext() noexcept;
     void Reset() noexcept;
 
 private:
     void Set(std::string path, WorkingDirectoryConfidence confidence);
     void SetSymbolic(std::string path);
+    void RevokeHomeContext() noexcept;
     WorkingDirectorySnapshot current_;
     std::string home_;
     std::string prompt_directory_;
@@ -109,7 +115,6 @@ private:
     // home 尚未取得时，仅保存由真实 ~ 提示符与简单 cd 构成的有界逻辑链。
     std::string symbolic_path_;
     std::string previous_symbolic_path_;
-    bool home_anchor_allowed_{true};
     bool reported_fresh_{};
     WorkingDirectorySnapshot report_origin_;
 };

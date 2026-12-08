@@ -84,13 +84,15 @@ struct State {
     std::vector<int> marquee_base_selection;
 };
 
-// 所有表格在同一个 UI 线程按顺序绘制，因此共享可增长后备位图，避免每个窗格常驻一份
-// 大尺寸 bitmap；一次 WM_PAINT 结束前不会被另一个表格并发使用。
+// 所有表格共用一个有界后备位图。重入绘制不借用正在使用的DC，离页回收也不能
+// 销毁外层绘制尚在使用的对象。
 struct SharedBackBuffer {
     HDC dc{};
     HBITMAP bitmap{};
     HGDIOBJ previous_bitmap{};
     SIZE capacity{};
+    unsigned borrowers{};
+    bool release_pending{};
 
     ~SharedBackBuffer() {
         if (dc && previous_bitmap) {
@@ -590,14 +592,25 @@ void ReleaseBackBuffer(SharedBackBuffer& buffer) {
     buffer.bitmap = nullptr;
     buffer.previous_bitmap = nullptr;
     buffer.capacity = {};
+    buffer.release_pending = false;
 }
 
 bool EnsureBackBuffer(SharedBackBuffer& buffer, HDC target, int width, int height) {
     if (buffer.dc && buffer.bitmap && buffer.capacity.cx >= width && buffer.capacity.cy >= height) {
         return true;
     }
-    const int capacity_width = std::max(width, static_cast<int>(buffer.capacity.cx));
-    const int capacity_height = std::max(height, static_cast<int>(buffer.capacity.cy));
+    int capacity_width = std::max(width, static_cast<int>(buffer.capacity.cx));
+    int capacity_height = std::max(height, static_cast<int>(buffer.capacity.cy));
+    constexpr std::uint64_t small_cache_pixels = 8ULL * 1024 * 1024 / 4;
+    constexpr std::uint64_t maximum_cached_pixels = 32ULL * 1024 * 1024 / 4;
+    const auto requested_pixels = static_cast<std::uint64_t>(width) * height;
+    const auto combined_pixels = static_cast<std::uint64_t>(capacity_width) * capacity_height;
+    // 小型分屏/队列表可以共用略大的缓存，但不能把历史最宽和最高永久相乘。
+    if (combined_pixels > maximum_cached_pixels ||
+        combined_pixels > std::max(small_cache_pixels, requested_pixels * 2)) {
+        capacity_width = width;
+        capacity_height = height;
+    }
     ReleaseBackBuffer(buffer);
     buffer.dc = CreateCompatibleDC(target);
     buffer.bitmap = CreateCompatibleBitmap(target, capacity_width, capacity_height);
@@ -606,7 +619,14 @@ bool EnsureBackBuffer(SharedBackBuffer& buffer, HDC target, int width, int heigh
         return false;
     }
     buffer.previous_bitmap = SelectObject(buffer.dc, buffer.bitmap);
+    if (!buffer.previous_bitmap || buffer.previous_bitmap == HGDI_ERROR) {
+        buffer.previous_bitmap = nullptr;
+        ReleaseBackBuffer(buffer);
+        return false;
+    }
     buffer.capacity = {capacity_width, capacity_height};
+    buffer.release_pending =
+        static_cast<std::uint64_t>(capacity_width) * capacity_height > maximum_cached_pixels;
     return true;
 }
 
@@ -631,7 +651,18 @@ void Draw(State& state, HDC target, const RECT& client, const RECT& dirty) {
     const int width = std::max(1, static_cast<int>(client.right));
     const int height = std::max(1, static_cast<int>(client.bottom));
     auto& shared_buffer = TableBackBuffer();
-    const bool buffered = EnsureBackBuffer(shared_buffer, target, width, height);
+    const bool buffered =
+        shared_buffer.borrowers == 0 && EnsureBackBuffer(shared_buffer, target, width, height);
+    struct BufferLease {
+        SharedBackBuffer& shared;
+        bool acquired{};
+        ~BufferLease() {
+            if (acquired && --shared.borrowers == 0 && shared.release_pending)
+                ReleaseBackBuffer(shared);
+        }
+    } lease{shared_buffer, buffered};
+    if (buffered)
+        ++shared_buffer.borrowers;
     HDC buffer = buffered ? shared_buffer.dc : target;
     const int saved_dirty_dc = SaveDC(buffer);
     IntersectClipRect(buffer, dirty.left, dirty.top, dirty.right, dirty.bottom);
@@ -1248,6 +1279,23 @@ bool Register(HINSTANCE instance) {
 }
 
 } // namespace
+
+void ReleaseSharedBackBuffer() noexcept {
+    auto& buffer = TableBackBuffer();
+    if (buffer.borrowers != 0)
+        buffer.release_pending = true;
+    else
+        ReleaseBackBuffer(buffer);
+}
+
+std::size_t SharedBackBufferBytes() noexcept {
+    const auto& buffer = TableBackBuffer();
+    BITMAP bitmap{};
+    constexpr int bitmap_size = static_cast<int>(sizeof(BITMAP));
+    if (!buffer.bitmap || GetObjectW(buffer.bitmap, bitmap_size, &bitmap) != bitmap_size)
+        return 0;
+    return static_cast<std::size_t>(bitmap.bmWidthBytes) * bitmap.bmHeight;
+}
 
 HWND Create(
     HINSTANCE instance, HWND parent, int control_id, bool single_selection, DWORD extra_style) {

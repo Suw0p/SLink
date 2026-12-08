@@ -609,16 +609,36 @@ struct EditorController::Impl {
         return endpoint;
     }
 
-    ui::EditorDocumentDescriptor Describe(const DocumentState& state,
+    ui::EditorDocumentDescriptor Describe(const std::shared_ptr<DocumentState>& state,
                                           const editor::RemoteDocument& document,
                                           bool dirty = false) const {
         ui::EditorDocumentDescriptor result;
         const auto& document_uri = document.uri();
-        result.id = state.id;
+        result.id = state->id;
         result.title = DocumentTitle(document_uri);
         result.server_id = document_uri.is_sftp() ? document_uri.authority() : "local://host";
         result.remote_path = Utf8ToWide(document_uri.path());
-        result.content = document.text();
+        result.shared_content = document.SharedText();
+        const std::weak_ptr<DocumentState> weak = state;
+        result.reload_content = [weak] {
+            const auto current = weak.lock();
+            if (!current || current->closing.load())
+                throw std::runtime_error("Editor document has been closed");
+            // UI只读本地冷快照；不能等待持有文档锁的后台网络/关闭任务。
+            std::unique_lock lock(current->mutex, std::try_to_lock);
+            if (!lock.owns_lock())
+                throw std::runtime_error("Editor snapshot is busy; retry shortly");
+            if (!current->document || current->closing.load())
+                throw std::runtime_error("Editor document is unavailable");
+            return current->document->SharedText();
+        };
+        result.release_clean_content = [weak] {
+            const auto current = weak.lock();
+            if (!current || current->ui_dirty.load() || current->closing.load())
+                return false;
+            std::unique_lock lock(current->mutex, std::try_to_lock);
+            return lock.owns_lock() && current->document && current->document->ReleaseCleanText();
+        };
         result.encoding = ToUiEncoding(document.encoding());
         result.eol = ToUiEol(document.eol());
         result.kind = ToUiKind(document.mode());
@@ -643,9 +663,11 @@ struct EditorController::Impl {
         if (const auto found = uri_index.find(key); found != uri_index.end()) {
             const auto id = found->second;
             // 尚在首次加载时不重复排队；已显示的文件再次从列表打开才重新读取。
-            if (!page.ActivateDocument(id) || !reopen_existing) {
+            // 普通标签切换只读本地缓存；显式重新打开即使冷缓存坏了也允许重读源文件。
+            // 原UI/文档身份保留到后续关闭与入队均成功，未保存内容仍走原确认流程。
+            (void)page.ActivateDocument(id);
+            if (!reopen_existing)
                 return;
-            }
             const auto state = documents.find(id);
             if (state == documents.end() ||
                 state->second->closing.load(std::memory_order_acquire)) {
@@ -763,7 +785,7 @@ struct EditorController::Impl {
                         state->document = std::move(opened).value();
                         state->ui_dirty.store(state->document->dirty(), std::memory_order_release);
                         payload->descriptor =
-                            Describe(*state, *state->document, state->document->dirty());
+                            Describe(state, *state->document, state->document->dirty());
                         if (state->document->mode() == editor::DocumentMode::ReadOnlyBinary) {
                             payload->binary_probe = ReadBinaryProbe(*state->endpoint, state->uri);
                         }
@@ -838,7 +860,7 @@ struct EditorController::Impl {
                             state->document =
                                 std::make_unique<editor::RemoteDocument>(std::move(*document));
                             state->ui_dirty.store(true, std::memory_order_release);
-                            auto descriptor = Describe(*state, *state->document, true);
+                            auto descriptor = Describe(state, *state->document, true);
                             documents.emplace(state->id, state);
                             uri_index.emplace(key, state->id);
                             page.OpenDocument(std::move(descriptor));
@@ -1190,7 +1212,7 @@ struct EditorController::Impl {
                                 saved = std::move(result).value();
                                 state->conflict.reset();
                                 new_uri = state->document->uri();
-                                descriptor = Describe(*state, *state->document, false);
+                                descriptor = Describe(state, *state->document, false);
                             } else {
                                 failure = result.status();
                             }
@@ -1291,7 +1313,7 @@ struct EditorController::Impl {
                                 state->conflict = saved->conflict;
                                 if (saved->outcome == editor::SaveOutcome::Saved) {
                                     new_uri = state->document->uri();
-                                    descriptor = Describe(*state, *state->document, false);
+                                    descriptor = Describe(state, *state->document, false);
                                 }
                             } else {
                                 failure = result.status();

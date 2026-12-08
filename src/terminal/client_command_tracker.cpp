@@ -840,7 +840,7 @@ bool ClientCommandTracker::ObserveWorkingDirectoryReport(std::string_view host,
 }
 
 void ClientCommandTracker::InvalidateWorkingDirectory() noexcept {
-    impl_->directory.Reset();
+    impl_->directory.ClearDirectoryContext();
     Wipe(impl_->submitted_directory.path);
     Wipe(impl_->pending_report_host);
     Wipe(impl_->pending_report_directory);

@@ -342,9 +342,10 @@ struct LibVTermAdapter::Impl {
         if (!self || columns <= 0 || !cells) {
             return 1;
         }
-        const TerminalCell blank{};
         int used_columns = columns;
-        while (!wrapped && used_columns > 0 && ConvertCell(cells[used_columns - 1]) == blank) {
+        // 原生chars[0]==0且属性为空才是未使用列。真实输出的ASCII空格不可裁掉，
+        // 否则缩放后的命令/复制文本会缺失尾部空格；颜色空白同样属于有效内容。
+        while (!wrapped && used_columns > 0 && EmptyNativeCell(cells[used_columns - 1])) {
             --used_columns;
         }
         TerminalLine line;
@@ -372,17 +373,20 @@ struct LibVTermAdapter::Impl {
         return 1;
     }
 
-    static int OnScrollbackPop(int columns, VTermScreenCell* cells, int* continuation, void* user) {
+    static int
+    OnScrollbackPop(int columns, VTermScreenCell* cells, int* continuation, void* user) noexcept {
         auto* self = static_cast<Impl*>(user);
         TerminalLine line;
         if (!self || columns <= 0 || !cells ||
             !self->fallback.pop_scrollback_line(static_cast<std::size_t>(columns), line))
             return 0;
         *continuation = line.continuation;
+        // 已从历史移除后不能再为可写访问展开整行；只读解码不分配，也不会抛穿C回调。
+        const auto& read_cells = std::as_const(line.cells);
         // 每个返回格必须有正步长，包括空格；库内按width递增，不能留下零宽死循环。
         for (int col = 0; col < columns; ++col)
-            cells[col] = static_cast<std::size_t>(col) < line.cells.size()
-                             ? NativeCell(line.cells[col])
+            cells[col] = static_cast<std::size_t>(col) < read_cells.size()
+                             ? NativeCell(read_cells[col])
                              : BlankNativeCell();
         self->full_damage = true;
         return 1;
@@ -471,8 +475,9 @@ struct LibVTermAdapter::Impl {
                             }
                             line.cells.push_back(converted);
                         }
-                        history_bytes +=
-                            sizeof(TerminalLine) + line.cells.capacity() * sizeof(TerminalCell);
+                        // 重排输出逐行压缩，不能为整个旧回滚区再常驻一份展开单元格。
+                        line.cells.CompactForHistory();
+                        history_bytes += sizeof(TerminalLine) + line.cells.storage_bytes();
                         if (history.empty() || !line.continuation)
                             ++history_records;
                         history.push_back(std::move(line));
@@ -480,8 +485,7 @@ struct LibVTermAdapter::Impl {
                                (history_records > TerminalBuffer::kMaximumScrollbackLines ||
                                 history_bytes > budget)) {
                             history_bytes -=
-                                sizeof(TerminalLine) +
-                                history.front().cells.capacity() * sizeof(TerminalCell);
+                                sizeof(TerminalLine) + history.front().cells.storage_bytes();
                             if (history.size() == 1 || !history[1].continuation)
                                 --history_records;
                             history.pop_front();
@@ -705,6 +709,17 @@ CursorPosition LibVTermAdapter::cursor() const noexcept {
 const TerminalBuffer& LibVTermAdapter::fallback_state() const noexcept {
     return impl_->fallback;
 }
+
+#ifdef SLINK_TERMINAL_MODEL_TESTS
+bool LibVTermAdapter::pop_native_history_for_tests(std::size_t columns,
+                                                   void* cells,
+                                                   int& continuation) noexcept {
+    return Impl::OnScrollbackPop(Impl::SafeInt(columns),
+                                 static_cast<VTermScreenCell*>(cells),
+                                 &continuation,
+                                 impl_.get()) != 0;
+}
+#endif
 
 } // namespace SLink::terminal
 

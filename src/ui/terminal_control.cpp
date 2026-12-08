@@ -1332,9 +1332,8 @@ struct TerminalControl::Impl {
         cell_height = std::max(1L, metrics.tmHeight + metrics.tmExternalLeading);
         SelectObject(dc, previous);
         ReleaseDC(hwnd, dc);
-        if (EnsureD2dResources()) {
-            RecreateDirectWriteFormats();
-        }
+        // 保持启动时加载字体，但不再先Ensure创建一遍后又立刻重复创建。
+        RecreateDirectWriteFormats();
     }
 
     const terminal::TerminalBuffer& State() const noexcept {

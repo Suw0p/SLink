@@ -9,6 +9,175 @@
 #include <utility>
 
 namespace SLink::terminal {
+
+struct TerminalCells::Packed {
+    struct StyleRun {
+        std::uint32_t end{};
+        CellAttributes attributes;
+    };
+    std::vector<char32_t> text;
+    // 空数组表示全部为单列；否则每格两位，保留中文续格的width=0。
+    std::vector<std::uint8_t> widths;
+    // 空数组表示全部为默认属性；段的end是互斥结束下标。
+    std::vector<StyleRun> styles;
+
+    std::size_t bytes() const noexcept {
+        return sizeof(Packed) + text.capacity() * sizeof(char32_t) + widths.capacity() +
+               styles.capacity() * sizeof(StyleRun);
+    }
+};
+
+TerminalCells::TerminalCells() = default;
+TerminalCells::~TerminalCells() = default;
+TerminalCells::TerminalCells(TerminalCells&&) noexcept = default;
+TerminalCells& TerminalCells::operator=(TerminalCells&&) noexcept = default;
+TerminalCells::TerminalCells(const TerminalCells& other)
+    : dense_(other.dense_),
+      packed_(other.packed_ ? std::make_unique<Packed>(*other.packed_) : nullptr) {}
+TerminalCells& TerminalCells::operator=(const TerminalCells& other) {
+    if (this != &other) {
+        TerminalCells copy(other);
+        *this = std::move(copy);
+    }
+    return *this;
+}
+
+std::size_t TerminalCells::size() const noexcept {
+    return packed_ ? packed_->text.size() : dense_.size();
+}
+std::size_t TerminalCells::capacity() const noexcept {
+    return packed_ ? packed_->text.capacity() : dense_.capacity();
+}
+std::size_t TerminalCells::storage_bytes() const noexcept {
+    return packed_ ? packed_->bytes() : dense_.capacity() * sizeof(TerminalCell);
+}
+TerminalCell TerminalCells::operator[](const std::size_t index) const noexcept {
+    if (!packed_)
+        return dense_[index];
+    TerminalCell cell;
+    cell.codepoint = packed_->text[index];
+    if (!packed_->widths.empty())
+        cell.width = (packed_->widths[index / 4] >> ((index % 4) * 2)) & 3;
+    if (!packed_->styles.empty()) {
+        const auto found = std::upper_bound(packed_->styles.begin(),
+                                            packed_->styles.end(),
+                                            index,
+                                            [](std::size_t column, const Packed::StyleRun& run) {
+                                                return column < run.end;
+                                            });
+        cell.attributes = found->attributes;
+    }
+    return cell;
+}
+void TerminalCells::EnsureDense() {
+    if (!packed_)
+        return;
+    std::vector<TerminalCell> expanded;
+    expanded.reserve(size());
+    const auto& self = std::as_const(*this);
+    for (std::size_t index = 0; index < size(); ++index)
+        expanded.push_back(self[index]);
+    dense_.swap(expanded);
+    packed_.reset();
+}
+TerminalCell& TerminalCells::operator[](const std::size_t index) {
+    EnsureDense();
+    return dense_[index];
+}
+void TerminalCells::reserve(const std::size_t size) {
+    EnsureDense();
+    dense_.reserve(size);
+}
+void TerminalCells::resize(const std::size_t size) {
+    EnsureDense();
+    dense_.resize(size);
+}
+void TerminalCells::push_back(TerminalCell value) {
+    EnsureDense();
+    dense_.push_back(value);
+}
+void TerminalCells::pop_back() {
+    EnsureDense();
+    dense_.pop_back();
+}
+void TerminalCells::clear() noexcept {
+    packed_.reset();
+    dense_.clear();
+}
+void TerminalCells::swap(std::vector<TerminalCell>& other) {
+    EnsureDense();
+    dense_.swap(other);
+}
+std::vector<TerminalCell>::iterator TerminalCells::begin() {
+    EnsureDense();
+    return dense_.begin();
+}
+std::vector<TerminalCell>::iterator TerminalCells::end() {
+    EnsureDense();
+    return dense_.end();
+}
+bool operator==(const TerminalCells& left, const TerminalCells& right) noexcept {
+    return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
+}
+
+void TerminalCells::CompactForHistory() noexcept {
+    if (packed_)
+        return;
+    if (dense_.empty()) {
+        std::vector<TerminalCell>{}.swap(dense_);
+        return;
+    }
+    if (dense_.size() > UINT32_MAX)
+        return;
+    try {
+        std::size_t runs = 1;
+        bool widths = false, styled = false;
+        for (std::size_t index = 0; index < dense_.size(); ++index) {
+            const auto& cell = dense_[index];
+            if (cell.width > 3)
+                return; // 对扩展/未知宽度不作有损编码。
+            widths |= cell.width != 1;
+            styled |= cell.attributes != CellAttributes{};
+            if (index && cell.attributes != dense_[index - 1].attributes)
+                ++runs;
+        }
+        const auto expected = sizeof(Packed) + dense_.size() * sizeof(char32_t) +
+                              (widths ? (dense_.size() + 3) / 4 : 0) +
+                              (styled ? runs * sizeof(Packed::StyleRun) : 0);
+        const auto dense_bytes = dense_.size() * sizeof(TerminalCell);
+        if (expected < dense_bytes) {
+            auto packed = std::make_unique<Packed>();
+            packed->text.reserve(dense_.size());
+            if (widths)
+                packed->widths.resize((dense_.size() + 3) / 4);
+            if (styled)
+                packed->styles.reserve(runs);
+            for (std::size_t index = 0; index < dense_.size(); ++index) {
+                const auto& cell = dense_[index];
+                packed->text.push_back(cell.codepoint);
+                if (widths)
+                    packed->widths[index / 4] |= cell.width << ((index % 4) * 2);
+                if (styled &&
+                    (index + 1 == dense_.size() || cell.attributes != dense_[index + 1].attributes))
+                    packed->styles.push_back(
+                        {static_cast<std::uint32_t>(index + 1), cell.attributes});
+            }
+            // 按实际capacity复查，不假设标准库一定精确分配reserve请求。
+            if (packed->bytes() < dense_bytes) {
+                packed_ = std::move(packed);
+                std::vector<TerminalCell>{}.swap(dense_);
+                return;
+            }
+        }
+        if (dense_.size() < dense_.capacity()) {
+            std::vector<TerminalCell> compact(dense_.begin(), dense_.end());
+            dense_.swap(compact);
+        }
+    } catch (...) {
+        // 只失去本次压缩机会，不能因内存优化失败丢掉已有历史/让C回调异常退出。
+    }
+}
+
 namespace {
 
 constexpr std::size_t kMaximumControlSequenceBytes = 64 * 1024;
@@ -252,7 +421,7 @@ struct TerminalBuffer::Impl {
     }
 
     static std::size_t LineBytes(const TerminalLine& line) noexcept {
-        return sizeof(TerminalLine) + line.cells.capacity() * sizeof(TerminalCell);
+        return sizeof(TerminalLine) + line.cells.storage_bytes();
     }
 
     void TrimHistory() {
@@ -279,10 +448,7 @@ struct TerminalBuffer::Impl {
         while (!line.cells.empty() && line.cells.back() == blank) {
             line.cells.pop_back();
         }
-        if (line.cells.size() < line.cells.capacity()) {
-            std::vector<TerminalCell> compact(line.cells.begin(), line.cells.end());
-            line.cells.swap(compact);
-        }
+        line.cells.CompactForHistory();
         const bool new_record = history.empty() || !line.continuation;
         const auto bytes = LineBytes(line);
         history.push_back(std::move(line));
@@ -888,47 +1054,84 @@ struct TerminalBuffer::Impl {
     void Resize(std::size_t rows, std::size_t columns) {
         rows = std::max<std::size_t>(1, rows);
         columns = std::max<std::size_t>(1, columns);
-        auto resize_columns = [columns](std::vector<TerminalLine>& screen) {
-            for (auto& line : screen) {
-                if (line.cells.size() < columns) {
-                    line.cells.resize(columns);
-                }
-            }
-        };
-        resize_columns(main_screen);
-        resize_columns(alternate_screen);
-
-        auto resize_rows =
+        // 只暂存两套当前屏幕及将要恢复的一屏历史，不复制整个回滚区。
+        // 紧凑行展开/补列、vector插入全部成功之前，原屏幕、历史和尺寸保持不变。
+        auto next_main = main_screen;
+        auto next_alternate = alternate_screen;
+        auto next_main_cursor = main_cursor;
+        auto next_alternate_cursor = alternate_cursor;
+        std::vector<TerminalLine> pushed;
+        if (!alternate && next_main.size() > rows)
+            pushed.reserve(next_main.size() - rows);
+        std::size_t restored{};
+        const auto prepare =
             [&](std::vector<TerminalLine>& screen, CursorPosition& cursor, bool preserve_history) {
+                screen.reserve(std::max(rows, screen.size()));
+                for (auto& line : screen)
+                    if (line.cells.size() < columns)
+                        line.cells.resize(columns);
                 while (screen.size() > rows) {
-                    TerminalLine removed = std::move(screen.front());
+                    auto removed = std::move(screen.front());
                     screen.erase(screen.begin());
                     if (preserve_history) {
-                        PushHistory(std::move(removed));
+                        const TerminalCell blank{};
+                        while (!removed.cells.empty() && removed.cells.back() == blank)
+                            removed.cells.pop_back();
+                        removed.cells.CompactForHistory();
+                        pushed.push_back(std::move(removed));
                     }
-                    if (cursor.row > 0) {
+                    if (cursor.row > 0)
                         --cursor.row;
-                    }
                 }
                 while (screen.size() < rows) {
-                    if (preserve_history && !history.empty()) {
-                        AccountHistoryPopBack();
-                        screen.insert(screen.begin(), std::move(history.back()));
-                        history.pop_back();
+                    if (preserve_history && restored < history.size()) {
+                        auto recovered = history[history.size() - 1 - restored];
+                        recovered.cells.resize(std::max(columns, recovered.cells.size()));
+                        screen.insert(screen.begin(), std::move(recovered));
+                        ++restored;
                         ++cursor.row;
-                    } else {
+                    } else
                         screen.push_back(BlankLine(columns));
-                    }
                 }
+                cursor.row = std::min(cursor.row, rows - 1);
+                cursor.column = std::min(cursor.column, columns - 1);
             };
-        resize_rows(main_screen, main_cursor, !alternate);
-        resize_rows(alternate_screen, alternate_cursor, false);
+        prepare(next_main, next_main_cursor, !alternate);
+        prepare(next_alternate, next_alternate_cursor, false);
+
+        std::size_t appended{};
+        auto next_bytes = history_bytes;
+        auto next_records = history_records;
+        try {
+            for (auto& line : pushed) {
+                const bool new_record = history.empty() || !line.continuation;
+                const auto bytes = LineBytes(line);
+                history.push_back(std::move(line));
+                ++appended;
+                next_bytes += bytes;
+                next_records += new_record;
+            }
+        } catch (...) {
+            while (appended != 0) {
+                --appended;
+                history.pop_back();
+            }
+            throw;
+        }
+        // 收缩和恢复不会在同一次主屏重排中同时发生。之后只有无分配提交操作。
+        history_bytes = next_bytes;
+        history_records = next_records;
+        while (restored != 0) {
+            --restored;
+            AccountHistoryPopBack();
+            history.pop_back();
+        }
+        main_screen.swap(next_main);
+        alternate_screen.swap(next_alternate);
+        main_cursor = next_main_cursor;
+        alternate_cursor = next_alternate_cursor;
         row_count = rows;
         column_count = columns;
-        main_cursor.row = std::min(main_cursor.row, rows - 1);
-        main_cursor.column = std::min(main_cursor.column, columns - 1);
-        alternate_cursor.row = std::min(alternate_cursor.row, rows - 1);
-        alternate_cursor.column = std::min(alternate_cursor.column, columns - 1);
         wrap_pending = false;
         TrimHistory();
     }
@@ -983,14 +1186,8 @@ struct TerminalBuffer::Impl {
     }
 
     void PushExternalHistory(TerminalLine line) {
-        const TerminalCell blank{};
-        while (!line.cells.empty() && line.cells.back() == blank) {
-            line.cells.pop_back();
-        }
-        if (line.cells.size() < line.cells.capacity()) {
-            std::vector<TerminalCell> compact(line.cells.begin(), line.cells.end());
-            line.cells.swap(compact);
-        }
+        // 外部原生屏幕已经提供实际使用列；这里不能再把真实ASCII空格当填充删除。
+        line.cells.CompactForHistory();
         const bool new_record = history.empty() || !line.continuation;
         const auto bytes = LineBytes(line);
         history.push_back(std::move(line));
@@ -1050,7 +1247,8 @@ void TerminalBuffer::replace_scrollback(std::deque<TerminalLine> lines) {
     impl_->history.swap(lines);
     impl_->history_bytes = 0;
     impl_->history_records = 0;
-    for (const auto& line : impl_->history) {
+    for (auto& line : impl_->history) {
+        line.cells.CompactForHistory();
         impl_->history_bytes += Impl::LineBytes(line);
         if (impl_->history_records == 0 || !line.continuation)
             ++impl_->history_records;
@@ -1077,7 +1275,9 @@ const TerminalCell& TerminalBuffer::cell(std::size_t row, std::size_t column) co
     if (row >= rows() || column >= columns()) {
         throw std::out_of_range("terminal cell is outside the visible screen");
     }
-    return impl_->ActiveScreen()[row].cells[column];
+    // 活动屏幕必须返回真实可写单元格的稳定引用，而不是const历史索引的按值解码结果。
+    TerminalCell& live_cell = impl_->ActiveScreen()[row].cells[column];
+    return live_cell;
 }
 const std::vector<TerminalLine>& TerminalBuffer::screen() const noexcept {
     return impl_->ActiveScreen();

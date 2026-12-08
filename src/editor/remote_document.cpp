@@ -340,29 +340,35 @@ std::filesystem::path NativeCachePath(const std::filesystem::path& path) {
     return std::filesystem::path(L"\\\\?\\" + text);
 }
 
-EditorResult<std::vector<std::byte>> ReadLocalFile(const std::filesystem::path& path,
-                                                   std::size_t maximum) {
+template <class Buffer>
+EditorResult<Buffer> ReadLocalBuffer(const std::filesystem::path& path, std::size_t maximum) {
     const auto native = NativeCachePath(path);
     std::error_code error;
     const auto size = std::filesystem::file_size(native, error);
     if (error || size > maximum) {
-        return EditorResult<std::vector<std::byte>>::Failure(EditorStatus::Error(
+        return EditorResult<Buffer>::Failure(EditorStatus::Error(
             error ? EditorErrc::IoError : EditorErrc::CorruptCache,
             error ? "Cannot inspect editor cache" : "Editor cache file exceeds its limit"));
     }
     std::ifstream input(native, std::ios::binary);
     if (!input) {
-        return EditorResult<std::vector<std::byte>>::Failure(IoError("Cannot open editor cache"));
+        return EditorResult<Buffer>::Failure(IoError("Cannot open editor cache"));
     }
-    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+    Buffer bytes;
+    bytes.resize(static_cast<std::size_t>(size));
     if (!bytes.empty()) {
         input.read(reinterpret_cast<char*>(bytes.data()),
                    static_cast<std::streamsize>(bytes.size()));
     }
     if (!input || input.peek() != std::ifstream::traits_type::eof()) {
-        return EditorResult<std::vector<std::byte>>::Failure(IoError("Cannot read editor cache"));
+        return EditorResult<Buffer>::Failure(IoError("Cannot read editor cache"));
     }
-    return EditorResult<std::vector<std::byte>>::Success(std::move(bytes));
+    return EditorResult<Buffer>::Success(std::move(bytes));
+}
+
+EditorResult<std::vector<std::byte>> ReadLocalFile(const std::filesystem::path& path,
+                                                   std::size_t maximum) {
+    return ReadLocalBuffer<std::vector<std::byte>>(path, maximum);
 }
 
 EditorStatus WriteLocalAtomically(const std::filesystem::path& path,
@@ -691,6 +697,39 @@ bool IsDirectCacheChild(const std::filesystem::path& cache_dir, const std::files
            path.lexically_normal().parent_path() == cache_dir.lexically_normal();
 }
 
+EditorStatus RemoveCacheChild(const std::filesystem::path& directory,
+                              const std::filesystem::path& path) {
+    // 空路径不能经replace_extension等操作变成cwd下的相对文件；所有清理均局限于
+    // 创建文档时记录的缓存目录，不信任由待清理路径本身反推出来的父目录。
+    if (directory.empty() || !directory.is_absolute() || !IsDirectCacheChild(directory, path))
+        return IoError("Editor cache cleanup target is outside its cache directory");
+    return RemoveCacheFile(path);
+}
+
+EditorStatus RemoveBaselineCache(const std::filesystem::path& directory,
+                                 const std::filesystem::path& metadata_path,
+                                 const std::filesystem::path& current_content,
+                                 const std::optional<CacheMetadata>& baseline) {
+    if (!IsDirectCacheChild(directory, metadata_path))
+        return IoError("Editor baseline identity is outside its cache directory");
+    auto baseline_path = metadata_path;
+    baseline_path.replace_extension(L".baseline");
+    // .baseline也是恢复入口，必须在删除原版正文前成功移除；它可能正被备份/杀毒占用。
+    const auto original =
+        baseline ? CommittedContentPath(metadata_path, *baseline) : std::filesystem::path{};
+    if (auto status = RemoveCacheChild(directory, baseline_path); !status)
+        return status;
+    if (baseline && original != current_content) {
+        if (auto status = RemoveCacheChild(directory, original); !status) {
+            // 原版正文没删成，保留内存身份让下一次清理仍能找到它；尽量恢复磁盘入口，
+            // 使DiscardChanges失败后重新提交的dirty记录仍能恢复原版用于比较。
+            (void)WriteLocalAtomically(baseline_path, SerializeMetadata(*baseline));
+            return status;
+        }
+    }
+    return EditorStatus::Ok();
+}
+
 std::string TemporaryRemoteName() {
     // PID/进程序号只在单机内唯一；独立客户端保存同一远端文件时必须使用随机身份。
     std::array<unsigned char, 16> random{};
@@ -735,22 +774,50 @@ struct RemoteDocument::Impl {
     DocumentMode mode{DocumentMode::Editable};
     TextEncoding encoding{TextEncoding::Utf8};
     EolStyle eol{EolStyle::None};
-    std::string text;
+    mutable std::shared_ptr<const std::string> text;
+    ContentHash cached_text_hash{};
+    std::uint64_t cached_text_size{};
     RemoteRevision base_revision;
     bool dirty{};
     bool closed{};
     bool checkpoint_needed{true};
+    std::filesystem::path cache_directory;
     std::filesystem::path cache_path;
     std::filesystem::path metadata_path;
     std::optional<CacheMetadata> baseline;
 
+    EditorStatus ensure_text() const {
+        if (text)
+            return EditorStatus::Ok();
+        if (mode != DocumentMode::Editable) {
+            static const auto empty = std::make_shared<const std::string>();
+            text = empty;
+            return EditorStatus::Ok();
+        }
+        if (closed || !IsDirectCacheChild(cache_directory, cache_path))
+            return IoError("Editor text snapshot is unavailable");
+        auto bytes =
+            ReadLocalBuffer<std::string>(cache_path, RemoteEditorService::kInternalTextSizeLimit);
+        if (!bytes || bytes.value().size() != cached_text_size ||
+            Sha256(bytes.value()) != cached_text_hash)
+            return EditorStatus::Error(EditorErrc::CorruptCache,
+                                       "Local editor text snapshot is missing or corrupt");
+        // 直接把校验后的string移交共享快照，冷恢复不再同时分配vector与string两份正文。
+        text = std::make_shared<const std::string>(std::move(bytes).value());
+        return EditorStatus::Ok();
+    }
+
     std::filesystem::path baseline_metadata_path() const {
+        if (metadata_path.empty())
+            return {};
         auto path = metadata_path;
         path.replace_extension(L".baseline");
         return path;
     }
 
     void load_baseline() {
+        if (metadata_path.empty() || !IsDirectCacheChild(cache_directory, metadata_path))
+            return;
         auto bytes = ReadLocalFile(baseline_metadata_path(), kMaxMetadataBytes);
         if (!bytes)
             return;
@@ -760,22 +827,24 @@ struct RemoteDocument::Impl {
     }
 
     EditorStatus clear_baseline() {
+        if (metadata_path.empty()) {
+            baseline.reset();
+            return EditorStatus::Ok();
+        }
+        if (!IsDirectCacheChild(cache_directory, metadata_path))
+            return IoError("Editor cache identity is outside its cache directory");
         if (!baseline)
             load_baseline();
-        if (baseline) {
-            const auto original = CommittedContentPath(metadata_path, *baseline);
-            if (original != cache_path) {
-                if (auto status = RemoveCacheFile(original); !status)
-                    return status;
-            }
-        }
-        if (auto status = RemoveCacheFile(baseline_metadata_path()); !status)
+        if (auto status = RemoveBaselineCache(cache_directory, metadata_path, cache_path, baseline);
+            !status)
             return status;
         baseline.reset();
         return EditorStatus::Ok();
     }
 
     EditorStatus retain_baseline() {
+        if (metadata_path.empty() || !IsDirectCacheChild(cache_directory, metadata_path))
+            return IoError("Document has no valid editor cache identity");
         if (baseline && baseline->revision.content_sha256 != base_revision.content_sha256) {
             if (auto status = clear_baseline(); !status)
                 return status;
@@ -816,8 +885,8 @@ struct RemoteDocument::Impl {
                 encoding,
                 eol,
                 base_revision,
-                static_cast<std::uint64_t>(text.size()),
-                Sha256(text),
+                static_cast<std::uint64_t>(text->size()),
+                Sha256(*text),
                 uri.to_string()};
     }
 
@@ -827,8 +896,13 @@ struct RemoteDocument::Impl {
         if (cache_path.empty() || metadata_path.empty()) {
             return EditorStatus::Ok();
         }
+        if (!IsDirectCacheChild(cache_directory, metadata_path) ||
+            !IsDirectCacheChild(cache_directory, cache_path))
+            return IoError("Editor cache identity is outside its cache directory");
+        if (auto status = ensure_text(); !status)
+            return status;
         const auto content = std::span<const std::byte>(
-            reinterpret_cast<const std::byte*>(text.data()), text.size());
+            reinterpret_cast<const std::byte*>(text->data()), text->size());
         // 内容使用不可变的、按哈希命名的代次文件。只有 .meta 的原子替换是提交点；
         // 新内容写完而元数据提交失败时，旧 .meta 仍能找到完整的旧代次。
         const auto next_metadata = metadata();
@@ -846,14 +920,16 @@ struct RemoteDocument::Impl {
         const auto metadata_bytes = SerializeMetadata(next_metadata);
         if (auto status = WriteLocalAtomically(metadata_path, metadata_bytes); !status) {
             if (next_content != cache_path)
-                (void)RemoveCacheFile(next_content);
+                (void)RemoveCacheChild(cache_directory, next_content);
             return status;
         }
         const auto previous = std::exchange(cache_path, next_content);
         if (previous != cache_path &&
             (!baseline || previous != CommittedContentPath(metadata_path, *baseline)))
-            (void)RemoveCacheFile(previous);
+            (void)RemoveCacheChild(cache_directory, previous);
         checkpoint_needed = false;
+        cached_text_hash = next_metadata.content_sha256;
+        cached_text_size = next_metadata.content_size;
         if (!dirty)
             (void)clear_baseline();
         return EditorStatus::Ok();
@@ -885,8 +961,23 @@ TextEncoding RemoteDocument::encoding() const noexcept {
 EolStyle RemoteDocument::eol() const noexcept {
     return impl_->eol;
 }
-const std::string& RemoteDocument::text() const noexcept {
+const std::string& RemoteDocument::text() const {
+    return *SharedText();
+}
+std::shared_ptr<const std::string> RemoteDocument::SharedText() const {
+    if (auto status = impl_->ensure_text(); !status)
+        throw std::runtime_error(status.message);
     return impl_->text;
+}
+bool RemoteDocument::ReleaseCleanText() noexcept {
+    if (impl_->closed || impl_->mode != DocumentMode::Editable || impl_->dirty ||
+        impl_->checkpoint_needed || !impl_->text || impl_->metadata_path.empty())
+        return false;
+    impl_->text.reset();
+    return true;
+}
+std::size_t RemoteDocument::resident_text_bytes() const noexcept {
+    return impl_->text ? impl_->text->capacity() : 0;
 }
 bool RemoteDocument::dirty() const noexcept {
     return impl_->dirty;
@@ -899,23 +990,26 @@ EditorResult<OriginalDocumentText> RemoteDocument::OriginalText() const {
     if (impl_->closed || impl_->mode != DocumentMode::Editable)
         return EditorResult<OriginalDocumentText>::Failure(
             EditorStatus::Error(EditorErrc::Unsupported, "Document is not editable"));
-    if (!impl_->dirty)
-        return EditorResult<OriginalDocumentText>::Success({impl_->text, impl_->encoding});
+    if (!impl_->dirty) {
+        if (auto status = impl_->ensure_text(); !status)
+            return EditorResult<OriginalDocumentText>::Failure(std::move(status));
+        return EditorResult<OriginalDocumentText>::Success({*impl_->text, impl_->encoding});
+    }
     if (!impl_->baseline ||
         impl_->baseline->revision.content_sha256 != impl_->base_revision.content_sha256)
         return EditorResult<OriginalDocumentText>::Failure(
             EditorStatus::Error(EditorErrc::NotFound,
                                 "This recovered draft has no original snapshot; it was not "
                                 "compared with the current remote file"));
-    auto bytes = ReadLocalFile(CommittedContentPath(impl_->metadata_path, *impl_->baseline),
-                               RemoteEditorService::kInternalTextSizeLimit);
+    auto bytes =
+        ReadLocalBuffer<std::string>(CommittedContentPath(impl_->metadata_path, *impl_->baseline),
+                                     RemoteEditorService::kInternalTextSizeLimit);
     if (!bytes || bytes.value().size() != impl_->baseline->content_size ||
         Sha256(bytes.value()) != impl_->baseline->content_sha256)
         return EditorResult<OriginalDocumentText>::Failure(EditorStatus::Error(
             EditorErrc::CorruptCache, "Original snapshot is missing or corrupt"));
     return EditorResult<OriginalDocumentText>::Success(
-        {std::string(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()),
-         impl_->baseline->encoding});
+        {std::move(bytes).value(), impl_->baseline->encoding});
 }
 
 EditorStatus RemoteDocument::RebindEndpoint(std::shared_ptr<IFileEndpoint> endpoint) {
@@ -944,6 +1038,8 @@ EditorStatus RemoteDocument::UpdateText(std::string text,
     if (text.size() > RemoteEditorService::kInternalTextSizeLimit) {
         return EditorStatus::Error(EditorErrc::Unsupported, "Internal text exceeds 40 MB");
     }
+    if (auto status = impl_->ensure_text(); !status)
+        return status;
     const auto next_encoding = encoding.value_or(impl_->encoding);
     std::size_t output_size = text.size();
     if (next_encoding == TextEncoding::Gb2312 && encoding.has_value()) {
@@ -965,23 +1061,25 @@ EditorStatus RemoteDocument::UpdateText(std::string text,
         return EditorStatus::Error(EditorErrc::Unsupported, "Edited document exceeds 20 MB");
     }
     // 快照/当前正文已各占一份，回滚只需转移旧缓冲所有权，不再额外复制整份文件。
-    if (!impl_->dirty && next_encoding == impl_->encoding && text == impl_->text)
+    if (!impl_->dirty && next_encoding == impl_->encoding && text == *impl_->text)
         return impl_->checkpoint();
     const bool next_dirty = !impl_->matches_base(text, next_encoding);
-    if (impl_->dirty && next_dirty && next_encoding == impl_->encoding && text == impl_->text)
+    if (impl_->dirty && next_dirty && next_encoding == impl_->encoding && text == *impl_->text)
         return impl_->checkpoint();
     if (next_dirty) {
         if (auto status = impl_->retain_baseline(); !status)
             return status;
     }
+    // 先准备新版本；分配失败时不能先移走旧版本而把文档留在空正文状态。
+    auto next_text = std::make_shared<const std::string>(std::move(text));
     auto previous = std::move(impl_->text);
     const auto previous_encoding = impl_->encoding;
     const auto previous_eol = impl_->eol;
     const bool previous_dirty = impl_->dirty;
     const bool previous_checkpoint_needed = impl_->checkpoint_needed;
-    impl_->text = std::move(text);
+    impl_->text = std::move(next_text);
     impl_->encoding = next_encoding;
-    impl_->eol = DetectEol(impl_->text);
+    impl_->eol = DetectEol(*impl_->text);
     impl_->dirty = next_dirty;
     impl_->checkpoint_needed = true;
     if (auto status = impl_->checkpoint(); !status) {
@@ -1026,7 +1124,7 @@ EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
             }
             if (mode == SaveMode::CheckForConflict) {
                 auto conflict = CaptureConflict(
-                    *impl_->endpoint, impl_->uri, impl_->text, std::nullopt, impl_->encoding);
+                    *impl_->endpoint, impl_->uri, *impl_->text, std::nullopt, impl_->encoding);
                 if (!conflict) {
                     return EditorResult<SaveResult>::Failure(conflict.status());
                 }
@@ -1052,7 +1150,7 @@ EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
         }
         if (!same_revision) {
             auto conflict = CaptureConflict(
-                *impl_->endpoint, impl_->uri, impl_->text, remote_stat, impl_->encoding);
+                *impl_->endpoint, impl_->uri, *impl_->text, remote_stat, impl_->encoding);
             if (!conflict) {
                 return EditorResult<SaveResult>::Failure(conflict.status());
             }
@@ -1063,7 +1161,7 @@ EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
 
     // 不直接截断远端原文件：先在同目录完整写入临时文件，恢复权限后再原子重命名。
     // 写入或连接中断时仅清理临时文件，原文件仍保持可用。
-    auto materialized = Materialize(impl_->text, impl_->encoding);
+    auto materialized = Materialize(*impl_->text, impl_->encoding);
     if (!materialized) {
         return EditorResult<SaveResult>::Failure(materialized.status());
     }
@@ -1100,7 +1198,7 @@ EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
             }
             if (!unchanged) {
                 auto conflict = CaptureConflict(
-                    *impl_->endpoint, impl_->uri, impl_->text, latest, impl_->encoding);
+                    *impl_->endpoint, impl_->uri, *impl_->text, latest, impl_->encoding);
                 impl_->endpoint->remove(temporary, false);
                 if (!conflict)
                     return EditorResult<SaveResult>::Failure(conflict.status());
@@ -1131,6 +1229,8 @@ EditorResult<SaveResult> RemoteDocument::Save(const SaveMode mode) {
 }
 
 EditorResult<SaveResult> RemoteDocument::SaveAs(FileUri target, const bool replace_existing) {
+    if (auto status = impl_->ensure_text(); !status)
+        return EditorResult<SaveResult>::Failure(std::move(status));
     if (impl_->closed) {
         return EditorResult<SaveResult>::Failure(
             EditorStatus::Error(EditorErrc::InvalidArgument, "Document is closed"));
@@ -1173,7 +1273,7 @@ EditorResult<SaveResult> RemoteDocument::SaveAs(FileUri target, const bool repla
             }
             if (!replace_existing) {
                 auto conflict = CaptureConflict(
-                    *impl_->endpoint, target, impl_->text, target_stat, impl_->encoding);
+                    *impl_->endpoint, target, *impl_->text, target_stat, impl_->encoding);
                 if (!conflict) {
                     return EditorResult<SaveResult>::Failure(conflict.status());
                 }
@@ -1185,7 +1285,7 @@ EditorResult<SaveResult> RemoteDocument::SaveAs(FileUri target, const bool repla
         return EditorResult<SaveResult>::Failure(IoError(error.what()));
     }
 
-    auto materialized = Materialize(impl_->text, impl_->encoding);
+    auto materialized = Materialize(*impl_->text, impl_->encoding);
     if (!materialized) {
         return EditorResult<SaveResult>::Failure(materialized.status());
     }
@@ -1243,16 +1343,14 @@ EditorResult<SaveResult> RemoteDocument::SaveAs(FileUri target, const bool repla
         return EditorResult<SaveResult>::Failure(std::move(status));
     }
     impl_->cache_lease = std::move(target_lease);
-    if (old_cache_path != impl_->cache_path) {
-        RemoveCacheFile(old_cache_path);
-    }
-    if (old_metadata_path != impl_->metadata_path) {
-        RemoveCacheFile(old_metadata_path);
-        if (old_baseline)
-            (void)RemoveCacheFile(CommittedContentPath(old_metadata_path, *old_baseline));
-        auto old_baseline_path = old_metadata_path;
-        old_baseline_path.replace_extension(L".baseline");
-        (void)RemoveCacheFile(old_baseline_path);
+    // 旧身份也遵循“先入口、后正文”。另存为已成功而旧meta被占用时，保留完整旧链，
+    // 不能为了回收几份缓存留下下一次打开必定损坏的恢复入口。
+    if (old_metadata_path != impl_->metadata_path &&
+        RemoveCacheChild(impl_->cache_directory, old_metadata_path)) {
+        if (RemoveBaselineCache(
+                impl_->cache_directory, old_metadata_path, old_cache_path, old_baseline) &&
+            old_cache_path != impl_->cache_path)
+            (void)RemoveCacheChild(impl_->cache_directory, old_cache_path);
     }
     return EditorResult<SaveResult>::Success({});
 }
@@ -1261,23 +1359,29 @@ EditorStatus RemoteDocument::Close() {
     if (!impl_ || impl_->closed) {
         return EditorStatus::Ok();
     }
-    if (impl_->dirty) {
-        // Ensure the most recent edit remains recoverable.
-        if (auto status = impl_->checkpoint(); !status) {
-            return status;
-        }
+    if (impl_->mode != DocumentMode::Editable) {
+        // 只读探测不创建缓存正文/元数据，不能参与任何缓存删除。
         impl_->closed = true;
         impl_->cache_lease.reset();
         return EditorStatus::Ok();
     }
+    // 远端写入已成功但本地meta提交失败时，dirty可能已经清除。关闭/析构同样须先
+    // 重试该提交，失败则保留原恢复入口、正文和baseline，不制造悬空恢复记录。
+    if (auto status = impl_->checkpoint(); !status)
+        return status;
+    if (impl_->dirty) {
+        impl_->closed = true;
+        impl_->cache_lease.reset();
+        return EditorStatus::Ok();
+    }
+    // .meta是恢复入口，必须先移除。入口删除失败时一个正文都不删；入口已经删除后
+    // 遗留无入口的缓存文件只占空间，不会误恢复为丢失正文的草稿。
+    if (auto status = RemoveCacheChild(impl_->cache_directory, impl_->metadata_path); !status)
+        return status;
     if (auto status = impl_->clear_baseline(); !status)
         return status;
-    const auto content_status = RemoveCacheFile(impl_->cache_path);
-    const auto metadata_status = RemoveCacheFile(impl_->metadata_path);
-    if (!content_status)
-        return content_status;
-    if (!metadata_status)
-        return metadata_status;
+    if (auto status = RemoveCacheChild(impl_->cache_directory, impl_->cache_path); !status)
+        return status;
     impl_->closed = true;
     impl_->cache_lease.reset();
     return EditorStatus::Ok();
@@ -1354,6 +1458,7 @@ RemoteEditorService::Open(std::shared_ptr<IFileEndpoint> endpoint, FileUri uri) 
     }
 
     auto impl = std::make_unique<RemoteDocument::Impl>();
+    impl->cache_directory = cache_dir_;
     impl->cache_lease = std::move(lease);
     impl->endpoint = std::move(endpoint);
     impl->uri = std::move(uri);
@@ -1396,7 +1501,7 @@ RemoteEditorService::Open(std::shared_ptr<IFileEndpoint> endpoint, FileUri uri) 
     auto info = InspectText(bytes.value());
     impl->encoding = info.encoding;
     impl->eol = info.eol;
-    impl->text = std::move(info.text);
+    impl->text = std::make_shared<const std::string>(std::move(info.text));
     impl->cache_path = cache_dir_ / (stem + ".content");
     impl->metadata_path = cache_dir_ / (stem + ".meta");
 
@@ -1449,20 +1554,21 @@ EditorResult<std::vector<RecoveryEntry>> RemoteEditorService::RecoverableDocumen
         }
         auto content_path = CommittedContentPath(metadata_path, metadata.value());
         if (!metadata.value().dirty) {
+            // 元数据若被占用，整条缓存恢复链都保留，不能先删其正文再留下坏入口。
+            if (auto status = RemoveCacheChild(cache_dir_, metadata_path); !status)
+                continue;
             // 保存后崩溃可能只来得及提交干净 .meta，补清理同一 URI 的原版本指针。
             auto baseline_path = metadata_path;
             baseline_path.replace_extension(L".baseline");
+            std::optional<CacheMetadata> old_baseline;
             if (auto old_bytes = ReadLocalFile(baseline_path, kMaxMetadataBytes); old_bytes) {
                 auto old = DeserializeMetadata(old_bytes.value());
-                if (old && !old.value().dirty && old.value().uri == metadata.value().uri) {
-                    (void)RemoveCacheFile(CommittedContentPath(metadata_path, old.value()));
-                    (void)RemoveCacheFile(baseline_path);
-                }
+                if (old && !old.value().dirty && old.value().uri == metadata.value().uri)
+                    old_baseline = std::move(old).value();
             }
-            std::filesystem::remove(NativeCachePath(content_path), error);
-            error.clear();
-            std::filesystem::remove(NativeCachePath(metadata_path), error);
-            error.clear();
+            if (!RemoveBaselineCache(cache_dir_, metadata_path, content_path, old_baseline))
+                continue;
+            (void)RemoveCacheChild(cache_dir_, content_path);
             continue;
         }
         if (!std::filesystem::is_regular_file(NativeCachePath(content_path), error) || error) {
@@ -1527,6 +1633,7 @@ RemoteEditorService::Recover(std::shared_ptr<IFileEndpoint> endpoint,
     }
 
     auto impl = std::make_unique<RemoteDocument::Impl>();
+    impl->cache_directory = cache_dir_;
     impl->cache_lease = std::move(lease);
     impl->endpoint = std::move(endpoint);
     impl->uri = entry.uri;
@@ -1539,9 +1646,10 @@ RemoteEditorService::Recover(std::shared_ptr<IFileEndpoint> endpoint,
     impl->load_baseline();
     // 内容和元数据刚经哈希校验，关闭时无需再次写入同一份已提交恢复记录。
     impl->checkpoint_needed = false;
-    impl->text.assign(
-        reinterpret_cast<const char*>(content.value().data()),
-        reinterpret_cast<const char*>(content.value().data() + content.value().size()));
+    impl->text = std::make_shared<const std::string>(
+        reinterpret_cast<const char*>(content.value().data()), content.value().size());
+    impl->cached_text_hash = metadata.value().content_sha256;
+    impl->cached_text_size = metadata.value().content_size;
     return EditorResult<std::unique_ptr<RemoteDocument>>::Success(
         std::unique_ptr<RemoteDocument>(new RemoteDocument(std::move(impl))));
 }
