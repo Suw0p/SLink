@@ -18,15 +18,16 @@
 #include <commctrl.h>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -237,6 +238,10 @@ struct EditorController::Impl {
         std::atomic<std::uint64_t> edit_generation{};
         std::atomic<bool> ui_dirty{};
         std::atomic<bool> closing{};
+        std::atomic_bool reopen_backend_closed{};
+        std::uint64_t ui_operation_serial{}; // UI线程：与正文edit_generation独立的busy所有权。
+        std::uint64_t ui_save_serial{}, ui_close_serial{};
+        bool ui_location_repair_pending{};
     };
 
     struct OpenPayload {
@@ -248,10 +253,18 @@ struct EditorController::Impl {
     struct PendingClose {
         std::shared_ptr<DocumentState> state;
         std::optional<ui::EditorSaveRequest> snapshot;
-        bool completed{}; // 由 state->mutex 保护，任务取消后仍由退出协调器接管。
+        std::atomic_bool completed{}; // 退出重试与UI回执可能并行观察确认结果。
         CloseDecision decision{CloseDecision::KeepDraft};
-        bool saved{}, save_conflict{};
+        std::atomic_bool saved{}, save_conflict{};
     };
+
+    struct UiFailureReceipt : std::enable_shared_from_this<UiFailureReceipt> {
+        std::function<void()> recover; // UI接受任务前分配；失败后无需再构造完成闭包。
+        std::shared_ptr<UiFailureReceipt> next;
+        std::atomic_bool finished{}, failed{};
+    };
+    inline static thread_local Impl* delivery_owner{};
+    inline static thread_local UiFailureReceipt* delivery_receipt{};
 
     ui::EditorPage& page;
     editor::RemoteEditorService service;
@@ -268,12 +281,15 @@ struct EditorController::Impl {
     std::unique_ptr<EditorWorkScheduler> scheduler;
 
     std::mutex completion_mutex;
-    std::deque<std::function<void()>> completions;
+    std::list<std::function<void()>> completions;
+    std::shared_ptr<UiFailureReceipt> failure_receipts;
     std::atomic<bool> stopping{};
     std::atomic<bool> ui_retry_scheduled{};
 #ifdef SLINK_EDITOR_TESTS
     std::atomic<unsigned> rejected_ui_posts{};
-    unsigned rejected_task_captures{};      // 仅UI测试线程；模拟闭包复制快照时的bad_alloc。
+    std::atomic<unsigned> rejected_ui_completion_builds{}, rejected_ui_completion_nodes{};
+    unsigned rejected_task_captures{}; // 仅UI测试线程；模拟闭包复制快照时的bad_alloc。
+    unsigned rejected_teardown_snapshots{};
     unsigned rejected_shutdown_ui_update{}; // 仅测试：第N个退出UI更新后模拟bad_alloc。
     std::function<bool()> reopen_confirmation;
 #endif
@@ -344,29 +360,62 @@ struct EditorController::Impl {
     ~Impl() {
         stopping.store(true, std::memory_order_release);
         UnbindPageCallbacks();
-
-        auto pending = pending_closes;
-        pending.reserve(pending.size() + documents.size());
+        // 正常退出已由PrepareForShutdown完成可失败快照。异常/直接析构先停止生产者，
+        // 再逐文档最佳努力保存；不复制pending集合或同时物化所有未保存正文。
+        scheduler->Stop();
+        for (const auto& item : pending_closes) {
+            try {
+                (void)CompleteClose(*item);
+            } catch (...) {
+                OutputDebugStringW(
+                    L"SLink: pending editor close could not finish; existing draft retained.\n");
+            }
+        }
         for (const auto& [id, state] : documents) {
             if (state->closing.load(std::memory_order_acquire))
                 continue; // pending_closes 已持有这份快照，不能在关闭后重复 UpdateText。
-            auto item = std::make_shared<PendingClose>();
-            item->state = state;
-            if (state->ui_dirty.load(std::memory_order_acquire))
-                item->snapshot = page.DocumentSnapshot(id);
-            pending.push_back(std::move(item));
+            try {
+                PendingClose item;
+                item.state = state;
+#ifdef SLINK_EDITOR_TESTS
+                if (rejected_teardown_snapshots && state->ui_dirty.load()) {
+                    --rejected_teardown_snapshots;
+                    throw std::bad_alloc();
+                }
+#endif
+                if (state->ui_dirty.load(std::memory_order_acquire))
+                    item.snapshot = page.DocumentSnapshot(id);
+                if (!state->ui_dirty.load(std::memory_order_acquire) || item.snapshot)
+                    (void)CompleteClose(item);
+            } catch (...) {
+                // 不能因最后一次快照OOM触发noexcept析构terminate；既有草稿不删除。
+                OutputDebugStringW(L"SLink: latest editor snapshot unavailable during teardown; "
+                                   L"existing draft retained.\n");
+            }
         }
-
-        scheduler->Stop();
-        for (const auto& item : pending)
-            (void)CompleteClose(*item);
         pending_closes.clear();
         documents.clear();
         uri_index.clear();
 
+        std::shared_ptr<UiFailureReceipt> receipts;
+        // MSVC的空list也要分配sentinel；收尾不构造临时容器，闭包逐个移出后锁外释放。
+        for (;;) {
+            std::function<void()> abandoned;
+            {
+                std::scoped_lock lock(completion_mutex);
+                if (completions.empty())
+                    break;
+                abandoned = std::move(completions.front());
+                completions.pop_front();
+            }
+        }
         {
             std::scoped_lock lock(completion_mutex);
-            completions.clear();
+            receipts = std::move(failure_receipts);
+        }
+        while (receipts) {
+            auto current = std::move(receipts);
+            receipts = std::move(current->next); // 锁外迭代释放，避免长链递归析构。
         }
         if (dispatch_window != nullptr) {
             DestroyWindow(dispatch_window);
@@ -458,14 +507,55 @@ struct EditorController::Impl {
         return uri.is_sftp() ? "sftp:" + uri.authority() : "local";
     }
 
-    template <typename Action>
-    bool
-    Enqueue(std::string_view lane, Action&& action, std::chrono::milliseconds delay = {}) noexcept {
+    template <typename Action, typename Recovery = std::nullptr_t>
+    bool Enqueue(std::string_view lane,
+                 Action&& action,
+                 std::chrono::milliseconds delay = {},
+                 Recovery&& recovery = nullptr) noexcept {
+        std::shared_ptr<UiFailureReceipt> receipt;
         try {
+            if constexpr (!std::is_same_v<std::remove_cvref_t<Recovery>, std::nullptr_t>) {
+                receipt = std::make_shared<UiFailureReceipt>();
+                receipt->recover = std::forward<Recovery>(recovery);
+                std::scoped_lock lock(completion_mutex);
+                receipt->next = std::move(failure_receipts);
+                failure_receipts = receipt;
+            }
+            auto wrapped = [this, receipt, action = std::forward<Action>(action)]() mutable {
+                const auto previous_owner = delivery_owner;
+                auto* previous_receipt = delivery_receipt;
+                delivery_owner = this;
+                delivery_receipt = receipt.get();
+                try {
+                    action();
+                } catch (...) {
+                    // 包括进入PostToUi之前的lambda捕获副本分配失败。
+                    if (!receipt) {
+                        delivery_owner = previous_owner;
+                        delivery_receipt = previous_receipt;
+                        throw;
+                    }
+                    receipt->failed.store(true, std::memory_order_relaxed);
+                }
+                delivery_owner = previous_owner;
+                delivery_receipt = previous_receipt;
+                if (receipt) {
+                    receipt->finished.store(true, std::memory_order_release);
+                    NotifyCompletions();
+                }
+            };
             if (!stopping.load(std::memory_order_acquire) &&
-                scheduler->Enqueue(std::string(lane), std::forward<Action>(action), delay))
+                scheduler->Enqueue(std::string(lane), std::move(wrapped), delay))
                 return true;
         } catch (...) {}
+        if (receipt) {
+            std::scoped_lock lock(completion_mutex);
+            for (auto* item = &failure_receipts; *item; item = &(*item)->next)
+                if (*item == receipt) {
+                    *item = std::move(receipt->next);
+                    break;
+                }
+        }
         // 所有业务入口都必须处理 false，恢复 saving/closing/索引后才能再次操作。
         // 错误回调允许弹出模态窗口，因此回滚之前不在这里回调 UI。
         return false;
@@ -485,8 +575,9 @@ struct EditorController::Impl {
         }
     }
 
-    template <typename Factory>
-    bool EnqueueBuilt(std::string_view lane, Factory&& factory) noexcept {
+    template <typename Factory, typename Recovery = std::nullptr_t>
+    bool
+    EnqueueBuilt(std::string_view lane, Factory&& factory, Recovery&& recovery = nullptr) noexcept {
         try {
 #ifdef SLINK_EDITOR_TESTS
             if (rejected_task_captures != 0) {
@@ -495,7 +586,8 @@ struct EditorController::Impl {
             }
 #endif
             // 必须在catch范围内创建闭包：捕获vector、URI或std::function本身也会分配。
-            return Enqueue(lane, std::forward<Factory>(factory)());
+            return Enqueue(
+                lane, std::forward<Factory>(factory)(), {}, std::forward<Recovery>(recovery));
         } catch (...) {
             return false;
         }
@@ -505,19 +597,56 @@ struct EditorController::Impl {
         ReportError(operation, L"无法启动编辑器后台任务，操作未执行；内容已保留，请稍后重试。");
     }
 
-    void PostToUi(std::function<void()> action) {
+    template <typename Action> void PostToUi(Action&& action) {
         if (stopping.load(std::memory_order_acquire)) {
             return;
         }
-        {
-            std::scoped_lock lock(completion_mutex);
-            if (stopping.load(std::memory_order_relaxed)) {
-                return;
+        try {
+#ifdef SLINK_EDITOR_TESTS
+            if (ConsumeFailure(rejected_ui_completion_builds))
+                throw std::bad_alloc();
+#endif
+            const auto receipt = delivery_owner == this && delivery_receipt
+                                     ? delivery_receipt->shared_from_this()
+                                     : std::shared_ptr<UiFailureReceipt>{};
+            std::function<void()> completion(
+                [receipt, action = std::forward<Action>(action)]() mutable {
+                    try {
+                        action();
+                    } catch (...) {
+                        if (!receipt)
+                            throw;
+                        receipt->failed.store(true, std::memory_order_relaxed);
+                    }
+                });
+            {
+                std::scoped_lock lock(completion_mutex);
+                if (stopping.load(std::memory_order_relaxed)) {
+                    return;
+                }
+#ifdef SLINK_EDITOR_TESTS
+                if (ConsumeFailure(rejected_ui_completion_nodes))
+                    throw std::bad_alloc();
+#endif
+                completions.push_back(std::move(completion));
             }
-            completions.push_back(std::move(action));
+        } catch (...) {
+            if (delivery_owner != this || !delivery_receipt)
+                throw;
+            delivery_receipt->failed.store(true, std::memory_order_relaxed);
         }
         NotifyCompletions();
     }
+
+#ifdef SLINK_EDITOR_TESTS
+    static bool ConsumeFailure(std::atomic<unsigned>& remaining) noexcept {
+        auto value = remaining.load(std::memory_order_relaxed);
+        while (value)
+            if (remaining.compare_exchange_weak(value, value - 1, std::memory_order_relaxed))
+                return true;
+        return false;
+    }
+#endif
 
     bool TryNotifyCompletions() noexcept {
 #ifdef SLINK_EDITOR_TESTS
@@ -549,6 +678,8 @@ struct EditorController::Impl {
                     {
                         std::scoped_lock lock(completion_mutex);
                         pending = !completions.empty();
+                        for (auto item = failure_receipts; item && !pending; item = item->next)
+                            pending = item->finished.load(std::memory_order_acquire);
                     }
                     if (pending)
                         NotifyCompletions();
@@ -565,20 +696,140 @@ struct EditorController::Impl {
     }
 
     void DrainCompletions() {
-        std::deque<std::function<void()>> ready;
+        std::size_t ready_count{};
+        std::shared_ptr<UiFailureReceipt> finished;
         {
             std::scoped_lock lock(completion_mutex);
-            ready.swap(completions);
+            ready_count = completions.size();
+            for (auto* item = &failure_receipts; *item;) {
+                if ((*item)->finished.load(std::memory_order_acquire)) {
+                    auto current = std::move(*item);
+                    *item = std::move(current->next);
+                    current->next = std::move(finished);
+                    finished = std::move(current);
+                } else {
+                    item = &(*item)->next;
+                }
+            }
         }
-        for (auto& completion : ready) {
+        for (std::size_t index = 0; index < ready_count; ++index) {
+            std::function<void()> completion;
+            {
+                std::scoped_lock lock(completion_mutex);
+                if (completions.empty())
+                    break;
+                completion = std::move(completions.front());
+                completions.pop_front();
+            }
             try {
                 completion();
             } catch (const std::exception& error) {
-                ReportError(L"编辑器界面", Utf8ToWide(error.what()));
+                try {
+                    ReportError(L"编辑器界面", Utf8ToWide(error.what()));
+                } catch (...) {}
             } catch (...) {
-                ReportError(L"编辑器界面", L"发生未知错误。");
+                try {
+                    ReportError(L"编辑器界面", L"发生未知错误。");
+                } catch (...) {}
             }
         }
+        while (finished) {
+            auto current = std::move(finished);
+            finished = std::move(current->next);
+            if (!current->failed.load(std::memory_order_relaxed))
+                continue;
+            try {
+                current->recover();
+            } catch (...) {
+                OutputDebugStringW(L"SLink: editor operation recovery message was unavailable.\n");
+            }
+        }
+    }
+
+    auto RecoverDocumentOperation(const std::shared_ptr<DocumentState>& state,
+                                  bool take_saving = true,
+                                  bool take_closing = false) {
+        const auto serial = ++state->ui_operation_serial;
+        if (take_saving)
+            state->ui_save_serial = serial;
+        if (take_closing)
+            state->ui_close_serial = serial;
+        return [this, state, serial, take_saving, take_closing] {
+            if (!IsCurrent(state))
+                return;
+            const bool own_save = take_saving && state->ui_save_serial == serial;
+            const bool own_close = take_closing && state->ui_close_serial == serial;
+            if (!own_save && !own_close)
+                return;
+            if (own_close) {
+                state->closing.store(false, std::memory_order_release);
+                try {
+                    page.SetDocumentClosing(state->id, false);
+                } catch (...) {}
+            }
+            // SaveAs可能已提交远端，但UI结果尚未物化。先修复已确认的URI归属，不能让
+            // 下次“保存”在旧标签身份下继续向另一个后端文件写入。
+            bool location_repaired = true;
+            if (own_save) {
+                state->ui_location_repair_pending = true;
+                if (!state->closing.load() && !preparing_shutdown)
+                    location_repaired = RepairConfirmedLocation(state);
+                try {
+                    page.SetDocumentSaving(state->id, false);
+                } catch (...) {}
+                ReleaseSaveTarget(state);
+            }
+            state->ui_dirty.store(page.DocumentDirty(state->id), std::memory_order_release);
+            if (preparing_shutdown || state->closing.load())
+                return; // 退出/后来的关闭拥有readonly，不用旧保存回执撤销它。
+            ReportError(L"编辑器操作未能完成回执",
+                        location_repaired ? L"内容已保留，请检查远端结果后重试。"
+                                          : L"内容已保留；文件身份暂未恢复，请稍后重新保存。");
+        };
+    }
+
+    bool RepairConfirmedLocation(const std::shared_ptr<DocumentState>& state) noexcept try {
+        if (!state->document)
+            return false;
+        // 调用时对应操作已完成且仍持有busy串号，不能有另一个SaveAs/Close写URI。
+        // 检查点只更新正文，不改URI；这里不为慢缓存IO获取state->mutex而阻塞UI。
+        auto uri = state->document->uri();
+        auto key = uri.to_string();
+        auto title = DocumentTitle(uri);
+        auto server = uri.is_sftp() ? uri.authority() : std::string{};
+        auto path = Utf8ToWide(uri.path());
+        uri_index.insert_or_assign(key, state->id);
+        std::erase_if(uri_index, [&](const auto& entry) {
+            return entry.second == state->id && entry.first != key;
+        });
+        state->uri = std::move(uri);
+        page.SetDocumentLocation(state->id, std::move(title), std::move(server), std::move(path));
+        state->ui_location_repair_pending = false;
+        return true;
+    } catch (...) {
+        return false;
+    }
+
+    auto RecoverCloseOperation(const std::shared_ptr<PendingClose>& pending) {
+        // 关闭在同lane的旧保存之后执行，因此一旦被接受，也接管其最终saving收尾；
+        // 拒收入队时OnClose回滚两个串号，仍由旧保存的receipt负责。
+        const auto recover = RecoverDocumentOperation(pending->state, true, true);
+        const auto serial = pending->state->ui_close_serial;
+        return [this, pending, recover, serial] {
+            std::erase(pending_closes, pending);
+            const auto& state = pending->state;
+            if (!IsCurrent(state) || state->ui_close_serial != serial)
+                return;
+            if (pending->completed) {
+                std::erase_if(uri_index, [&](const auto& entry) {
+                    return entry.second == state->id;
+                });
+                documents.erase(state->id);
+                page.CloseDocument(state->id);
+                return;
+            }
+            recover();
+        };
     }
 
     bool IsCurrent(const std::shared_ptr<DocumentState>& state) const {
@@ -704,7 +955,9 @@ struct EditorController::Impl {
                 previous->closing.load(std::memory_order_acquire) || page.DocumentSaving(id) ||
                 previous->edit_generation.load(std::memory_order_acquire) != generation)
                 return; // 确认期间已关闭/替换/重新编辑，旧确认不能再丢弃当前文档。
+            const auto previous_close_serial = previous->ui_close_serial;
             SubmissionRollback rollback([&] {
+                previous->ui_close_serial = previous_close_serial;
                 reopening_uris.erase(key);
                 previous->closing.store(false, std::memory_order_release);
                 page.SetDocumentClosing(id, false);
@@ -712,40 +965,65 @@ struct EditorController::Impl {
             // 先分配集合节点，再冻结正文；任一后续捕获/入队失败都保留旧标签。
             reopening_uris.insert(key);
             previous->closing.store(true, std::memory_order_release);
+            previous->reopen_backend_closed.store(false, std::memory_order_release);
             previous->edit_generation.fetch_add(1, std::memory_order_acq_rel);
             page.SetDocumentClosing(id, true);
-            if (!EnqueueBuilt(previous->lane, [&] {
-                    return [this,
-                            previous,
-                            uri = std::move(uri),
-                            key,
-                            discard_local_changes]() mutable {
-                        editor::EditorStatus closed;
-                        {
-                            std::scoped_lock lock(previous->mutex);
-                            if (previous->document) {
-                                closed = discard_local_changes
-                                             ? previous->document->DiscardChanges()
-                                             : previous->document->Close();
+            const auto recover_reopen = RecoverDocumentOperation(previous, false, true);
+            const auto reopen_serial = previous->ui_close_serial;
+            if (!EnqueueBuilt(
+                    previous->lane,
+                    [&] {
+                        return [this,
+                                previous,
+                                uri = std::move(uri),
+                                key,
+                                discard_local_changes]() mutable {
+                            editor::EditorStatus closed;
+                            {
+                                std::scoped_lock lock(previous->mutex);
+                                if (previous->document) {
+                                    closed = discard_local_changes
+                                                 ? previous->document->DiscardChanges()
+                                                 : previous->document->Close();
+                                }
                             }
-                        }
-                        PostToUi([this, previous, uri = std::move(uri), key, closed]() mutable {
-                            reopening_uris.erase(key);
-                            if (!IsCurrent(previous))
-                                return;
-                            if (!closed) {
-                                previous->closing.store(false, std::memory_order_release);
-                                page.SetDocumentClosing(previous->id, false);
-                                ReportError(L"重新打开文件", Utf8ToWide(closed.message));
-                                return;
-                            }
+                            previous->reopen_backend_closed.store(closed.ok(),
+                                                                  std::memory_order_release);
+                            PostToUi([this, previous, uri = std::move(uri), key, closed]() mutable {
+                                reopening_uris.erase(key);
+                                if (!IsCurrent(previous))
+                                    return;
+                                if (!closed) {
+                                    previous->closing.store(false, std::memory_order_release);
+                                    page.SetDocumentClosing(previous->id, false);
+                                    ReportError(L"重新打开文件", Utf8ToWide(closed.message));
+                                    return;
+                                }
+                                uri_index.erase(key);
+                                documents.erase(previous->id);
+                                page.CloseDocument(previous->id);
+                                Open(std::move(uri));
+                            });
+                        };
+                    },
+                    [this,
+                     previous,
+                     key,
+                     uri = previous->uri,
+                     recover = recover_reopen,
+                     reopen_serial]() mutable {
+                        reopening_uris.erase(key);
+                        if (!IsCurrent(previous) || previous->ui_close_serial != reopen_serial)
+                            return;
+                        if (previous->reopen_backend_closed.load(std::memory_order_acquire)) {
                             uri_index.erase(key);
                             documents.erase(previous->id);
                             page.CloseDocument(previous->id);
                             Open(std::move(uri));
-                        });
-                    };
-                })) {
+                        } else {
+                            recover();
+                        }
+                    })) {
                 rollback.Run();
                 ReportSubmissionFailure(L"重新打开文件");
             } else
@@ -769,49 +1047,61 @@ struct EditorController::Impl {
         documents.emplace(state->id, state);
         uri_index.emplace(key, state->id);
 
-        if (!Enqueue(state->lane, [this, state] {
-                try {
-                    auto endpoint = ResolveEndpoint(state->uri);
-                    auto opened = service.Open(endpoint, state->uri);
-                    if (!opened) {
-                        throw std::runtime_error(opened.status().message);
-                    }
+        if (!Enqueue(
+                state->lane,
+                [this, state] {
+                    try {
+                        auto endpoint = ResolveEndpoint(state->uri);
+                        auto opened = service.Open(endpoint, state->uri);
+                        if (!opened) {
+                            throw std::runtime_error(opened.status().message);
+                        }
 
-                    auto payload = std::make_shared<OpenPayload>();
-                    payload->state = state;
-                    {
-                        std::scoped_lock lock(state->mutex);
-                        state->endpoint = std::move(endpoint);
-                        state->document = std::move(opened).value();
-                        state->ui_dirty.store(state->document->dirty(), std::memory_order_release);
-                        payload->descriptor =
-                            Describe(state, *state->document, state->document->dirty());
-                        if (state->document->mode() == editor::DocumentMode::ReadOnlyBinary) {
-                            payload->binary_probe = ReadBinaryProbe(*state->endpoint, state->uri);
+                        auto payload = std::make_shared<OpenPayload>();
+                        payload->state = state;
+                        {
+                            std::scoped_lock lock(state->mutex);
+                            state->endpoint = std::move(endpoint);
+                            state->document = std::move(opened).value();
+                            state->ui_dirty.store(state->document->dirty(),
+                                                  std::memory_order_release);
+                            payload->descriptor =
+                                Describe(state, *state->document, state->document->dirty());
+                            if (state->document->mode() == editor::DocumentMode::ReadOnlyBinary) {
+                                payload->binary_probe =
+                                    ReadBinaryProbe(*state->endpoint, state->uri);
+                            }
                         }
+                        PostToUi([this, payload] {
+                            if (!IsCurrent(payload->state)) {
+                                return;
+                            }
+                            if (payload->descriptor.kind == ui::EditorDocumentKind::Binary) {
+                                page.OpenBinaryDocument(std::move(payload->descriptor),
+                                                        payload->binary_probe);
+                            } else {
+                                page.OpenDocument(std::move(payload->descriptor));
+                            }
+                        });
+                    } catch (const std::exception& error) {
+                        const auto message = std::string(error.what());
+                        PostToUi([this, state, message] {
+                            if (IsCurrent(state)) {
+                                uri_index.erase(state->uri.to_string());
+                                documents.erase(state->id);
+                            }
+                            ReportError(L"打开远程文件", Utf8ToWide(message));
+                        });
                     }
-                    PostToUi([this, payload] {
-                        if (!IsCurrent(payload->state)) {
-                            return;
-                        }
-                        if (payload->descriptor.kind == ui::EditorDocumentKind::Binary) {
-                            page.OpenBinaryDocument(std::move(payload->descriptor),
-                                                    payload->binary_probe);
-                        } else {
-                            page.OpenDocument(std::move(payload->descriptor));
-                        }
-                    });
-                } catch (const std::exception& error) {
-                    const auto message = std::string(error.what());
-                    PostToUi([this, state, message] {
-                        if (IsCurrent(state)) {
-                            uri_index.erase(state->uri.to_string());
-                            documents.erase(state->id);
-                        }
-                        ReportError(L"打开远程文件", Utf8ToWide(message));
-                    });
-                }
-            })) {
+                },
+                {},
+                [this, state, key] {
+                    if (!IsCurrent(state))
+                        return;
+                    uri_index.erase(key);
+                    documents.erase(state->id);
+                    ReportError(L"打开文件回执失败", L"文件尚未打开，请稍后重新打开。");
+                })) {
             rollback.Run();
             ReportSubmissionFailure(L"打开文件");
         } else
@@ -1059,7 +1349,13 @@ struct EditorController::Impl {
             page.DocumentSaving(state->id)) {
             return;
         }
+        if (state->ui_location_repair_pending && !RepairConfirmedLocation(state)) {
+            ReportError(L"保存文件", L"文件身份尚未恢复，内容已保留，请稍后重试。");
+            return;
+        }
+        const auto previous_save_serial = state->ui_save_serial;
         SubmissionRollback rollback([&] {
+            state->ui_save_serial = previous_save_serial;
             state->ui_dirty.store(page.DocumentDirty(state->id), std::memory_order_release);
             page.SetDocumentSaving(state->id, false);
         });
@@ -1068,7 +1364,8 @@ struct EditorController::Impl {
         page.SetDocumentSaving(request.id, true);
 
         if (!Enqueue(
-                state->lane, [this, state, generation, request = std::move(request)]() mutable {
+                state->lane,
+                [this, state, generation, request = std::move(request)]() mutable {
                     editor::EditorStatus update;
                     std::optional<editor::SaveResult> saved;
                     editor::EditorStatus failure;
@@ -1117,7 +1414,9 @@ struct EditorController::Impl {
                         }
                         FinishSave(state, generation);
                     });
-                })) {
+                },
+                {},
+                RecoverDocumentOperation(state))) {
             rollback.Run();
             ReportSubmissionFailure(L"保存文件");
         } else
@@ -1174,7 +1473,9 @@ struct EditorController::Impl {
         if (target && !ReserveSaveTarget(state, *target))
             return;
         // 预检查和目标冲突提示可运行模态消息循环；只回滚本次真正取得的预留。
+        const auto previous_save_serial = state->ui_save_serial;
         SubmissionRollback rollback([&] {
+            state->ui_save_serial = previous_save_serial;
             ReleaseSaveTarget(state);
             state->ui_dirty.store(page.DocumentDirty(state->id), std::memory_order_release);
             page.SetDocumentSaving(state->id, false);
@@ -1244,7 +1545,9 @@ struct EditorController::Impl {
                         }
                         FinishSave(state, generation, descriptor);
                     });
-                })) {
+                },
+                {},
+                RecoverDocumentOperation(state))) {
             rollback.Run();
             ReportSubmissionFailure(L"覆盖文件");
         } else
@@ -1276,7 +1579,9 @@ struct EditorController::Impl {
         auto old_uri = state->uri;
         if (!ReserveSaveTarget(state, *target))
             return;
+        const auto previous_save_serial = state->ui_save_serial;
         SubmissionRollback rollback([&] {
+            state->ui_save_serial = previous_save_serial;
             ReleaseSaveTarget(state);
             state->ui_dirty.store(page.DocumentDirty(state->id), std::memory_order_release);
             page.SetDocumentSaving(state->id, false);
@@ -1352,7 +1657,9 @@ struct EditorController::Impl {
                         state->uri = new_uri;
                         FinishSave(state, generation, descriptor);
                     });
-                })) {
+                },
+                {},
+                RecoverDocumentOperation(state))) {
             rollback.Run();
             ReportSubmissionFailure(L"另存为");
         } else
@@ -1711,7 +2018,11 @@ struct EditorController::Impl {
             return;
         }
         const bool was_saving = page.DocumentSaving(id);
+        const auto previous_save_serial = state->ui_save_serial;
+        const auto previous_close_serial = state->ui_close_serial;
         SubmissionRollback rollback([&] {
+            state->ui_save_serial = previous_save_serial;
+            state->ui_close_serial = previous_close_serial;
             std::erase(pending_closes, pending);
             state->closing.store(false, std::memory_order_release);
             try {
@@ -1729,33 +2040,36 @@ struct EditorController::Impl {
         if (decision == CloseDecision::Save)
             page.SetDocumentSaving(id, true);
 
-        if (!EnqueueBuilt(state->lane, [&] {
-                return [this, pending] {
-                    const auto status = CompleteClose(*pending);
-                    PostToUi([this, pending, status] {
-                        std::erase(pending_closes, pending);
-                        const auto& state = pending->state;
-                        if (!IsCurrent(state))
-                            return;
-                        if (status) {
-                            uri_index.erase(state->uri.to_string());
-                            documents.erase(state->id);
-                            page.CloseDocument(state->id);
-                        } else {
-                            state->closing.store(false, std::memory_order_release);
-                            page.SetDocumentSaving(state->id, false);
-                            page.SetDocumentClosing(state->id, false);
-                            if (pending->save_conflict)
-                                page.SetDocumentConflict(
-                                    state->id,
-                                    L"远端文件已变化；关闭已取消，请查看差异、覆盖或另存为。");
-                            else
-                                ReportError(L"关闭文件失败，修改仍保留",
-                                            Utf8ToWide(status.message));
-                        }
-                    });
-                };
-            })) {
+        if (!EnqueueBuilt(
+                state->lane,
+                [&] {
+                    return [this, pending] {
+                        const auto status = CompleteClose(*pending);
+                        PostToUi([this, pending, status] {
+                            std::erase(pending_closes, pending);
+                            const auto& state = pending->state;
+                            if (!IsCurrent(state))
+                                return;
+                            if (status) {
+                                uri_index.erase(state->uri.to_string());
+                                documents.erase(state->id);
+                                page.CloseDocument(state->id);
+                            } else {
+                                state->closing.store(false, std::memory_order_release);
+                                page.SetDocumentSaving(state->id, false);
+                                page.SetDocumentClosing(state->id, false);
+                                if (pending->save_conflict)
+                                    page.SetDocumentConflict(
+                                        state->id,
+                                        L"远端文件已变化；关闭已取消，请查看差异、覆盖或另存为。");
+                                else
+                                    ReportError(L"关闭文件失败，修改仍保留",
+                                                Utf8ToWide(status.message));
+                            }
+                        });
+                    };
+                },
+                RecoverCloseOperation(pending))) {
             rollback.Run();
             ReportSubmissionFailure(L"关闭文件");
         } else
@@ -1764,6 +2078,17 @@ struct EditorController::Impl {
 
     void PrepareForShutdown(std::function<void(bool)> completed) {
         if (preparing_shutdown) {
+            completed(false);
+            return;
+        }
+        try {
+            const auto once = std::make_shared<std::atomic_bool>(false);
+            auto original = completed;
+            completed = [once, original = std::move(original)](bool allowed) {
+                if (!once->exchange(true, std::memory_order_acq_rel))
+                    original(allowed);
+            };
+        } catch (...) {
             completed(false);
             return;
         }
@@ -1816,91 +2141,120 @@ struct EditorController::Impl {
             // 所有选择确认后才冻结正文；取消任何一个确认都不提前删除其他文件草稿。
             for (const auto& item : snapshots) {
                 item->state->edit_generation.fetch_add(1);
+                item->state->ui_close_serial = ++item->state->ui_operation_serial;
                 scheduler->CancelLatest("checkpoint:" + std::to_string(item->state->id));
                 page.SetDocumentClosing(item->state->id, true);
             }
             // 先完成保存/保留草稿；这些操作失败时不执行其它文件的“放弃”。
             auto closing_snapshots = pending_closes;
-            if (!EnqueueBuilt("control", [&] {
-                    return [this, snapshots, closing_snapshots, completed] {
-                        auto status = editor::EditorStatus::Ok();
-                        try {
-                            for (const auto& item : snapshots) {
-                                if (item->decision == CloseDecision::Discard)
-                                    continue;
-                                const auto current = CompleteClose(*item, false);
-                                if (!current && status)
-                                    status = current;
-                            }
-                            // 单标签关闭失败的 UI 回调可能尚未消费，不能因此放行退出。
-                            // 该标签仍有 readonly UI 快照；其缓存失败由下面的检查直接报告。
-                            for (const auto& item : closing_snapshots) {
-                                const auto current = CompleteClose(*item, false);
-                                if (!current && status)
-                                    status = current;
-                            }
-                            if (status) {
+            if (!EnqueueBuilt(
+                    "control",
+                    [&] {
+                        return [this, snapshots, closing_snapshots, completed] {
+                            auto status = editor::EditorStatus::Ok();
+                            try {
                                 for (const auto& item : snapshots) {
-                                    if (item->decision != CloseDecision::Discard)
+                                    if (item->decision == CloseDecision::Discard)
                                         continue;
-                                    const auto current = CompleteClose(*item);
-                                    if (!current) {
+                                    const auto current = CompleteClose(*item, false);
+                                    if (!current && status)
                                         status = current;
-                                        break;
+                                }
+                                // 单标签关闭失败的 UI 回调可能尚未消费，不能因此放行退出。
+                                // 该标签仍有 readonly UI 快照；其缓存失败由下面的检查直接报告。
+                                for (const auto& item : closing_snapshots) {
+                                    const auto current = CompleteClose(*item, false);
+                                    if (!current && status)
+                                        status = current;
+                                }
+                                if (status) {
+                                    for (const auto& item : snapshots) {
+                                        if (item->decision != CloseDecision::Discard)
+                                            continue;
+                                        const auto current = CompleteClose(*item);
+                                        if (!current) {
+                                            status = current;
+                                            break;
+                                        }
                                     }
                                 }
+                            } catch (const std::exception& error) {
+                                status = editor::EditorStatus::Error(editor::EditorErrc::IoError,
+                                                                     error.what());
                             }
-                        } catch (const std::exception& error) {
-                            status = editor::EditorStatus::Error(editor::EditorErrc::IoError,
-                                                                 error.what());
-                        }
-                        PostToUi([this, snapshots, completed, status] {
-                            SubmissionRollback completion([&] {
-                                preparing_shutdown = false;
+                            PostToUi([this, snapshots, completed, status] {
+                                SubmissionRollback completion([&] {
+                                    preparing_shutdown = false;
+                                    for (const auto& item : snapshots) {
+                                        if (!IsCurrent(item->state))
+                                            continue;
+                                        item->state->closing.store(false,
+                                                                   std::memory_order_release);
+                                        try {
+                                            page.SetDocumentClosing(item->state->id, false);
+                                        } catch (...) {}
+                                    }
+                                    completed(false);
+                                });
                                 for (const auto& item : snapshots) {
-                                    if (!IsCurrent(item->state))
-                                        continue;
-                                    item->state->closing.store(false, std::memory_order_release);
-                                    try {
-                                        page.SetDocumentClosing(item->state->id, false);
-                                    } catch (...) {}
-                                }
-                                completed(false);
-                            });
-                            for (const auto& item : snapshots) {
-                                const auto& state = item->state;
-                                if (item->completed) {
-                                    state->closing.store(true);
-                                    uri_index.erase(state->uri.to_string());
-                                    documents.erase(state->id);
-                                    page.CloseDocument(state->id);
-                                } else {
-                                    if (item->saved) {
-                                        state->ui_dirty.store(false);
-                                        page.MarkDocumentSaved(state->id);
+                                    const auto& state = item->state;
+                                    if (item->completed) {
+                                        state->closing.store(true);
+                                        uri_index.erase(state->uri.to_string());
+                                        documents.erase(state->id);
+                                        page.CloseDocument(state->id);
+                                    } else {
+                                        if (item->saved) {
+                                            state->ui_dirty.store(false);
+                                            page.MarkDocumentSaved(state->id);
+                                        }
+                                        page.SetDocumentClosing(state->id, false);
+                                        if (item->save_conflict)
+                                            page.SetDocumentConflict(
+                                                state->id,
+                                                L"远端文件已变化；退出已取消，请查"
+                                                L"看差异、覆盖或另存为。");
                                     }
-                                    page.SetDocumentClosing(state->id, false);
-                                    if (item->save_conflict)
-                                        page.SetDocumentConflict(state->id,
-                                                                 L"远端文件已变化；退出已取消，请查"
-                                                                 L"看差异、覆盖或另存为。");
-                                }
 #ifdef SLINK_EDITOR_TESTS
-                                if (rejected_shutdown_ui_update != 0 &&
-                                    --rejected_shutdown_ui_update == 0)
-                                    throw std::bad_alloc();
+                                    if (rejected_shutdown_ui_update != 0 &&
+                                        --rejected_shutdown_ui_update == 0)
+                                        throw std::bad_alloc();
 #endif
+                                }
+                                if (!status)
+                                    ReportError(L"退出已取消：文件操作未完成",
+                                                Utf8ToWide(status.message));
+                                // 成功分支也先交出本次完成权，再回调宿主，防止宿主异常重复完成。
+                                preparing_shutdown = false;
+                                completion.Commit();
+                                completed(status.ok());
+                            });
+                        };
+                    },
+                    [this, snapshots, completed] {
+                        preparing_shutdown = false;
+                        for (const auto& item : snapshots) {
+                            const auto& state = item->state;
+                            if (!IsCurrent(state))
+                                continue;
+                            if (item->completed) {
+                                std::erase_if(uri_index, [&](const auto& entry) {
+                                    return entry.second == state->id;
+                                });
+                                documents.erase(state->id);
+                                page.CloseDocument(state->id);
+                                continue;
                             }
-                            if (!status)
-                                ReportError(L"退出已取消：文件操作未完成",
-                                            Utf8ToWide(status.message));
-                            // 成功分支也先交出本次完成权，再回调宿主，防止宿主异常重复完成。
-                            preparing_shutdown = false;
-                            completion.Commit();
-                            completed(status.ok());
-                        });
-                    };
-                })) {
+                            state->closing.store(false, std::memory_order_release);
+                            try {
+                                page.SetDocumentSaving(state->id, false);
+                            } catch (...) {}
+                            try {
+                                page.SetDocumentClosing(state->id, false);
+                            } catch (...) {}
+                        }
+                        completed(false);
+                    })) {
                 // 后台退出屏障没有被接受：不能丢掉回调或把窗口永远留在只读状态。
                 rollback.Run();
                 ReportSubmissionFailure(L"退出已取消");
@@ -1971,6 +2325,19 @@ void EditorControllerTestAccess::FailUiPosts(EditorController& controller, unsig
     controller.impl_->rejected_ui_posts.store(count, std::memory_order_release);
 }
 
+void EditorControllerTestAccess::FailUiCompletionAllocations(EditorController& controller,
+                                                             unsigned count,
+                                                             bool queue_node) {
+    (queue_node ? controller.impl_->rejected_ui_completion_nodes
+                : controller.impl_->rejected_ui_completion_builds)
+        .store(count, std::memory_order_release);
+}
+
+void EditorControllerTestAccess::FailTeardownSnapshots(EditorController& controller,
+                                                       unsigned count) {
+    controller.impl_->rejected_teardown_snapshots = count;
+}
+
 void EditorControllerTestAccess::SetReopenConfirmation(EditorController& controller,
                                                        std::function<bool()> confirm) {
     controller.impl_->reopen_confirmation = std::move(confirm);
@@ -1982,7 +2349,10 @@ void EditorControllerTestAccess::Reopen(EditorController& controller, transfer::
 
 std::size_t EditorControllerTestAccess::PendingUiTasks(const EditorController& controller) {
     std::scoped_lock lock(controller.impl_->completion_mutex);
-    return controller.impl_->completions.size();
+    auto count = controller.impl_->completions.size();
+    for (auto receipt = controller.impl_->failure_receipts; receipt; receipt = receipt->next)
+        ++count;
+    return count;
 }
 
 bool EditorControllerTestAccess::RetryScheduled(const EditorController& controller) {

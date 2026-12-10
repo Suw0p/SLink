@@ -337,16 +337,29 @@ struct Application::Impl {
             terminal_workspace->SetClosingCallback({});
             terminal_workspace->SetCreatedCallback({});
         }
-        if (main_window)
-            main_window->transfer_page().ReleaseFileEndpoints();
-        // 页面也持有调度器；异常退出同样必须在持久化成员开始析构前停止全部生产者。
-        if (transfer_manager) {
-            transfer_manager->stop();
-            transfer_manager->set_observer({});
-        }
-        if (transfer_persistence) {
-            transfer_persistence->Stop();
-        }
+        // 异常退出不能依赖成员倒序：后声明的端点map/锁会早于编辑器析构。
+        // 显式停止这些生产者，确保仍在执行的resolver不会访问已释放的依赖。
+        local_editor_directory_executor.reset();
+        editor_controller.reset();
+        const auto best_effort = [](auto&& stage) noexcept {
+            try {
+                stage();
+            } catch (...) {
+                OutputDebugStringW(L"SLink: shutdown stage failed; continuing cleanup.\n");
+            }
+        };
+        best_effort([&] {
+            StopFileProducers();
+        });
+        best_effort([&] {
+            CloseFileSessions();
+        });
+        best_effort([&] {
+            StopPortForwarding();
+        });
+        best_effort([&] {
+            StopTerminalAndFlushStorage();
+        });
     }
 
     std::unique_ptr<storage::AppPaths> paths;

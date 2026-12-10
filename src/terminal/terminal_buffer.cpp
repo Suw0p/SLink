@@ -368,6 +368,7 @@ struct TerminalBuffer::Impl {
     std::size_t history_bytes{};
     std::size_t history_records{};
     std::size_t history_byte_limit{TerminalBuffer::kMaximumScrollbackBytes};
+    std::uint64_t history_head_revision{};
     CellAttributes attributes;
     ParseState parse_state{ParseState::Ground};
     std::string control;
@@ -431,6 +432,7 @@ struct TerminalBuffer::Impl {
             if (history.size() == 1 || !history[1].continuation)
                 --history_records;
             history.pop_front();
+            ++history_head_revision;
         }
     }
 
@@ -850,6 +852,7 @@ struct TerminalBuffer::Impl {
             }
             if (mode == 3) {
                 history.clear();
+                ++history_head_revision;
                 history_bytes = 0;
                 history_records = 0;
             }
@@ -1146,6 +1149,7 @@ struct TerminalBuffer::Impl {
         history_bytes = 0;
         history_records = 0;
         attributes = {};
+        ++history_head_revision;
         parse_state = ParseState::Ground;
         control.clear();
         utf8_value = 0;
@@ -1172,6 +1176,7 @@ struct TerminalBuffer::Impl {
         history_bytes = 0;
         history_records = 0;
         attributes = {};
+        ++history_head_revision;
         parse_state = ParseState::Ground;
         control.clear();
         utf8_value = 0;
@@ -1250,6 +1255,7 @@ bool TerminalBuffer::pop_scrollback_line(std::size_t maximum_columns, TerminalLi
 }
 void TerminalBuffer::replace_scrollback(std::deque<TerminalLine> lines) {
     impl_->history.swap(lines);
+    ++impl_->history_head_revision;
     impl_->history_bytes = 0;
     impl_->history_records = 0;
     for (auto& line : impl_->history) {
@@ -1266,6 +1272,9 @@ void TerminalBuffer::set_scrollback_byte_limit(const std::size_t bytes) {
 }
 std::size_t TerminalBuffer::scrollback_byte_limit() const noexcept {
     return impl_->history_byte_limit;
+}
+std::uint64_t TerminalBuffer::scrollback_head_revision() const noexcept {
+    return impl_->history_head_revision;
 }
 std::size_t TerminalBuffer::rows() const noexcept {
     return impl_->row_count;

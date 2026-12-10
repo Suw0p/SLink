@@ -71,15 +71,22 @@ public:
     }
 
     void Stop() {
-        std::deque<Work> cancelled;
         std::vector<std::unique_ptr<Worker>> closing;
+        bool cancel_pending{};
         {
             std::unique_lock lock(mutex_);
             stopping_ = true;
-            cancelled.swap(tasks_);
+            if (cancellation_owner_ == std::this_thread::get_id())
+                return;
+            if (cancellation_owner_ == std::thread::id{} && !tasks_.empty()) {
+                cancellation_owner_ = std::this_thread::get_id();
+                cancel_pending = true;
+            }
             if (worker_owner_ == this) {
                 lock.unlock();
                 changed_.notify_all();
+                if (cancel_pending)
+                    CancelPending();
                 return;
             }
             if (joining_) {
@@ -98,7 +105,8 @@ public:
         }
         changed_.notify_all();
         // 先归还未开始任务的计数，再等待仍在执行的线程，不能倒过来互相等待。
-        cancelled.clear();
+        if (cancel_pending)
+            CancelPending();
         for (auto& worker : closing)
             if (worker->thread.joinable())
                 worker->thread.join();
@@ -173,6 +181,23 @@ public:
     }
 
 private:
+    void CancelPending() {
+        // 直接消费已有节点，不能为了析构再默认构造会分配内存的deque。
+        for (;;) {
+            std::function<void()> cancelled;
+            {
+                std::scoped_lock lock(mutex_);
+                if (tasks_.empty()) {
+                    cancellation_owner_ = {};
+                    return;
+                }
+                cancelled.swap(tasks_.front().action);
+                tasks_.pop_front();
+            }
+            cancelled = {}; // 计数票据及重入Stop的捕获都在队列锁外析构。
+        }
+    }
+
     struct Work {
         std::string key;
         std::function<void()> action;
@@ -246,6 +271,7 @@ private:
     bool stopping_{};
     bool joining_{}, joined_{};
     std::thread::id join_owner_;
+    std::thread::id cancellation_owner_;
 };
 
 } // namespace SLink::ui::detail

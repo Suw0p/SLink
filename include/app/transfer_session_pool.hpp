@@ -5,6 +5,7 @@
 #include "transfer/endpoint.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -43,9 +44,16 @@ public:
     [[nodiscard]] std::size_t leased_count(std::string_view server_id) const noexcept;
 
 private:
+    friend struct TransferSessionPoolTestAccess;
     struct State;
     // Shutdown 不撤销这份引用，避免与已进入 Acquire 的线程并发移动 shared_ptr。
     const std::shared_ptr<State> state_;
 };
+
+#ifdef SLINK_TRANSFER_POOL_TESTS
+struct TransferSessionPoolTestAccess {
+    static void Maintain(TransferSessionPool&, std::chrono::seconds advance);
+};
+#endif
 
 } // namespace SLink::app

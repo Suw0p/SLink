@@ -360,6 +360,49 @@ std::shared_ptr<DedicatedOpenState> StartDedicatedOpen(ssh::NetworkReactor& reac
     return opened;
 }
 
+// 保活只提交到已有连接的Reactor；任务闭包承担取消/异常时的回执，不占维护线程等待。
+Result<ssh::ReactorTaskHandle>
+StartDedicatedKeepalive(ssh::NetworkReactor& reactor,
+                        ssh::ReactorTask operation,
+                        IDedicatedFileEndpoint::KeepaliveCompletion completion) {
+    if (!operation || !completion)
+        return Status{ErrorCode::invalid_argument, L"SFTP keepalive 缺少操作或完成回执。"};
+    struct CompletionState final {
+        IDedicatedFileEndpoint::KeepaliveCompletion completion;
+        Status cancelled{ErrorCode::cancelled, L"SFTP keepalive 已取消。"};
+        Status failure{ErrorCode::io_error, L"SFTP keepalive 执行失败。"};
+        std::atomic_bool armed{true}, delivered{};
+        void Finish(Status status) noexcept {
+            if (!armed.load(std::memory_order_acquire) ||
+                delivered.exchange(true, std::memory_order_acq_rel))
+                return;
+            try {
+                completion(std::move(status));
+            } catch (...) {}
+        }
+        ~CompletionState() {
+            Finish(std::move(cancelled));
+        }
+    };
+    auto state = std::make_shared<CompletionState>();
+    state->completion = std::move(completion);
+    try {
+        auto task = reactor.submit(
+            [state, operation = std::move(operation)](const ssh::CancellationToken& cancellation) {
+                try {
+                    state->Finish(operation(cancellation));
+                } catch (...) {
+                    state->Finish(std::move(state->failure));
+                }
+                return Status::ok();
+            });
+        return std::move(task);
+    } catch (...) {
+        state->armed.store(false, std::memory_order_release);
+        return Status{ErrorCode::io_error, L"无法调度 SFTP keepalive。"};
+    }
+}
+
 } // namespace
 
 // 每台服务器独占 Reactor，同服务器的浏览/编辑串行，不同服务器不会相互阻塞。mutex 只保护跨线程
@@ -757,9 +800,11 @@ struct FileSessionController::Impl {
             endpoint_or_throw()->set_permissions(uri, permissions);
         }
 
-        Status SendKeepalive() override {
+        Result<ssh::ReactorTaskHandle> BeginKeepalive(KeepaliveCompletion completion) override {
+            if (!completion)
+                return Status{ErrorCode::invalid_argument, L"SFTP keepalive 缺少完成回执。"};
             if (!owner || !owner->record || !owner->reactor) {
-                return {ErrorCode::not_found, L"传输连接已经关闭。"};
+                return Status{ErrorCode::not_found, L"传输连接已经关闭。"};
             }
             std::shared_ptr<ssh::SshSession> session;
             {
@@ -767,35 +812,17 @@ struct FileSessionController::Impl {
                 session = owner->record->session;
             }
             if (!session) {
-                return {ErrorCode::not_found, L"传输 SSH 会话已经关闭。"};
+                return Status{ErrorCode::not_found, L"传输 SSH 会话已经关闭。"};
             }
-            struct KeepaliveState final {
-                Barrier barrier;
-                std::mutex mutex;
-                Status status{ErrorCode::io_error, L"SFTP keepalive 未完成。"};
-            };
-            auto keepalive_state = std::make_shared<KeepaliveState>();
-            try {
-                const auto task =
-                    owner->reactor->submit([reactor = owner->reactor, session, keepalive_state](
-                                               const ssh::CancellationToken& cancellation) {
-                        Status status = reactor->bind_session_waiter(session, cancellation);
-                        if (status)
-                            status = session->send_keepalive();
-                        {
-                            std::scoped_lock lock(keepalive_state->mutex);
-                            keepalive_state->status = status;
-                        }
-                        keepalive_state->barrier.signal();
-                        return status;
-                    });
-                (void)task;
-                keepalive_state->barrier.wait();
-                std::scoped_lock lock(keepalive_state->mutex);
-                return keepalive_state->status;
-            } catch (...) {
-                return {ErrorCode::io_error, L"无法调度 SFTP keepalive。"};
-            }
+            return StartDedicatedKeepalive(
+                *owner->reactor,
+                [reactor = owner->reactor, session](const ssh::CancellationToken& cancellation) {
+                    Status status = reactor->bind_session_waiter(session, cancellation);
+                    if (status)
+                        status = session->send_keepalive();
+                    return status;
+                },
+                std::move(completion));
         }
 
         std::shared_ptr<ssh::ReactorEndpoint> endpoint_or_throw() const {

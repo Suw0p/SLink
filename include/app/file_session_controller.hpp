@@ -58,7 +58,10 @@ enum class FileHostKeyPolicy {
 class IDedicatedFileEndpoint {
 public:
     virtual ~IDedicatedFileEndpoint() = default;
-    [[nodiscard]] virtual Status SendKeepalive() = 0;
+    using KeepaliveCompletion = std::function<void(Status)>;
+    // 只排队、不等待Reactor；成功后恰好回执一次（包括排队任务被取消）。
+    [[nodiscard]] virtual Result<ssh::ReactorTaskHandle>
+    BeginKeepalive(KeepaliveCompletion completion) = 0;
 };
 
 struct FileSessionOpenResult {

@@ -662,15 +662,6 @@ Status RunTerminalSession(
         if (cancellation.is_cancelled() || pane.close_requested.load(std::memory_order_acquire) ||
             io.eof())
             break;
-        if (output_paused && !progress.pinned && !progress.retiring) {
-            // 只在水位回落前短暂让出后台线程。每轮仍处理输入/resize/保活；不能
-            // 监听持续可读的socket形成忙转，也不能暂停尚需重试的native操作。
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            continue;
-        }
-        if (progress.made_progress || (!input_dispatch.empty() && !io.write_pending()))
-            continue;
-
         auto wait_duration =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(30));
         if (progress.next_deadline) {
@@ -680,6 +671,19 @@ Status RunTerminalSession(
                 continue;
             wait_duration = (std::min)(wait_duration, remaining);
         }
+        if (output_paused && !progress.pinned && !progress.retiring) {
+            // 低水位恢复、输入、resize及取消共用Reactor的持久通知队列。等待前再
+            // 核对水位；只等通知而不监听持续可读的socket，也不暂停待重试的native。
+            // 已入队的粘贴后续片、刚到的输入和未用完预算的短写无需新通知；若在此
+            // 睡眠，会把它们错误延迟到下个保活截止时间。
+            if (io.write_pending() || !input_dispatch.empty() || !pane.input->empty())
+                continue;
+            if (pane.terminal->output_backpressured())
+                (void)reactor.wait_for_notification(wait_duration, cancellation);
+            continue;
+        }
+        if (progress.made_progress || (!input_dispatch.empty() && !io.write_pending()))
+            continue;
         // Do not OR idle-read readiness into an exclusive pending write. Only
         // the coordinator's current owner can be serviced after outbound EAGAIN.
         (void)reactor.wait_socket(
@@ -1393,6 +1397,7 @@ struct TerminalSessionController::Impl {
         ++pane->history_query_serial;
         pane->history_context = {};
         pane->terminal->SetCompletionQueryCallback({});
+        pane->terminal->SetOutputResumeCallback({});
         pane->terminal->EnableClientCompletion(false);
         if (result.cancelled)
             return;
@@ -1426,6 +1431,7 @@ struct TerminalSessionController::Impl {
             NotifyState(pane, ui::ViewPhase::Error, authentication.status().message());
             return;
         }
+        pane.terminal->SetOutputResumeCallback({});
         if (pane.reactor) {
             pane.reactor->shutdown();
             pane.reactor.reset();
@@ -1473,6 +1479,8 @@ struct TerminalSessionController::Impl {
         try {
             pane.reactor = std::make_unique<ssh::NetworkReactor>(ui_dispatcher);
             auto* reactor = pane.reactor.get();
+            // 闭包只保留Reactor的weak引用，不捕获Pane/Terminal；迟到通知安全失效。
+            pane.terminal->SetOutputResumeCallback(reactor->make_waker());
             auto authentication_data =
                 std::make_shared<TerminalAuthentication>(std::move(authentication).value());
             auto* pane_pointer = &pane;
@@ -1525,6 +1533,7 @@ struct TerminalSessionController::Impl {
                     OnAttemptComplete(terminal, generation, std::move(result));
                 });
         } catch (const std::exception& error) {
+            pane.terminal->SetOutputResumeCallback({});
             pane.state.store(PaneConnectionState::FailedNonRetryable, std::memory_order_release);
             NotifyState(pane, ui::ViewPhase::Error, L"无法启动 SSH 网络线程");
             FeedStatus(pane.terminal,
@@ -1598,19 +1607,25 @@ struct TerminalSessionController::Impl {
         if (it == sessions.end()) {
             terminal.SetInputCallback({});
             terminal.SetResizeCallback({});
+            terminal.SetOutputResumeCallback({});
             return;
         }
         terminal.SetInputCallback({});
         terminal.SetResizeCallback({});
+        terminal.SetOutputResumeCallback({});
         auto& pane = **it;
         pane.CancelHistoryQuery();
         if (completion_validation)
             completion_validation->Cancel(pane.completion_pane_id);
         pane.state.store(PaneConnectionState::Closing, std::memory_order_release);
         pane.close_requested.store(true, std::memory_order_release);
-        pane.task.notify();
-        pane.task.cancel();
+        {
+            core::PerfScope cancel_timing("terminal_close_cancel");
+            pane.task.notify();
+            pane.task.cancel();
+        }
         if (pane.reactor) {
+            core::PerfScope join_timing("terminal_close_join");
             pane.reactor->shutdown();
         }
         sessions.erase(it);

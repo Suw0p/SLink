@@ -98,6 +98,8 @@ public:
     void SetStatusCallback(StatusCallback callback);
     // UI线程读取当前简短状态；返回副本，不借用可被后续回调替换的字符串。
     [[nodiscard]] std::wstring status_message() const;
+    // 取消状态栏当前批次：当前项目安全结束，后续项目不再开始；已完成操作不撤销。
+    bool CancelFileOperations();
     // UI线程诊断，估算详情载荷与条目索引，不包含顶层map和Manager任务记录。
     [[nodiscard]] std::size_t detail_cache_bytes() const noexcept;
     std::size_t pane_count() const noexcept;

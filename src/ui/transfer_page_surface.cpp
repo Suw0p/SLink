@@ -137,7 +137,20 @@ void BuildTransferPageSurface(UiSurface& surface, const TransferSurfaceLayout& l
         .alignment = UiTextAlign::center,
     });
     const float status_left = static_cast<float>(layout.content_left) + 10.0F * scale;
-    const float status_right = static_cast<float>(layout.concurrency_label_x) - 10.0F * scale;
+    float status_right = static_cast<float>(layout.concurrency_label_x) - 10.0F * scale;
+    if (layout.mutation_cancellable && status_right - status_left >= 90.0F * scale) {
+        surface.Add({
+            .id = kFileMutationCancelId,
+            .role = UiRole::ghost_button,
+            .bounds = UiRect(status_right - 44.0F * scale,
+                             static_cast<float>(layout.queue_y) + 2.0F * scale,
+                             status_right,
+                             static_cast<float>(layout.queue_y + layout.queue_toolbar_height) -
+                                 2.0F * scale),
+            .text = L"取消",
+        });
+        status_right -= 52.0F * scale;
+    }
     if (!layout.status_text.empty() && status_right > status_left) {
         surface.Add({
             .role = UiRole::muted,

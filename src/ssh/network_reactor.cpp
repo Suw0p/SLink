@@ -292,6 +292,37 @@ public:
         }
     }
 
+    bool wait_for_notification(std::chrono::milliseconds timeout,
+                               const CancellationToken& cancellation) {
+        if (std::this_thread::get_id() != worker_id || cancellation.is_cancelled() ||
+            timeout <= std::chrono::milliseconds::zero())
+            return false;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            if (cancellation.is_cancelled())
+                return false;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+                return false;
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+            const auto wait_ms = static_cast<int>(
+                std::min<std::int64_t>(remaining.count(), std::numeric_limits<int>::max()));
+            WSAPOLLFD descriptor{};
+            descriptor.fd = wake_receiver;
+            descriptor.events = POLLRDNORM;
+            // 不在进入等待前清空队列。通知可以先于WSAPoll到达，必须仍能唤醒本轮。
+            const auto result = WSAPoll(&descriptor, 1, wait_ms);
+            if (result == SOCKET_ERROR || result == 0 ||
+                (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                return false;
+            if ((descriptor.revents & POLLRDNORM) != 0) {
+                drain_wake_socket();
+                return !cancellation.is_cancelled();
+            }
+        }
+    }
+
     void shutdown() {
         // 先在锁内标记排队和活动任务取消，再通过 wake socket 中断 WSAPoll，最后 join。
         // 禁止从 Reactor 自身任务调用，以免线程等待自己造成死锁。
@@ -386,6 +417,11 @@ bool NetworkReactor::wait_socket(std::uintptr_t native_socket,
                                  bool return_on_notification) {
     return impl_->wait_socket(
         native_socket, directions, timeout, cancellation, return_on_notification);
+}
+
+bool NetworkReactor::wait_for_notification(std::chrono::milliseconds timeout,
+                                           const CancellationToken& cancellation) {
+    return impl_->wait_for_notification(timeout, cancellation);
 }
 
 SocketWaitCallback

@@ -5,7 +5,9 @@ param(
 
     [string]$CMakePath,
 
-    [switch]$Clean
+    [switch]$Clean,
+
+    [switch]$SkipTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -76,15 +78,28 @@ if (-not $cmake) {
     throw "CMake was not found. Install Visual Studio 2022 C++ tools or pass -CMakePath."
 }
 
+$ctest = Join-Path ([IO.Path]::GetDirectoryName($cmake)) "ctest.exe"
+if (-not (Test-Path -LiteralPath $ctest -PathType Leaf)) {
+    throw "CTest was not found next to CMake: $ctest"
+}
+
+$testsDirectory = Join-Path $projectRoot "tests"
+$buildTests = if ($SkipTests -or
+    -not (Test-Path -LiteralPath $testsDirectory -PathType Container)) {
+    "OFF"
+} else {
+    "ON"
+}
+
 $generatorInstance = $null
 if (-not $visualStudio) {
     # 手动迁移的 VS 未必登记在 Installer 中；CMake 可使用附带的实例版本识别它。
     $candidateRoot = [IO.Path]::GetDirectoryName($cmake)
-    for ($level = 0; $level -lt 7; ++$level) {
+    for ($level = 0; $level -lt 7 -and $candidateRoot; ++$level) {
         $candidateRoot = [IO.Path]::GetDirectoryName($candidateRoot)
     }
-    $devenv = Join-Path $candidateRoot "Common7\IDE\devenv.exe"
-    if (Test-Path -LiteralPath $devenv -PathType Leaf) {
+    $devenv = if ($candidateRoot) { Join-Path $candidateRoot "Common7\IDE\devenv.exe" } else { $null }
+    if ($devenv -and (Test-Path -LiteralPath $devenv -PathType Leaf)) {
         $vsVersion = (Get-Item -LiteralPath $devenv).VersionInfo.ProductVersion.Split(' ')[0]
         $generatorInstance = "$($candidateRoot.Replace('\', '/')),version=$vsVersion"
     }
@@ -96,7 +111,7 @@ $configureArgs = @(
     "-B", $buildDirectory,
     "-G", "Visual Studio 17 2022",
     "-A", "x64",
-    "-DSLINK_BUILD_TESTS=OFF")
+    "-DSLINK_BUILD_TESTS=$buildTests")
 if ($generatorInstance) {
     $configureArgs += "-DCMAKE_GENERATOR_INSTANCE=$generatorInstance"
 }
@@ -110,6 +125,15 @@ if ($LASTEXITCODE -ne 0) {
     --parallel
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE."
+}
+
+if (-not $SkipTests) {
+    & $ctest --test-dir $buildDirectory `
+        --build-config $Configuration `
+        --output-on-failure
+    if ($LASTEXITCODE -ne 0) {
+        throw "Tests failed with exit code $LASTEXITCODE."
+    }
 }
 
 $requiredOutputs = @("SLink.exe", "Scintilla.dll", "Lexilla.dll")

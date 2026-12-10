@@ -35,6 +35,18 @@ struct TerminalFeedStatistics {
     std::size_t pending_bytes{}, pending_blocks{};
 };
 
+// UI线程诊断：仅统计已知自有载荷，不冒充libvterm/字体/分配器或整个进程的总内存。
+struct TerminalMemoryStatistics {
+    std::size_t screen_cell_bytes{}, scrollback_bytes{}, back_buffer_bytes{};
+    std::size_t pending_feed_bytes{}, pending_feed_capacity_bytes{};
+};
+
+struct TerminalFeedSchedulingStatistics {
+    std::uint64_t dispatches{}, chunks{};
+    std::size_t maximum_dispatch_bytes{}, registered_controls{};
+    bool timer_active{};
+};
+
 // 候选绑定到当前本机命令区及已到达输出；不是远端 Readline 的权威快照。
 struct TerminalCompletionSnapshot {
     std::wstring prefix;
@@ -129,6 +141,8 @@ public:
     [[nodiscard]] std::size_t scrollback_bytes() const noexcept;
     [[nodiscard]] std::size_t scrollback_byte_limit() const noexcept;
     [[nodiscard]] bool has_back_buffer() const noexcept;
+    [[nodiscard]] TerminalMemoryStatistics memory_statistics() const;
+    [[nodiscard]] static TerminalFeedSchedulingStatistics feed_scheduling_statistics();
 
     // SSH 等远端传输字节先按当前会话编码解码；SLink 自己生成的 UTF-8 提示必须使用
     // FeedUtf8，避免在 GB18030 会话中被重复转码。两者均可从非 UI 线程调用。
@@ -137,6 +151,8 @@ public:
     [[nodiscard]] TerminalFeedStatistics pending_feed_statistics() const;
     // 生产者只查询水位，不等待UI；停止读取新数据时仍须处理输入、保活和取消。
     [[nodiscard]] bool output_backpressured() const;
+    // UI线程注册/清空；低水位和shutdown在队列锁外调用，只允许唤醒后台等待。
+    void SetOutputResumeCallback(std::function<void()> callback);
     void SetTransportEncoding(terminal::TerminalEncoding encoding);
     // 在 UI 线程消费编码切换事件后通知会话；不等待 SSH 或改变已有 Unicode 内容。
     void SetTransportEncodingCallback(std::function<void()> callback);

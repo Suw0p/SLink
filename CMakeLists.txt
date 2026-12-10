@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(SLink
-    VERSION 1.2.7
+    VERSION 1.2.8
     DESCRIPTION "SLink"
     LANGUAGES C CXX RC)
 
@@ -176,6 +176,7 @@ add_library(swb_terminal STATIC
     src/terminal/terminal_input.cpp
     src/terminal/terminal_input_queue.cpp
     src/terminal/terminal_session_codec.cpp
+    src/terminal/terminal_output_queue.cpp
     src/terminal/libvterm_adapter.cpp)
 target_include_directories(swb_terminal
     PUBLIC include

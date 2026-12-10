@@ -50,6 +50,7 @@ struct FileMutationSummary {
     transfer::IFileEndpoint& endpoint,
     const std::vector<transfer::FileUri>& uris,
     const std::function<void(transfer::IFileEndpoint&, const transfer::FileUri&)>& operation,
-    const std::function<bool()>& cancelled);
+    const std::function<bool()>& cancelled,
+    const std::function<void(const FileMutationSummary&)>& progress = {});
 
 } // namespace SLink::ui::detail

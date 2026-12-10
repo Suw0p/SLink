@@ -265,6 +265,8 @@ public:
     [[nodiscard]] const std::deque<TerminalLine>& scrollback() const noexcept;
     [[nodiscard]] std::size_t scrollback_line_count() const noexcept;
     [[nodiscard]] std::size_t scrollback_bytes() const noexcept;
+    // 队首淘汰、清空或替换历史会改变绝对行下标；UI不能继续使用旧选区坐标。
+    [[nodiscard]] std::uint64_t scrollback_head_revision() const noexcept;
 
     [[nodiscard]] bool alternate_screen_active() const noexcept;
     [[nodiscard]] bool bracketed_paste_enabled() const noexcept;

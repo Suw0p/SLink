@@ -23,7 +23,8 @@ FileMutationSummary RunFileMutationBatch(
     transfer::IFileEndpoint& endpoint,
     const std::vector<transfer::FileUri>& uris,
     const std::function<void(transfer::IFileEndpoint&, const transfer::FileUri&)>& operation,
-    const std::function<bool()>& cancelled) {
+    const std::function<bool()>& cancelled,
+    const std::function<void(const FileMutationSummary&)>& progress) {
     FileMutationSummary summary;
     for (const auto& uri : uris) {
         if (cancelled && cancelled()) {
@@ -44,6 +45,13 @@ FileMutationSummary RunFileMutationBatch(
         }
         if (summary.first_error.size() > 512)
             summary.first_error.resize(512);
+        if (progress) {
+            try {
+                progress(summary);
+            } catch (...) {
+                // 观察者失败不能改变已经完成的文件操作结果。
+            }
+        }
     }
     return summary;
 }

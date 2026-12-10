@@ -57,6 +57,7 @@ struct EditorWorkScheduler::Impl {
     bool stopping{};
     bool joining{}, joined{};
     std::thread::id join_owner;
+    std::thread::id cancellation_owner;
 #if defined(SLINK_EDITOR_TESTS) || defined(SLINK_EDITOR_SCHEDULER_TEST_EPILOGUE)
     unsigned rejected_worker_starts{};
 #endif
@@ -276,18 +277,44 @@ struct EditorWorkScheduler::Impl {
         }
     }
 
+    void CancelPending() {
+        // 不默认构造list临时容器：MSVC会为sentinel分配，低内存析构同样会失败。
+        for (;;) {
+            std::function<void()> cancelled;
+            {
+                std::scoped_lock lock(mutex);
+                if (work.empty()) {
+                    cancellation_owner = {};
+                    return;
+                }
+                cancelled.swap(work.front().action);
+                work.pop_front();
+            }
+            cancelled = {}; // 资源/计数归还与闭包析构重入都不持调度锁。
+        }
+    }
+
     void Stop() {
-        std::list<WorkItem> cancelled;
         std::vector<std::unique_ptr<WorkerSlot>> closing;
+        bool cancel_pending{};
         {
             std::unique_lock lock(mutex);
             stopping = true;
-            work.swap(cancelled);
             latest.clear();
+            // 取消闭包析构重入时不能等待另一个Stop的join，否则其worker可能正等
+            // 当前闭包归还计数。只有首个取消者消费队列，其他Stop只参加退出合流。
+            if (cancellation_owner == std::this_thread::get_id())
+                return;
+            if (cancellation_owner == std::thread::id{} && !work.empty()) {
+                cancellation_owner = std::this_thread::get_id();
+                cancel_pending = true;
+            }
             // worker内Stop只请求停止；外部Stop/析构仍须等待完整join。
             if (worker_owner == this) {
                 lock.unlock();
                 ready.notify_all();
+                if (cancel_pending)
+                    CancelPending();
                 return;
             }
             if (joining) {
@@ -305,8 +332,9 @@ struct EditorWorkScheduler::Impl {
             closing.swap(workers);
         }
         ready.notify_all();
-        cancelled.clear(); // 捕获的快照/端点在锁外释放。
-        closing.clear();   // join时不持锁，错误回调/任务仍可安全返回。
+        if (cancel_pending)
+            CancelPending();
+        closing.clear(); // join时不持锁，错误回调/任务仍可安全返回。
         {
             std::unique_lock lock(mutex);
             ready.wait(lock, [&] {
@@ -430,7 +458,7 @@ void EditorWorkScheduler::CancelLatest(const std::string& key) {
 
 std::size_t EditorWorkScheduler::pending_count() const {
     std::scoped_lock lock(impl_->mutex);
-    return impl_->work.size();
+    return impl_->stopping ? 0 : impl_->work.size();
 }
 
 void EditorWorkScheduler::Stop() {

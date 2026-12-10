@@ -127,6 +127,11 @@ public:
                                    const CancellationToken& cancellation,
                                    bool return_on_notification = false);
 
+    // 背压时只等内部通知或截止时间，不监听可能持续可读的远端socket。与wait_socket
+    // 使用同一唤醒队列：早于本次等待的输入/低水位通知仍保留，取消也能立即退出。
+    [[nodiscard]] bool wait_for_notification(std::chrono::milliseconds timeout,
+                                             const CancellationToken& cancellation);
+
     // SshSession 建连的桥接器；每次 libssh2 返回 EAGAIN 后都在 Reactor 线程重新取 socket。
     [[nodiscard]] SocketWaitCallback
     make_socket_waiter(CancellationToken cancellation,

@@ -1864,6 +1864,25 @@ struct EditorPage::Impl {
                                 : EditorTextEncoding::Utf8;
         if (document->encoding == target)
             return;
+        const auto document_id = document->id;
+        const std::weak_ptr<unsigned char> weak = memory_lifetime;
+        // 模态提示会分发异步打开/关闭消息，回调也可切换或销毁页面。只携带稳定ID
+        // 越过这些边界，返回后重新查找，不能沿用vector内的DocumentState指针。
+        const auto restore_selection = [this, document_id, weak] {
+            if (weak.expired() || active_id != document_id)
+                return;
+            const auto* current = FindDocument(document_id);
+            if (!current)
+                return;
+            SendMessageW(encoding_selector,
+                         CB_SETCURSEL,
+                         current->encoding == EditorTextEncoding::Gb2312
+                             ? 1
+                             : (current->encoding == EditorTextEncoding::Legacy8Bit
+                                    ? static_cast<WPARAM>(-1)
+                                    : 0),
+                         0);
+        };
         SyncActiveContent();
         std::string text = Text(*document);
         if (document->encoding == EditorTextEncoding::Legacy8Bit) {
@@ -1874,7 +1893,7 @@ struct EditorPage::Impl {
                                                    L"文件中含有无效的 GB2312 字节，无法切换编码。",
                                                    L"SLink",
                                                    MB_OK | MB_ICONERROR);
-                    SendMessageW(encoding_selector, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+                    restore_selection();
                     return;
                 }
                 text = std::move(*decoded);
@@ -1889,7 +1908,7 @@ struct EditorPage::Impl {
                     L"文件内容不是有效的 UTF-8，请选择 GB2312 或保持原编码。",
                     L"SLink",
                     MB_OK | MB_ICONERROR);
-                SendMessageW(encoding_selector, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+                restore_selection();
                 return;
             }
         }
@@ -1898,14 +1917,7 @@ struct EditorPage::Impl {
                                            L"文本含有 GB2312 无法表示的字符，切换后无法无损保存。",
                                            L"SLink",
                                            MB_OK | MB_ICONERROR);
-            SendMessageW(encoding_selector,
-                         CB_SETCURSEL,
-                         document->encoding == EditorTextEncoding::Gb2312
-                             ? 1
-                             : (document->encoding == EditorTextEncoding::Legacy8Bit
-                                    ? static_cast<WPARAM>(-1)
-                                    : 0),
-                         0);
+            restore_selection();
             return;
         }
         const bool reload = document->encoding == EditorTextEncoding::Legacy8Bit;
@@ -1916,9 +1928,18 @@ struct EditorPage::Impl {
         document->dirty = true;
         EditorSaveRequest request{
             document->id, document->content, document->encoding, document->eol};
+        const auto callback = encoding_changed;
+        const auto epoch = memory_epoch;
         if (reload)
             LoadActiveDocument();
-        InvokeSafely(encoding_changed, std::move(request));
+        if (weak.expired() || memory_epoch != epoch || active_id != document_id)
+            return;
+        InvokeSafely(callback, std::move(request));
+        if (weak.expired() || memory_epoch != epoch || active_id != document_id)
+            return;
+        document = FindDocument(document_id);
+        if (!document)
+            return;
         if (scintilla_available && !document->content.empty())
             std::string{}.swap(document->content);
         UpdateStatus();

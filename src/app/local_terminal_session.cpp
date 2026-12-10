@@ -1,6 +1,7 @@
 // 本机终端实现：创建 ConPTY 与 cmd.exe 作业对象，并通过独立读写线程连接到
 // TerminalControl，确保关闭会终止完整子进程树。
 #include "app/local_terminal_session.hpp"
+#include "core/perf_trace.hpp"
 #include "terminal/terminal_input_queue.hpp"
 
 #include "ui/terminal_control.hpp"
@@ -142,10 +143,22 @@ struct LocalTerminalSession::Impl {
     UniqueHandle job;
     std::mutex input_mutex;
     std::condition_variable input_changed;
+    struct OutputResumeSignal {
+        std::mutex mutex;
+        std::condition_variable changed;
+
+        void Notify() {
+            // 与reader的predicate检查共用mutex，避免低水位或Stop发生在检查和wait之间。
+            std::scoped_lock lock(mutex);
+            changed.notify_all();
+        }
+    };
+    std::shared_ptr<OutputResumeSignal> output_resume{std::make_shared<OutputResumeSignal>()};
     terminal::TerminalInputQueue input_queue{kMaximumQueuedInput};
     std::jthread reader;
     std::jthread writer;
     std::atomic_bool stopping{};
+    std::atomic_bool io_failed{};
 #ifdef SLINK_LOCAL_TERMINAL_TESTS
     std::function<void()> before_read;
     std::function<void()> before_write;
@@ -153,12 +166,14 @@ struct LocalTerminalSession::Impl {
 #endif
 
     bool QueueInput(const std::string_view input, const bool interrupt = false) {
-        if (input.empty() || stopping.load(std::memory_order_acquire)) {
+        if (input.empty() || stopping.load(std::memory_order_acquire) ||
+            io_failed.load(std::memory_order_acquire)) {
             return false;
         }
         {
             std::scoped_lock lock(input_mutex);
             if (stopping.load(std::memory_order_acquire) ||
+                io_failed.load(std::memory_order_acquire) ||
                 !(interrupt ? input_queue.PushInterrupt() : input_queue.Push(input)))
                 return false;
         }
@@ -181,9 +196,16 @@ struct LocalTerminalSession::Impl {
         // 停止期间只丢弃输出而不停止排空；旧版 Windows 的 ClosePseudoConsole
         // 会等待输出管道可写。必须等它返回后才能取消/回收 reader。
         while (!stop.stop_requested()) {
-            while (!stop.stop_requested() && !stopping.load(std::memory_order_acquire) &&
-                   terminal && terminal->output_backpressured())
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            {
+                std::unique_lock lock(output_resume->mutex);
+                output_resume->changed.wait(lock, [&] {
+                    return stop.stop_requested() || stopping.load(std::memory_order_acquire) ||
+                           io_failed.load(std::memory_order_acquire) || !terminal ||
+                           !terminal->output_backpressured();
+                });
+            }
+            if (stop.stop_requested())
+                break;
             DWORD received = 0;
 #ifdef SLINK_LOCAL_TERMINAL_TESTS
             if (before_read)
@@ -204,11 +226,13 @@ struct LocalTerminalSession::Impl {
             if (received == 0) {
                 break;
             }
-            if (!stopping.load(std::memory_order_acquire) && terminal) {
+            if (!stopping.load(std::memory_order_acquire) &&
+                !io_failed.load(std::memory_order_acquire) && terminal) {
                 terminal->FeedUtf8(std::string_view(buffer.data(), received));
             }
         }
-        if (!stopping.load(std::memory_order_acquire) && terminal) {
+        if (!stopping.load(std::memory_order_acquire) &&
+            !io_failed.load(std::memory_order_acquire) && terminal) {
             terminal->FeedUtf8("\r\n\x1b[36m本机 CMD 已结束。\x1b[0m\r\n");
         }
     }
@@ -220,16 +244,18 @@ struct LocalTerminalSession::Impl {
                 std::unique_lock lock(input_mutex);
                 input_changed.wait(lock, [&] {
                     return stop.stop_requested() || stopping.load(std::memory_order_acquire) ||
-                           !input_queue.empty();
+                           io_failed.load(std::memory_order_acquire) || !input_queue.empty();
                 });
-                if (stop.stop_requested() || stopping.load(std::memory_order_acquire)) {
+                if (stop.stop_requested() || stopping.load(std::memory_order_acquire) ||
+                    io_failed.load(std::memory_order_acquire)) {
                     break;
                 }
                 if (!dispatch.Prepare(input_queue))
                     continue;
             }
             while (!dispatch.empty() && !stop.stop_requested() &&
-                   !stopping.load(std::memory_order_acquire)) {
+                   !stopping.load(std::memory_order_acquire) &&
+                   !io_failed.load(std::memory_order_acquire)) {
                 (void)dispatch.Prepare(input_queue);
                 const auto chunk = dispatch.Next();
                 DWORD written = 0;
@@ -252,6 +278,35 @@ struct LocalTerminalSession::Impl {
                 dispatch.Commit(written);
             }
         }
+    }
+
+    // 工作线程的异常不能终止宿主，也不能从本线程销毁ConPTY或join自己。
+    void FailIo() noexcept {
+        io_failed.store(true, std::memory_order_release);
+        if (job)
+            (void)TerminateJobObject(job.get(), 1);
+        else if (process)
+            (void)TerminateProcess(process.get(), 1);
+        {
+            std::scoped_lock lock(input_mutex);
+            input_queue.Clear();
+        }
+        input_changed.notify_all();
+        output_resume->Notify();
+        OutputDebugStringW(L"SLink: local terminal I/O failed; session stopped safely.\n");
+    }
+
+    void DrainFailedOutput(const std::stop_token stop) noexcept {
+        // 保持无分配排空直到管道关闭；旧ConPTY的ClosePseudoConsole会等待此读端。
+        std::array<char, 4096> buffer{};
+        DWORD received{};
+        while (!stop.stop_requested() &&
+               ReadFile(output_read.get(),
+                        buffer.data(),
+                        static_cast<DWORD>(buffer.size()),
+                        &received,
+                        nullptr) &&
+               received != 0) {}
     }
 
     Status Start() {
@@ -357,23 +412,40 @@ struct LocalTerminalSession::Impl {
         terminal->SetResizeCallback([this](const std::size_t rows, const std::size_t columns) {
             Resize(rows, columns);
         });
+        const std::weak_ptr<OutputResumeSignal> weak_output_resume = output_resume;
+        terminal->SetOutputResumeCallback([weak_output_resume] {
+            if (const auto signal = weak_output_resume.lock())
+                signal->Notify();
+        });
         reader = std::jthread([this](const std::stop_token stop) {
-            ReadOutput(stop);
+            try {
+                ReadOutput(stop);
+            } catch (...) {
+                FailIo();
+                DrainFailedOutput(stop);
+            }
         });
         writer = std::jthread([this](const std::stop_token stop) {
-            WriteInput(stop);
+            try {
+                WriteInput(stop);
+            } catch (...) {
+                FailIo();
+            }
         });
         return Status::ok();
     }
 
     void Stop() noexcept {
+        core::PerfScope total("terminal_disconnect");
         if (stopping.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
         if (terminal) {
             terminal->SetInputCallback({});
             terminal->SetResizeCallback({});
+            terminal->SetOutputResumeCallback({});
         }
+        output_resume->Notify(); // 停止须绕过背压排空ConPTY，不能等待UI处理剩余输出。
         {
             std::scoped_lock lock(input_mutex);
             input_queue.Clear();
@@ -384,16 +456,23 @@ struct LocalTerminalSession::Impl {
         } else if (process) {
             (void)TerminateProcess(process.get(), 0);
         }
-        CancelAndJoinIo(writer);
+        {
+            core::PerfScope timing("terminal_close_cancel");
+            CancelAndJoinIo(writer);
+        }
         input_write.reset();
         // 启动中途失败时可能尚无 reader；此时主动关闭输出端即可避免 ConPTY 等待排空。
         if (!reader.joinable())
             output_read.reset();
         if (pseudo_console) {
+            core::PerfScope timing("terminal_close_native");
             ClosePseudoConsole(pseudo_console);
             pseudo_console = nullptr;
         }
-        CancelAndJoinIo(reader);
+        {
+            core::PerfScope timing("terminal_close_join");
+            CancelAndJoinIo(reader);
+        }
         output_read.reset();
         process.reset();
         job.reset();
@@ -436,6 +515,9 @@ void LocalTerminalSessionTestAccess::AfterWrite(LocalTerminalSession& session,
 }
 bool LocalTerminalSessionTestAccess::Stopping(const LocalTerminalSession& session) {
     return session.impl_->stopping.load(std::memory_order_acquire);
+}
+bool LocalTerminalSessionTestAccess::Failed(const LocalTerminalSession& session) {
+    return session.impl_->io_failed.load(std::memory_order_acquire);
 }
 bool LocalTerminalSessionTestAccess::ReadPipeOpen(const LocalTerminalSession& session) {
     return bool(session.impl_->output_read);

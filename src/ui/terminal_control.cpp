@@ -8,6 +8,7 @@
 #include "terminal/client_command_tracker.hpp"
 #include "terminal/libvterm_adapter.hpp"
 #include "terminal/terminal_input.hpp"
+#include "terminal/terminal_output_queue.hpp"
 #include "ui/retained_ui.hpp"
 #include "ui/win32_ui_internal.hpp"
 
@@ -44,6 +45,7 @@ namespace {
 constexpr wchar_t kTerminalControlClass[] = L"SLink.TerminalControl";
 constexpr UINT kFeedMessage = WM_APP + 0x351;
 constexpr UINT kOsc52ConfirmationMessage = WM_APP + 0x353;
+constexpr UINT kScheduledFeedMessage = WM_APP + 0x354;
 constexpr UINT_PTR kResizeCommitTimerId = 1;
 constexpr UINT_PTR kCompletionTimerId = 2;
 constexpr UINT_PTR kCompletionExpiryTimerId = 3;
@@ -53,14 +55,12 @@ constexpr UINT kFeedContinueMs = USER_TIMER_MINIMUM;
 constexpr UINT kHiddenBufferReuseMs = 2000;
 constexpr UINT kCompletionDelayMs = 150;
 constexpr UINT kResizeCommitDelayMs = 120;
-constexpr std::size_t kMaximumPendingFeedBytes = 2U * 1024U * 1024U;
-constexpr std::size_t kFeedBlockBytes = 32U * 1024U;
-constexpr std::size_t kFeedParseChunkBytes = 1024;
 constexpr std::size_t kFeedSliceBytes = 16U * 1024U;
 constexpr auto kFeedSliceTime = std::chrono::milliseconds(4);
-constexpr std::size_t kMaximumPendingFeedBlocks = 256;
 constexpr std::size_t kMaximumPendingOsc52Requests = 4;
 constexpr std::size_t kMaximumPendingOsc52Bytes = 256U * 1024U;
+// 与SSH/ConPTY普通输入FIFO相同；读取剪贴板和转码前先约束临时存储。
+constexpr std::size_t kMaximumPasteBytes = 1024U * 1024U;
 template <class Character> struct TemporaryTextWiper {
     std::basic_string<Character>& text;
     ~TemporaryTextWiper() {
@@ -261,6 +261,134 @@ bool WriteUtf8Clipboard(HWND owner, std::string_view utf8) {
     return true;
 }
 
+// 每个UI线程共享一个低优先级timer。所有窗口（含拖出的独立窗口）轮转消费，
+// 一轮有16KiB硬字节预算与约4ms软时间片，末片/回调不可抢占。窗口只以弱标记注册。
+class TerminalFeedScheduler final {
+public:
+    static TerminalFeedScheduler& Current() {
+        static thread_local TerminalFeedScheduler scheduler;
+        return scheduler;
+    }
+    bool Register(HWND window, std::weak_ptr<int> lifetime) noexcept {
+        try {
+            entries_.push_back({window, std::move(lifetime), false});
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    bool Request(HWND window) noexcept {
+        const auto found = std::ranges::find(entries_, window, &Entry::window);
+        if (found == entries_.end())
+            return false;
+        found->pending = true;
+        return Arm();
+    }
+    void Complete(HWND window) noexcept {
+        const auto found = std::ranges::find(entries_, window, &Entry::window);
+        if (found != entries_.end())
+            found->pending = false;
+        StopIfIdle();
+    }
+    void Remove(HWND window) noexcept {
+        const auto found = std::ranges::find(entries_, window, &Entry::window);
+        if (found != entries_.end()) {
+            const auto at = static_cast<std::size_t>(found - entries_.begin());
+            if (at < cursor_ && cursor_)
+                --cursor_;
+            entries_.erase(found);
+        }
+        if (entries_.empty()) {
+            // 不为后来打开的终端保留旧窗口注册表容量。
+            std::vector<Entry>{}.swap(entries_);
+            cursor_ = 0;
+        }
+        StopIfIdle();
+    }
+    TerminalFeedSchedulingStatistics Statistics() const noexcept {
+        return {dispatches_, chunks_, maximum_bytes_, entries_.size(), timer_ != 0};
+    }
+
+private:
+    struct Entry {
+        HWND window{};
+        std::weak_ptr<int> lifetime;
+        bool pending{};
+    };
+    std::vector<Entry> entries_;
+    std::size_t cursor_{};
+    UINT_PTR timer_{};
+    ULONGLONG due_{};
+    bool running_{};
+    std::uint64_t dispatches_{}, chunks_{};
+    std::size_t maximum_bytes_{};
+
+    bool Arm() noexcept {
+        if (!timer_) {
+            timer_ = SetTimer(nullptr, 0, kFeedContinueMs, Tick);
+            due_ = GetTickCount64() + kFeedContinueMs;
+        }
+        return timer_ != 0;
+    }
+    void StopIfIdle() noexcept {
+        if (std::ranges::none_of(entries_,
+                                 [](const auto& e) {
+                                     return e.pending;
+                                 }) &&
+            timer_) {
+            KillTimer(nullptr, timer_);
+            timer_ = 0;
+        }
+    }
+    static void CALLBACK Tick(HWND, UINT, UINT_PTR id, DWORD) {
+        Current().Run(id);
+    }
+    void Run(UINT_PTR id) noexcept {
+        // KillTimer不撤销已生成消息；即使系统复用ID，也不能提前运行新一轮。
+        if (!timer_ || timer_ != id || running_ || GetTickCount64() < due_)
+            return;
+        running_ = true;
+        const auto deadline = std::chrono::steady_clock::now() + kFeedSliceTime;
+        const auto limit = entries_.size() * 2;
+        std::size_t bytes{}, visited{};
+        ++dispatches_;
+        while (!entries_.empty() && visited++ < limit &&
+               bytes + terminal::TerminalOutputQueue::kParseBytes <= kFeedSliceBytes &&
+               std::chrono::steady_clock::now() < deadline) {
+            cursor_ %= entries_.size();
+            const auto entry = entries_[cursor_++];
+            if (!entry.pending)
+                continue;
+            if (entry.lifetime.expired()) {
+                Complete(entry.window);
+                continue;
+            }
+            // 消费前摘掉ready；FinishProcessingFeeds按剩余输出重新挂入，不递归派发。
+            const auto current = std::ranges::find(entries_, entry.window, &Entry::window);
+            if (current != entries_.end())
+                current->pending = false;
+            const auto take = [&] {
+                if (entry.lifetime.expired())
+                    return;
+                bytes += static_cast<std::size_t>(
+                    SendMessageW(entry.window, kScheduledFeedMessage, 0, 0));
+                ++chunks_;
+            };
+            take();
+            // 可见窗格可多取一小片，但每次仍回到轮转表，后台ANSI/协议解析不被省略。
+            if (!entry.lifetime.expired() && IsWindowVisible(entry.window) &&
+                bytes + terminal::TerminalOutputQueue::kParseBytes <= kFeedSliceBytes &&
+                std::chrono::steady_clock::now() < deadline)
+                take();
+        }
+        maximum_bytes_ = (std::max)(maximum_bytes_, bytes);
+        running_ = false;
+        if (timer_ == id)
+            due_ = 0; // 只过滤新timer的迟到旧消息，不把固定timer无意降为隔次运行。
+        StopIfIdle();
+    }
+};
+
 } // namespace
 
 // 控件模型和 GDI/DirectWrite 资源只由 ui_thread 修改。Feed 可跨线程调用，但只把字节
@@ -275,18 +403,8 @@ struct TerminalControl::Impl {
 
     // 终端队列同时承载内部 UTF-8 提示和远端传输字节。远端数据在入队时记录
     // 当前会话编码，确保编码切换前已到达的数据仍按旧编码顺序解码。
-    enum class FeedKind {
-        utf8,
-        transport,
-        encoding_switch,
-    };
-
-    struct PendingFeed {
-        FeedKind kind{FeedKind::utf8};
-        terminal::TerminalEncoding encoding{terminal::TerminalEncoding::Utf8};
-        std::string bytes;
-        std::size_t offset{};
-    };
+    using FeedKind = terminal::TerminalOutputQueue::Kind;
+    using PendingFeed = terminal::TerminalOutputQueue::Item;
 
     struct Osc52WaitingControl {
         Impl* owner{};
@@ -325,7 +443,7 @@ struct TerminalControl::Impl {
     bool client_requires_remote_line{};
     std::function<void(std::string)> submitted_command;
     std::function<void(terminal::SubmittedClientCommand)> submitted_command_context;
-    std::uint64_t output_generation{}, model_generation{};
+    std::uint64_t model_generation{};
     unsigned completion_utf8_remaining{};
     InputEnqueueCallback input_callback;
     ResizeCallback resize_callback;
@@ -366,6 +484,7 @@ struct TerminalControl::Impl {
     // 选区端点采用“包含首尾单元格”的模型。单字符选区的两个端点相同，因此需要单独
     // 记录鼠标是否真的发生过拖动，避免把普通单击误画成一个字符的选区。
     bool selection_has_extent{};
+    std::uint64_t selection_history_revision{};
     POINT selection_anchor_pixel{};
     std::optional<TextPoint> selection_start;
     std::optional<TextPoint> selection_end;
@@ -374,21 +493,14 @@ struct TerminalControl::Impl {
     bool last_find_case{};
     bool suppress_find_escape{};
     bool suppress_find_character{};
+    // TranslateMessage可在多次KEYDOWN之后才派发CHAR；不能用一个被覆盖的字符闩锁。
+    std::uint32_t pending_copy_characters{}, pending_paste_characters{};
     bool remote_left_down{};
     std::optional<std::pair<std::size_t, std::size_t>> last_remote_mouse_cell;
     wchar_t pending_high_surrogate{};
-    std::atomic<terminal::TerminalEncoding> transport_encoding{terminal::TerminalEncoding::Utf8};
     terminal::TerminalSessionCodec output_codec;
     terminal::TerminalSessionCodec input_codec;
-    mutable std::mutex feed_mutex;
-    std::uint64_t transport_generation{}; // 与 encoding 一起由 feed_mutex 保护快照。
-    // 队列设有字节上限；超限时记录 overflow 并触发安全重同步，而不是无限增长内存。
-    std::deque<PendingFeed> pending_feeds;
-    std::size_t pending_feed_bytes{};
-    bool pending_feed_overflow{};
-    mutable bool output_backpressure{};
-    bool feed_notification_pending{}; // 由feed_mutex保护；包括正在处理/等待timer的通知。
-    bool shutting_down{};
+    terminal::TerminalOutputQueue output;
 
     Impl() {
         model.set_event_callback([this](const terminal::TerminalEvent& event) {
@@ -419,8 +531,7 @@ struct TerminalControl::Impl {
     }
 
     bool HasPendingFeeds() const noexcept {
-        std::scoped_lock lock(feed_mutex);
-        return !pending_feeds.empty() || pending_feed_overflow;
+        return output.pending();
     }
 
     bool CompletionAllowed() const noexcept {
@@ -798,24 +909,17 @@ struct TerminalControl::Impl {
 
     void FinishProcessingFeeds() noexcept {
         processing_feeds = false;
-        bool more_feeds{};
-        {
-            std::scoped_lock lock(feed_mutex);
-            more_feeds = !pending_feeds.empty() || pending_feed_overflow;
-            feed_notification_pending = more_feeds;
-        }
-        // 只把第一包作为posted消息唤醒。持续刷屏的续处理降为timer优先级，让Windows
-        // 先处理键鼠、其他页面及WM_PAINT；不能无限续投普通消息占满整个应用的UI线程。
+        const bool more_feeds = output.Finish();
         if (more_feeds && hwnd) {
-            feed_timer_armed = SetTimer(hwnd, kFeedContinueTimerId, kFeedContinueMs, nullptr) != 0;
-            if (!feed_timer_armed && !PostMessageW(hwnd, kFeedMessage, 0, 0)) {
-                std::scoped_lock lock(feed_mutex);
-                pending_feeds.clear();
-                pending_feed_bytes = 0;
-                pending_feed_overflow = true;
-                feed_notification_pending = false;
+            if (!TerminalFeedScheduler::Current().Request(hwnd)) {
+                // 注册/timer资源不足时仍保留原来的有界timer兜底，不阻止新终端创建。
+                feed_timer_armed =
+                    SetTimer(hwnd, kFeedContinueTimerId, kFeedContinueMs, nullptr) != 0;
+                if (!feed_timer_armed && !PostMessageW(hwnd, kFeedMessage, 0, 0))
+                    output.NotificationFailed();
             }
         } else {
+            TerminalFeedScheduler::Current().Complete(hwnd);
             feed_overflow_reported = false;
         }
         ScheduleOsc52Confirmation();
@@ -823,32 +927,13 @@ struct TerminalControl::Impl {
 
     // 队列层只负责有界取片和原子记账，不调用解析器、绘制或任何外部回调。
     bool TakePendingFeed(PendingFeed& item, bool& overflow) {
-        std::scoped_lock lock(feed_mutex);
-        feed_notification_pending = true;
-        const bool has_item = !pending_feeds.empty();
-        if (has_item) {
-            auto& front = pending_feeds.front();
-            const auto available = front.bytes.size() - front.offset;
-            const auto count = (std::min)(available, kFeedParseChunkBytes);
-            if (count == available) {
-                item = std::move(front);
-                pending_feeds.pop_front();
-            } else {
-                item.kind = front.kind;
-                item.encoding = front.encoding;
-                item.bytes.assign(front.bytes.data() + front.offset, count);
-                front.offset += count;
-            }
-            pending_feed_bytes -= count;
-        }
-        // 取片成功后再消费标记；分配异常仍可在重试时恢复解析边界。
-        overflow = std::exchange(pending_feed_overflow, false);
-        return has_item;
+        return output.Take(item, overflow);
     }
 
-    void ProcessPendingFeeds() {
+    std::size_t ProcessPendingFeeds(bool scheduled = false) {
+        core::PerfScope timing("terminal_ui_output_slice");
         if (processing_feeds)
-            return;
+            return 0;
         if (feed_timer_armed) {
             KillTimer(hwnd, kFeedContinueTimerId);
             feed_timer_armed = false;
@@ -867,7 +952,9 @@ struct TerminalControl::Impl {
         std::size_t consumed{};
         unsigned items{};
         bool processed{};
-        while (items < 32 && consumed < kFeedSliceBytes) {
+        const auto byte_budget =
+            scheduled ? terminal::TerminalOutputQueue::kParseBytes : kFeedSliceBytes;
+        while (items < 32 && consumed < byte_budget) {
             PendingFeed item;
             bool overflow{};
             const bool has_item = TakePendingFeed(item, overflow);
@@ -885,13 +972,13 @@ struct TerminalControl::Impl {
                 // 不清屏/不清历史；同一轮洪泛只提示一次，避免提示本身再次刷屏。
                 FeedUtf8OnUiThread("\x18");
                 if (scope.lifetime.expired())
-                    return;
+                    return consumed;
                 if (!feed_overflow_reported) {
                     feed_overflow_reported = true;
                     FeedUtf8OnUiThread("\r\n[SLink：终端输出过快，"
                                        "已丢弃最早的待绘制数据以限制内存占用。]\r\n");
                     if (scope.lifetime.expired())
-                        return;
+                        return consumed;
                 }
             }
             if (!has_item)
@@ -908,7 +995,7 @@ struct TerminalControl::Impl {
                 if (callback)
                     callback();
                 if (scope.lifetime.expired())
-                    return;
+                    return consumed;
             } else {
                 const auto bytes = std::string_view(item.bytes).substr(item.offset);
                 if (item.kind == FeedKind::utf8) {
@@ -921,7 +1008,7 @@ struct TerminalControl::Impl {
                 }
             }
             if (scope.lifetime.expired())
-                return;
+                return consumed;
             if (std::chrono::steady_clock::now() >= deadline)
                 break;
         }
@@ -930,49 +1017,24 @@ struct TerminalControl::Impl {
             command_tracker.revision() != tracker_before && command_tracker.queryable())
             ScheduleCompletion();
         // 已累加真实damage，交给Windows合并WM_PAINT；不再每片强制UpdateWindow。
+        return consumed;
     }
 
     void QueueEncodingSwitch(const terminal::TerminalEncoding encoding) {
         if (!hwnd) {
-            std::scoped_lock lock(feed_mutex);
-            if (transport_encoding.exchange(encoding, std::memory_order_acq_rel) != encoding)
-                ++transport_generation;
+            (void)output.ChangeEncoding(encoding, false);
             return;
         }
         const bool on_ui_thread = GetCurrentThreadId() == ui_thread;
-        bool notification_needed{};
-        {
-            std::scoped_lock lock(feed_mutex);
-            if (shutting_down || !hwnd) {
-                return;
-            }
-            const terminal::TerminalEncoding previous =
-                transport_encoding.exchange(encoding, std::memory_order_acq_rel);
-            if (previous == encoding) {
-                return;
-            }
-            ++transport_generation;
-            notification_needed = !feed_notification_pending;
-            while (pending_feeds.size() >= kMaximumPendingFeedBlocks) {
-                pending_feed_bytes -=
-                    pending_feeds.front().bytes.size() - pending_feeds.front().offset;
-                pending_feeds.pop_front();
-                pending_feed_overflow = true;
-            }
-            pending_feeds.push_back({FeedKind::encoding_switch, encoding, {}});
-            feed_notification_pending = true;
-        }
+        const auto admission = output.ChangeEncoding(encoding);
+        if (!admission.accepted)
+            return;
         if (on_ui_thread) {
             ProcessPendingFeeds();
             return;
         }
-        if (notification_needed && !PostMessageW(hwnd, kFeedMessage, 0, 0)) {
-            std::scoped_lock lock(feed_mutex);
-            pending_feeds.clear();
-            pending_feed_bytes = 0;
-            pending_feed_overflow = true;
-            feed_notification_pending = false;
-        }
+        if (admission.notify && !PostMessageW(hwnd, kFeedMessage, 0, 0))
+            output.NotificationFailed();
     }
 
     void QueueFeed(const FeedKind kind, const std::string_view bytes) {
@@ -980,59 +1042,24 @@ struct TerminalControl::Impl {
             return;
         }
         const bool on_ui_thread = GetCurrentThreadId() == ui_thread;
-        bool notification_needed{};
-        {
-            std::scoped_lock lock(feed_mutex);
-            if (shutting_down || !hwnd) {
-                return;
-            }
-            notification_needed = !feed_notification_pending;
-            ++output_generation; // 本地状态行同样会使旧候选失效；未解码字节也计入。
-            auto remaining = bytes;
-            if (remaining.size() > kMaximumPendingFeedBytes) {
-                pending_feeds.clear();
-                pending_feed_bytes = 0;
-                remaining.remove_prefix(remaining.size() - kMaximumPendingFeedBytes);
-                pending_feed_overflow = true;
-            }
-            const auto encoding = transport_encoding.load(std::memory_order_acquire);
-            while (!remaining.empty()) {
-                const bool merge = !pending_feeds.empty() && pending_feeds.back().kind == kind &&
-                                   pending_feeds.back().encoding == encoding &&
-                                   pending_feeds.back().bytes.size() < kFeedBlockBytes;
-                const auto count = (std::min)(
-                    remaining.size(),
-                    merge ? kFeedBlockBytes - pending_feeds.back().bytes.size() : kFeedBlockBytes);
-                // 数据和零长度的编码事件均有数量上限，不能用微小包绕过字节预算。
-                while (!pending_feeds.empty() &&
-                       (pending_feed_bytes + count > kMaximumPendingFeedBytes ||
-                        (!merge && pending_feeds.size() >= kMaximumPendingFeedBlocks))) {
-                    pending_feed_bytes -=
-                        pending_feeds.front().bytes.size() - pending_feeds.front().offset;
-                    pending_feeds.pop_front();
-                    pending_feed_overflow = true;
-                }
-                if (merge && !pending_feeds.empty())
-                    pending_feeds.back().bytes.append(remaining.data(), count);
-                else
-                    pending_feeds.push_back(
-                        {kind, encoding, std::string(remaining.substr(0, count))});
-                pending_feed_bytes += count;
-                remaining.remove_prefix(count);
-            }
-            feed_notification_pending = true;
+        terminal::TerminalOutputQueue::Admission admission;
+        try {
+            admission = output.Push(kind, bytes);
+        } catch (...) {
+            // Push已在自己的临界区撤销半次入队并标记重同步。这里只补UI通知；
+            // 不能再清队列，否则会擦掉锁释放后其它生产者成功入队的新输出。
+            if (!PostMessageW(hwnd, kFeedMessage, 0, 0))
+                output.NotificationFailed();
+            throw;
         }
+        if (!admission.accepted)
+            return;
         if (on_ui_thread) {
             ProcessPendingFeeds();
             return;
         }
-        if (notification_needed && !PostMessageW(hwnd, kFeedMessage, 0, 0)) {
-            std::scoped_lock lock(feed_mutex);
-            pending_feeds.clear();
-            pending_feed_bytes = 0;
-            pending_feed_overflow = true;
-            feed_notification_pending = false;
-        }
+        if (admission.notify && !PostMessageW(hwnd, kFeedMessage, 0, 0))
+            output.NotificationFailed();
     }
 
     void ApplyTheme() {
@@ -1143,7 +1170,15 @@ struct TerminalControl::Impl {
             return 0;
         case WM_CREATE:
             self->RecreateFont();
+            (void)TerminalFeedScheduler::Current().Register(window, self->window_lifetime);
             return 0;
+        case kScheduledFeedMessage:
+            try {
+                return static_cast<LRESULT>(self->ProcessPendingFeeds(true));
+            } catch (...) {
+                OutputDebugStringW(L"SLink: terminal output slice will be retried.\n");
+                return 0;
+            }
         case WM_SIZE:
             if (!self->host_move_depth) {
                 const std::weak_ptr<int> lifetime = self->window_lifetime;
@@ -1156,7 +1191,11 @@ struct TerminalControl::Impl {
             if (wparam == kFeedContinueTimerId) {
                 // KillTimer后可能仍有旧消息；空闲时不重新启动计时器。
                 if (self->feed_timer_armed)
-                    self->ProcessPendingFeeds();
+                    try {
+                        self->ProcessPendingFeeds(true);
+                    } catch (...) {
+                        OutputDebugStringW(L"SLink: fallback output slice will be retried.\n");
+                    }
                 return 0;
             }
             if (wparam == kHiddenBufferTimerId) {
@@ -1288,6 +1327,7 @@ struct TerminalControl::Impl {
             self->selection_start =
                 self->PointFromMouse(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
             self->selection_end = self->selection_start;
+            self->selection_history_revision = self->State().scrollback_head_revision();
             InvalidateRect(window, nullptr, FALSE);
             return 0;
         case WM_MOUSEMOVE:
@@ -1345,11 +1385,16 @@ struct TerminalControl::Impl {
             return TRUE;
         case kFeedMessage: {
             // UI直接Feed可能已消费第一包并安排续处理；忽略那条迟到的初始唤醒。
-            if (!self->feed_timer_armed)
-                self->ProcessPendingFeeds();
+            if (!self->feed_timer_armed && !TerminalFeedScheduler::Current().Request(window))
+                try {
+                    self->ProcessPendingFeeds(true);
+                } catch (...) {
+                    OutputDebugStringW(L"SLink: output wake will be retried.\n");
+                }
             return 0;
         }
         case WM_NCDESTROY:
+            TerminalFeedScheduler::Current().Remove(window);
             self->window_lifetime.reset();
             std::vector<terminal::TerminalEvent>{}.swap(self->pending_osc52);
             self->pending_osc52_bytes = 0;
@@ -1366,13 +1411,7 @@ struct TerminalControl::Impl {
             self->host_move_depth = 0;
             self->host_move_restore_focus = false;
             self->host_move_dpi_pending = false;
-            {
-                std::scoped_lock lock(self->feed_mutex);
-                self->shutting_down = true;
-                self->pending_feeds.clear();
-                self->pending_feed_bytes = 0;
-                self->feed_notification_pending = false;
-            }
+            self->output.Shutdown();
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             self->hwnd = nullptr;
             break;
@@ -1469,7 +1508,8 @@ struct TerminalControl::Impl {
     }
 
     bool IsSelected(std::size_t line, std::size_t column) const {
-        if (!selection_has_extent || !selection_start || !selection_end) {
+        if (!selection_has_extent || !selection_start || !selection_end ||
+            selection_history_revision != State().scrollback_head_revision()) {
             return false;
         }
         TextPoint begin = *selection_start;
@@ -1989,7 +2029,15 @@ struct TerminalControl::Impl {
             const auto newline = bytes.find('\n');
             const auto count = newline == std::string_view::npos ? bytes.size() : newline + 1;
             const auto piece = bytes.substr(0, count);
+            const auto history_revision = State().scrollback_head_revision();
             model.feed(piece);
+            if (history_revision != State().scrollback_head_revision()) {
+                selection_start.reset();
+                selection_end.reset();
+                selection_has_extent = selecting = false;
+                if (GetCapture() == hwnd)
+                    ReleaseCapture();
+            }
             ++model_generation;
             if (remote_source && piece.ends_with('\n'))
                 client_requires_remote_line = false;
@@ -2183,7 +2231,7 @@ struct TerminalControl::Impl {
     }
 
     bool EmitTextInput(const std::wstring_view text, const bool reveal_current_line = true) {
-        input_codec.SetEncoding(transport_encoding.load(std::memory_order_acquire));
+        input_codec.SetEncoding(output.encoding());
         auto encoded = input_codec.EncodeText(text);
         if (!encoded) {
             ::SLink::ui::ShowMessageDialog(GetAncestor(hwnd, GA_ROOT),
@@ -2311,10 +2359,14 @@ struct TerminalControl::Impl {
             return true;
         }
         if ((control && shift && key == 'C') || (control && key == VK_INSERT)) {
+            if (key == 'C')
+                ++pending_copy_characters;
             CopySelectionToClipboard();
             return true;
         }
         if ((control && shift && key == 'V') || (shift && key == VK_INSERT)) {
+            if (key == 'V')
+                ++pending_paste_characters;
             PasteFromClipboard();
             return true;
         }
@@ -2394,6 +2446,14 @@ struct TerminalControl::Impl {
     }
 
     void OnCharacter(wchar_t character) {
+        if (character == 3 && pending_copy_characters) {
+            --pending_copy_characters;
+            return;
+        }
+        if (character == 22 && pending_paste_characters) {
+            --pending_paste_characters;
+            return;
+        }
         if (character == 6 && std::exchange(suppress_find_character, false))
             return;
         const bool control_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -2738,6 +2798,7 @@ struct TerminalControl::Impl {
         selection_start = chosen->first;
         selection_end = chosen->last;
         selection_has_extent = true;
+        selection_history_revision = State().scrollback_head_revision();
         const auto history = HistorySize();
         view_offset = chosen->first.line < history ? history - chosen->first.line : 0;
         find_bar.Status(L"已定位");
@@ -2746,7 +2807,8 @@ struct TerminalControl::Impl {
     }
 
     std::wstring SelectedText() const {
-        if (!selection_has_extent || !selection_start || !selection_end) {
+        if (!selection_has_extent || !selection_start || !selection_end ||
+            selection_history_revision != State().scrollback_head_revision()) {
             return {};
         }
         TextPoint begin = *selection_start;
@@ -2754,6 +2816,10 @@ struct TerminalControl::Impl {
         if (end.line < begin.line || (end.line == begin.line && end.column < begin.column)) {
             std::swap(begin, end);
         }
+        const auto total_lines = HistorySize() + model.screen().size();
+        if (begin.line >= total_lines)
+            return {};
+        end.line = (std::min)(end.line, total_lines - 1);
         std::wstring result;
         for (std::size_t line_index = begin.line; line_index <= end.line; ++line_index) {
             const terminal::TerminalLine* line = LineAt(line_index);
@@ -2761,11 +2827,12 @@ struct TerminalControl::Impl {
                 continue;
             }
             const std::size_t first = line_index == begin.line ? begin.column : 0;
-            const std::size_t last =
-                std::min(line->cells.size() - 1,
-                         line_index == end.line ? end.column : line->cells.size() - 1);
+            // 空历史行会压缩成0个单元格。用互斥上界，不能size()-1下溢后访问cells[0]。
+            const std::size_t last = line_index == end.line && end.column < line->cells.size()
+                                         ? end.column + 1
+                                         : line->cells.size();
             std::wstring line_text;
-            for (std::size_t column = first; column <= last; ++column) {
+            for (std::size_t column = first; column < last; ++column) {
                 if (line->cells[column].width == 0) {
                     continue;
                 }
@@ -2784,61 +2851,112 @@ struct TerminalControl::Impl {
         return result;
     }
 
-    void CopySelectionToClipboard() {
-        const std::wstring text = SelectedText();
-        if (text.empty() || !OpenClipboard(hwnd)) {
-            return;
-        }
-        EmptyClipboard();
-        const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
-        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if (memory) {
-            if (void* destination = GlobalLock(memory)) {
-                memcpy(destination, text.c_str(), bytes);
-                GlobalUnlock(memory);
-                if (!SetClipboardData(CF_UNICODETEXT, memory)) {
-                    GlobalFree(memory);
-                }
-            } else {
-                GlobalFree(memory);
+    void CopySelectionToClipboard() noexcept {
+        try {
+            const std::wstring text = SelectedText();
+            if (text.empty() || text.size() > (SIZE_MAX / sizeof(wchar_t)) - 1) {
+                return;
             }
+            const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
+            HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (!memory)
+                return;
+            void* destination = GlobalLock(memory);
+            if (!destination) {
+                GlobalFree(memory);
+                return;
+            }
+            memcpy(destination, text.c_str(), bytes);
+            GlobalUnlock(memory);
+            // 准备成功后才清空旧剪贴板；失败不泄漏句柄，也不让异常越过Win32窗口过程。
+            if (!OpenClipboard(hwnd)) {
+                GlobalFree(memory);
+                return;
+            }
+            if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, memory))
+                GlobalFree(memory);
+            CloseClipboard();
+        } catch (...) {
+            OutputDebugStringW(L"SLink: terminal copy could not allocate selection text.\n");
         }
-        CloseClipboard();
     }
 
-    void PasteFromClipboard() {
-        if (!OpenClipboard(hwnd)) {
-            return;
-        }
-        std::wstring normalized;
-        HANDLE data = GetClipboardData(CF_UNICODETEXT);
-        if (data) {
-            const auto* text = static_cast<const wchar_t*>(GlobalLock(data));
-            if (text) {
-                normalized = terminal::NormalizePasteLineEndings(text);
-                GlobalUnlock(data);
+    void PasteFromClipboard() noexcept {
+        try {
+            std::wstring source;
+            TemporaryTextWiper wipe_source{source};
+            {
+                if (!OpenClipboard(hwnd))
+                    return;
+                struct ClipboardScope {
+                    ~ClipboardScope() {
+                        CloseClipboard();
+                    }
+                } clipboard;
+                const auto data = GetClipboardData(CF_UNICODETEXT);
+                if (!data)
+                    return;
+                const auto bytes = GlobalSize(data);
+                if (bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t))
+                    return;
+                const auto* text = static_cast<const wchar_t*>(GlobalLock(data));
+                if (!text)
+                    return;
+                struct TextScope {
+                    HANDLE data;
+                    ~TextScope() {
+                        GlobalUnlock(data);
+                    }
+                } lock{data};
+                const auto units = (std::min)(bytes / sizeof(wchar_t), kMaximumPasteBytes + 1);
+                const auto* end = std::char_traits<wchar_t>::find(text, units, L'\0');
+                if (!end || static_cast<std::size_t>(end - text) > kMaximumPasteBytes) {
+                    OutputDebugStringW(
+                        L"SLink: terminal paste exceeds the input limit or is unterminated.\n");
+                    return;
+                }
+                source.assign(text, end);
             }
+            // 不在规范化/转码或用户输入回调期间持有全局剪贴板与句柄锁。
+            auto normalized = terminal::NormalizePasteLineEndings(source);
+            TemporaryTextWiper wipe_normalized{normalized};
+            if (normalized.empty())
+                return;
+            const auto encoding = output.encoding();
+            const auto overhead = BracketedPaste() ? std::size_t{12} : std::size_t{};
+            const auto encoded_size =
+                WideCharToMultiByte(encoding == terminal::TerminalEncoding::Utf8 ? CP_UTF8 : 54936,
+                                    WC_ERR_INVALID_CHARS,
+                                    normalized.data(),
+                                    static_cast<int>(normalized.size()),
+                                    nullptr,
+                                    0,
+                                    nullptr,
+                                    nullptr);
+            if (encoded_size > 0 &&
+                static_cast<std::size_t>(encoded_size) > kMaximumPasteBytes - overhead) {
+                OutputDebugStringW(L"SLink: encoded terminal paste exceeds the input limit.\n");
+                return;
+            }
+            input_codec.SetEncoding(encoding);
+            auto encoded = input_codec.EncodeText(normalized);
+            if (!encoded) {
+                ::SLink::ui::ShowMessageDialog(GetAncestor(hwnd, GA_ROOT),
+                                               encoded.status().message().c_str(),
+                                               L"终端字符集",
+                                               MB_OK | MB_ICONWARNING);
+                return;
+            }
+            auto& payload = encoded.value();
+            TemporaryTextWiper wipe_payload{payload};
+            if (overhead) {
+                payload.insert(0, "\x1b[200~");
+                payload.append("\x1b[201~");
+            }
+            EmitUserBytes(payload, true, normalized);
+        } catch (...) {
+            OutputDebugStringW(L"SLink: terminal paste was rejected after allocation failure.\n");
         }
-        CloseClipboard();
-        if (normalized.empty()) {
-            return;
-        }
-
-        input_codec.SetEncoding(transport_encoding.load(std::memory_order_acquire));
-        auto encoded = input_codec.EncodeText(normalized);
-        if (!encoded) {
-            ::SLink::ui::ShowMessageDialog(GetAncestor(hwnd, GA_ROOT),
-                                           encoded.status().message().c_str(),
-                                           L"终端字符集",
-                                           MB_OK | MB_ICONWARNING);
-            return;
-        }
-        std::string payload = std::move(encoded).value();
-        if (BracketedPaste()) {
-            payload.insert(0, "\x1b[200~");
-            payload.append("\x1b[201~");
-        }
-        EmitUserBytes(payload, true, normalized);
     }
 
     static void FinishOsc52Confirmation(Impl* current,
@@ -3076,6 +3194,24 @@ bool TerminalControl::has_back_buffer() const noexcept {
     return impl_->buffer_bitmap != nullptr;
 }
 
+TerminalMemoryStatistics TerminalControl::memory_statistics() const {
+    TerminalMemoryStatistics result;
+    for (const auto& line : impl_->model.screen())
+        result.screen_cell_bytes += line.cells.storage_bytes();
+    result.scrollback_bytes = scrollback_bytes();
+    if (impl_->buffer_bitmap)
+        result.back_buffer_bytes = static_cast<std::size_t>(impl_->buffer_width) *
+                                   static_cast<std::size_t>(impl_->buffer_height) * 4;
+    const auto pending = impl_->output.statistics();
+    result.pending_feed_bytes = pending.bytes;
+    result.pending_feed_capacity_bytes = pending.capacity_bytes;
+    return result;
+}
+
+TerminalFeedSchedulingStatistics TerminalControl::feed_scheduling_statistics() {
+    return TerminalFeedScheduler::Current().Statistics();
+}
+
 void TerminalControl::FeedTransportBytes(const std::string_view bytes) {
     impl_->QueueFeed(Impl::FeedKind::transport, bytes);
 }
@@ -3085,18 +3221,16 @@ void TerminalControl::FeedUtf8(const std::string_view bytes) {
 }
 
 TerminalFeedStatistics TerminalControl::pending_feed_statistics() const {
-    std::scoped_lock lock(impl_->feed_mutex);
-    return {impl_->pending_feed_bytes, impl_->pending_feeds.size()};
+    const auto statistics = impl_->output.statistics();
+    return {statistics.bytes, statistics.blocks};
 }
 
 bool TerminalControl::output_backpressured() const {
-    std::scoped_lock lock(impl_->feed_mutex);
-    // 高低水位留出足够余量，容纳已经提交的两条SSH读请求/一条ConPTY读请求。
-    if (impl_->pending_feed_bytes >= 512U * 1024U)
-        impl_->output_backpressure = true;
-    else if (impl_->pending_feed_bytes <= 128U * 1024U || impl_->shutting_down)
-        impl_->output_backpressure = false;
-    return impl_->output_backpressure;
+    return impl_->output.backpressured();
+}
+
+void TerminalControl::SetOutputResumeCallback(std::function<void()> callback) {
+    impl_->output.SetResumeCallback(std::move(callback));
 }
 
 void TerminalControl::SetTransportEncoding(const terminal::TerminalEncoding encoding) {
@@ -3108,12 +3242,12 @@ void TerminalControl::SetTransportEncodingCallback(std::function<void()> callbac
 }
 
 terminal::TerminalEncoding TerminalControl::transport_encoding() const noexcept {
-    return impl_->transport_encoding.load(std::memory_order_acquire);
+    return impl_->output.encoding();
 }
 
 TerminalTransportSnapshot TerminalControl::transport_snapshot() const {
-    std::scoped_lock lock(impl_->feed_mutex);
-    return {impl_->transport_encoding.load(std::memory_order_acquire), impl_->transport_generation};
+    const auto snapshot = impl_->output.snapshot();
+    return {snapshot.encoding, snapshot.transport_generation};
 }
 
 void TerminalControl::SetInputCallback(InputCallback callback) {
@@ -3231,8 +3365,8 @@ std::optional<TerminalCompletionSnapshot> TerminalControl::CaptureClientCompleti
     if (!prefix || prefix->empty())
         return std::nullopt;
     TemporaryTextWiper wipe{*prefix};
-    std::scoped_lock lock(impl_->feed_mutex);
-    if (!impl_->pending_feeds.empty() || impl_->pending_feed_overflow) {
+    const auto output = impl_->output.snapshot();
+    if (output.pending) {
         SecureZeroMemory(prefix->data(), prefix->size() * sizeof(wchar_t));
         return std::nullopt;
     }
@@ -3240,11 +3374,10 @@ std::optional<TerminalCompletionSnapshot> TerminalControl::CaptureClientCompleti
     result.prefix = *prefix;
     SecureZeroMemory(prefix->data(), prefix->size() * sizeof(wchar_t));
     result.input_revision = impl_->completion_revision;
-    result.output_generation = impl_->output_generation;
+    result.output_generation = output.output_generation;
     result.model_generation = impl_->model_generation;
     result.tracker_revision = impl_->command_tracker.revision();
-    result.transport = {impl_->transport_encoding.load(std::memory_order_acquire),
-                        impl_->transport_generation};
+    result.transport = {output.encoding, output.transport_generation};
     result.cursor = impl_->model.cursor();
     result.directory = impl_->command_tracker.working_directory();
     result.rows = impl_->RowCount();
@@ -3281,11 +3414,13 @@ bool TerminalControl::TryAcceptClientCompletion(
             return false;
         TemporaryTextWiper wipe{encoded.value()};
         try {
-            std::scoped_lock lock(impl_->feed_mutex);
-            if (impl_->pending_feeds.empty() && !impl_->pending_feed_overflow &&
-                impl_->output_generation == expected.output_generation &&
-                impl_->transport_generation == expected.transport.generation)
-                accepted = enqueue(encoded.value()); // 仅普通FIFO入队，不调用UI/网络。
+            accepted = impl_->output.TryEnqueueInput({expected.transport.encoding,
+                                                      expected.transport.generation,
+                                                      expected.output_generation,
+                                                      false},
+                                                     [&] {
+                                                         return enqueue(encoded.value());
+                                                     });
         } catch (...) {
             accepted = false;
         }

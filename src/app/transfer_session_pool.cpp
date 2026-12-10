@@ -23,6 +23,11 @@ struct ConnectionSlot final {
     std::shared_ptr<transfer::IFileEndpoint> endpoint;
     bool leased{};
     bool close_on_release{};
+    bool keepalive_pending{};
+    bool keepalive_cancelled_while_leased{};
+    std::uint64_t keepalive_generation{};
+    ssh::ReactorTaskHandle keepalive_task;
+    std::chrono::steady_clock::time_point keepalive_deadline{};
     std::chrono::steady_clock::time_point idle_since{};
     std::chrono::steady_clock::time_point last_keepalive{};
 };
@@ -155,6 +160,119 @@ struct TransferSessionPool::State final
         maintenance_running = true;
     }
 
+    static void finish_keepalive(const std::weak_ptr<State>& weak,
+                                 const std::weak_ptr<ConnectionSlot>& weak_slot,
+                                 std::uint64_t generation,
+                                 Status status) noexcept {
+        const auto state = weak.lock();
+        const auto slot = weak_slot.lock();
+        if (!state || !slot)
+            return;
+        {
+            std::scoped_lock lock(state->mutex);
+            if (!slot->keepalive_pending || slot->keepalive_generation != generation)
+                return;
+            slot->keepalive_pending = false;
+            slot->keepalive_task = {};
+            // 业务I/O占用Reactor时，保活可能仅因排队超过预算而被取消，不能据此淘汰忙连接。
+            const bool queued_behind_active_io =
+                status.code() == ErrorCode::cancelled && slot->keepalive_cancelled_while_leased;
+            slot->close_on_release |= !status && !queued_behind_active_io;
+        }
+        // 回执可能在Reactor线程，绝不在这里销毁最后一份端点/等待其线程。
+        state->changed.notify_all();
+    }
+
+    void maintenance_pass(std::unique_lock<std::mutex>& lock,
+                          std::chrono::steady_clock::time_point now) {
+        std::vector<std::shared_ptr<transfer::IFileEndpoint>> close;
+        std::vector<
+            std::pair<std::shared_ptr<ConnectionSlot>, std::shared_ptr<transfer::IFileEndpoint>>>
+            keepalive;
+        for (auto pool = servers.begin(); pool != servers.end();) {
+            auto& slots = pool->second.slots;
+            std::erase_if(slots, [&close, &keepalive, now](const auto& slot) {
+                if (!slot->endpoint)
+                    return true;
+                if (slot->keepalive_pending && now >= slot->keepalive_deadline) {
+                    slot->keepalive_cancelled_while_leased |= slot->leased;
+                    if (!slot->leased && !slot->keepalive_cancelled_while_leased)
+                        slot->close_on_release = true;
+                    slot->keepalive_task.cancel();
+                }
+                if (!slot->leased && !slot->keepalive_pending &&
+                    (slot->close_on_release ||
+                     (slot->idle_since != std::chrono::steady_clock::time_point{} &&
+                      now - slot->idle_since >= 120s))) {
+                    close.push_back(std::move(slot->endpoint));
+                    return true;
+                }
+                if (!slot->keepalive_pending && !slot->close_on_release &&
+                    (slot->last_keepalive == std::chrono::steady_clock::time_point{} ||
+                     now - slot->last_keepalive >= 60s)) {
+                    keepalive.emplace_back(slot, slot->endpoint);
+                    slot->keepalive_pending = true;
+                    slot->keepalive_cancelled_while_leased = false;
+                    ++slot->keepalive_generation;
+                    slot->keepalive_deadline = now + 15s;
+                    slot->last_keepalive = now;
+                }
+                return false;
+            });
+            if (slots.empty() && !pool->second.connecting && pool->second.waiters == 0) {
+                pool = servers.erase(pool);
+            } else {
+                ++pool;
+            }
+        }
+        if (!close.empty() || !keepalive.empty()) {
+            lock.unlock();
+            close.clear();
+            for (const auto& [slot, endpoint] : keepalive) {
+                const auto dedicated = dynamic_cast<IDedicatedFileEndpoint*>(endpoint.get());
+                std::uint64_t generation{};
+                {
+                    std::scoped_lock guard(mutex);
+                    generation = slot->keepalive_generation;
+                }
+                const auto finish = [weak = weak_from_this(),
+                                     weak_slot = std::weak_ptr<ConnectionSlot>(slot),
+                                     generation](Status status) {
+                    finish_keepalive(weak, weak_slot, generation, std::move(status));
+                };
+                if (!dedicated) {
+                    finish(Status::ok());
+                    continue;
+                }
+                try {
+                    auto pending = dedicated->BeginKeepalive(finish);
+                    if (!pending) {
+                        finish(pending.status());
+                        continue;
+                    }
+                    bool cancel{};
+                    {
+                        std::scoped_lock guard(mutex);
+                        if (slot->keepalive_pending && slot->keepalive_generation == generation) {
+                            slot->keepalive_task = pending.value();
+                            cancel = stopping || slot->close_on_release;
+                        }
+                    }
+                    if (cancel)
+                        pending.value().cancel();
+                } catch (...) {
+                    finish(Status{ErrorCode::io_error, L"无法启动传输连接保活。"});
+                }
+            }
+            lock.lock();
+        }
+        // keepalive 也持有端点；它可能是最后一份引用，必须在锁外释放。
+        lock.unlock();
+        keepalive.clear();
+        close.clear();
+        lock.lock();
+    }
+
     void maintenance_loop() noexcept {
         std::unique_lock lock(mutex);
         for (;;) {
@@ -163,63 +281,7 @@ struct TransferSessionPool::State final
             });
             if (stopping)
                 break;
-            const auto now = std::chrono::steady_clock::now();
-            std::vector<std::shared_ptr<transfer::IFileEndpoint>> close;
-            std::vector<std::pair<std::shared_ptr<ConnectionSlot>,
-                                  std::shared_ptr<transfer::IFileEndpoint>>>
-                keepalive;
-            for (auto pool = servers.begin(); pool != servers.end();) {
-                auto& slots = pool->second.slots;
-                std::erase_if(slots, [&close, &keepalive, now](const auto& slot) {
-                    if (!slot->endpoint)
-                        return true;
-                    if (!slot->leased &&
-                        slot->idle_since != std::chrono::steady_clock::time_point{} &&
-                        now - slot->idle_since >= 120s) {
-                        close.push_back(std::move(slot->endpoint));
-                        return true;
-                    }
-                    if (slot->last_keepalive == std::chrono::steady_clock::time_point{} ||
-                        now - slot->last_keepalive >= 60s) {
-                        slot->last_keepalive = now;
-                        keepalive.emplace_back(slot, slot->endpoint);
-                    }
-                    return false;
-                });
-                if (slots.empty() && !pool->second.connecting && pool->second.waiters == 0) {
-                    pool = servers.erase(pool);
-                } else {
-                    ++pool;
-                }
-            }
-            if (!close.empty() || !keepalive.empty()) {
-                lock.unlock();
-                close.clear();
-                std::vector<std::shared_ptr<ConnectionSlot>> failed;
-                for (const auto& [slot, endpoint] : keepalive) {
-                    const auto dedicated = dynamic_cast<IDedicatedFileEndpoint*>(endpoint.get());
-                    if (dedicated && !dedicated->SendKeepalive()) {
-                        failed.push_back(slot);
-                    }
-                }
-                lock.lock();
-                for (const auto& slot : failed) {
-                    slot->close_on_release = true;
-                    if (!slot->leased && slot->endpoint) {
-                        close.push_back(std::move(slot->endpoint));
-                    }
-                }
-                if (!close.empty()) {
-                    lock.unlock();
-                    close.clear();
-                    lock.lock();
-                }
-            }
-            // keepalive 也持有端点；它可能是最后一份引用，必须在锁外释放。
-            lock.unlock();
-            keepalive.clear();
-            close.clear();
-            lock.lock();
+            maintenance_pass(lock, std::chrono::steady_clock::now());
             if (servers.empty())
                 break;
         }
@@ -280,7 +342,7 @@ struct TransferSessionPool::State final
             });
             bool rejected_idle{};
             for (const auto& slot : pool.slots) {
-                if (!slot->leased && slot->endpoint) {
+                if (!slot->leased && !slot->keepalive_pending && slot->endpoint) {
                     // 临时租约负责预留槽位和异常回滚，健康检查在锁外执行。
                     auto lease = lease_locked(server_id, slot);
                     const auto candidate = slot;
@@ -474,8 +536,9 @@ void TransferSessionPool::CloseServer(const std::string_view server_id) noexcept
         if (found->second.connecting_cancellation)
             found->second.connecting_cancellation->store(true, std::memory_order_release);
         for (const auto& slot : found->second.slots) {
-            if (slot->leased) {
+            if (slot->leased || slot->keepalive_pending) {
                 slot->close_on_release = true;
+                slot->keepalive_task.cancel();
             } else if (slot->endpoint) {
                 close.push_back(std::move(slot->endpoint));
             }
@@ -508,8 +571,9 @@ void TransferSessionPool::Shutdown() noexcept {
             if (pool.connecting_cancellation)
                 pool.connecting_cancellation->store(true, std::memory_order_release);
             for (const auto& slot : pool.slots) {
-                if (slot->leased) {
+                if (slot->leased || slot->keepalive_pending) {
                     slot->close_on_release = true;
+                    slot->keepalive_task.cancel();
                 } else if (slot->endpoint) {
                     close.push_back(std::move(slot->endpoint));
                 }
@@ -522,6 +586,24 @@ void TransferSessionPool::Shutdown() noexcept {
         state->maintenance.get_id() != std::this_thread::get_id()) {
         state->maintenance.join();
     }
+    // 保活回执只持weak引用。停止维护后也在调用方移走闲置端点，不能让最后一个
+    // 回执在Reactor线程释放State、进而同步析构自己的DedicatedOwner。
+    {
+        std::scoped_lock lock(state->mutex);
+        for (auto pool = state->servers.begin(); pool != state->servers.end();) {
+            for (const auto& slot : pool->second.slots)
+                if (!slot->leased && slot->endpoint)
+                    close.push_back(std::move(slot->endpoint));
+            std::erase_if(pool->second.slots, [](const auto& slot) {
+                return !slot->endpoint;
+            });
+            if (pool->second.slots.empty() && !pool->second.connecting && pool->second.waiters == 0)
+                pool = state->servers.erase(pool);
+            else
+                ++pool;
+        }
+    }
+    close.clear();
 }
 
 std::size_t TransferSessionPool::connection_count(const std::string_view server_id) const noexcept {
@@ -544,5 +626,14 @@ std::size_t TransferSessionPool::leased_count(const std::string_view server_id) 
             return slot->leased;
         }));
 }
+
+#ifdef SLINK_TRANSFER_POOL_TESTS
+void TransferSessionPoolTestAccess::Maintain(TransferSessionPool& pool,
+                                             std::chrono::seconds advance) {
+    std::unique_lock lock(pool.state_->mutex);
+    if (!pool.state_->stopping)
+        pool.state_->maintenance_pass(lock, std::chrono::steady_clock::now() + advance);
+}
+#endif
 
 } // namespace SLink::app

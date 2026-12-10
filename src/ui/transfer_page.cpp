@@ -578,6 +578,12 @@ struct TransferPage::Impl {
     };
 
     struct MutationResult;
+    struct DirectoryResult;
+    struct DirectoryDelivery {
+        TransferPaneId pane_id{};
+        std::uint64_t generation{};
+        std::unique_ptr<DirectoryResult> result;
+    };
     struct AsyncLifetime {
         std::mutex mutex;
         detail::BackgroundActivity activity;
@@ -587,6 +593,9 @@ struct TransferPage::Impl {
         // 执行前占用结果槽，不能在文件已改动后才申请投递所需内存。
         std::array<std::shared_ptr<MutationResult>, kMaximumPendingMutations> mutations;
         bool mutation_notification_pending{};
+        // UI发起枚举时预登记，每个Pane仅一槽；worker投递失败不丢失目录完成状态。
+        std::vector<DirectoryDelivery> directories;
+        bool directory_notification_pending{};
     };
 
     struct DirectoryResult {
@@ -605,6 +614,12 @@ struct TransferPage::Impl {
         detail::FileMutationSummary summary;
         std::wstring success;
         std::atomic_bool ready{};
+        std::size_t total{};
+        std::atomic_size_t completed{}, failed{};
+        std::atomic_bool cancel_requested{};
+        // 仅UI线程使用，普通提示不会清除批次身份；数值不变时也不抢回瞬态提示。
+        std::size_t shown_completed{}, shown_failed{};
+        bool shown_cancel_requested{};
         bool unexpected_failure{};
     };
 
@@ -731,8 +746,8 @@ struct TransferPage::Impl {
     OpenRemoteSessionCallback open_remote_session_callback;
     StatusCallback status_callback;
     std::wstring last_status;
-    std::uint64_t status_mutation_id{}, next_mutation_id{1};
-    TransferPaneId status_mutation_pane{};
+    std::uint64_t active_mutation_id{}, next_mutation_id{1};
+    TransferPaneId active_mutation_pane{};
     bool destroying{};
     PaneActionCallback pane_action_callback;
     std::shared_ptr<AsyncLifetime> async_lifetime{std::make_shared<AsyncLifetime>()};
@@ -918,8 +933,7 @@ struct TransferPage::Impl {
             }
             break;
         case kDirectoryResultMessage:
-            self->ApplyDirectoryResult(
-                std::unique_ptr<DirectoryResult>(reinterpret_cast<DirectoryResult*>(lparam)));
+            self->DrainDirectoryResults();
             return 0;
         case kMutationResultMessage:
             self->DrainMutationResults();
@@ -1011,6 +1025,12 @@ struct TransferPage::Impl {
             const auto alive = lifetime.lock();
             if (!alive)
                 return 0;
+            {
+                std::scoped_lock lock(alive->mutex);
+                if (!alive->alive || !alive->window)
+                    return 0;
+            }
+            self->DrainDirectoryResults();
             {
                 std::scoped_lock lock(alive->mutex);
                 if (!alive->alive || !alive->window)
@@ -1247,6 +1267,7 @@ struct TransferPage::Impl {
             (void)ReleasePaneEndpoint(pane);
         }
         std::array<std::shared_ptr<MutationResult>, kMaximumPendingMutations> discarded;
+        std::vector<DirectoryDelivery> discarded_directories;
         {
             std::unique_lock lock(async_lifetime->mutex);
             async_lifetime->alive = false;
@@ -1254,14 +1275,17 @@ struct TransferPage::Impl {
             async_lifetime->queue_visible = false;
             async_lifetime->queue_update_pending = false;
             async_lifetime->mutation_notification_pending = false;
+            async_lifetime->directory_notification_pending = false;
             discarded.swap(async_lifetime->mutations);
+            discarded_directories.swap(async_lifetime->directories);
         }
         discarded = {}; // 锁外释放页面持有的结果，运行中的worker仍持有自己的槽。
+        discarded_directories.clear();
         async_lifetime->activity.WaitForIdle();
         MSG pending{};
         while (PeekMessageW(
             &pending, window, kDirectoryResultMessage, kDirectoryResultMessage, PM_REMOVE)) {
-            delete reinterpret_cast<DirectoryResult*>(pending.lParam);
+            // 消息仅用于唤醒，结果由预登记槽持有。
         }
         while (PeekMessageW(
             &pending, window, kMutationResultMessage, kMutationResultMessage, PM_REMOVE)) {}
@@ -1417,8 +1441,10 @@ struct TransferPage::Impl {
                     const std::uint64_t batch_id = 0,
                     const TransferPaneId pane_id = 0) {
         last_status.assign(message.substr(0, 512));
-        status_mutation_id = batch_id;
-        status_mutation_pane = pane_id;
+        if (batch_id != 0) {
+            active_mutation_id = batch_id;
+            active_mutation_pane = pane_id;
+        }
         if (!hwnd || destroying || drag_surface_geometry[0] <= 0)
             return;
         BuildSurface(drag_surface_geometry[0],
@@ -1443,11 +1469,11 @@ struct TransferPage::Impl {
     }
 
     void CancelMutationStatus(const TransferPaneId pane_id) noexcept {
-        if (!status_mutation_id || status_mutation_pane != pane_id)
+        if (!active_mutation_id || active_mutation_pane != pane_id)
             return;
         // 取消不调用外部回调，端点归还路径不可被同步重入销毁。
-        status_mutation_id = 0;
-        status_mutation_pane = 0;
+        active_mutation_id = 0;
+        active_mutation_pane = 0;
         try {
             SaveStatus(L"文件操作已取消，已开始的单项操作将在后台收尾");
         } catch (...) {
@@ -2000,6 +2026,8 @@ struct TransferPage::Impl {
     }
 
     bool OnCommand(const int id, const int notification, const HWND sender) {
+        if (id == detail::kFileMutationCancelId && notification == BN_CLICKED)
+            return CancelFileOperations();
         if (id == kConcurrencyEditId) {
             if (notification == EN_CHANGE) {
                 CommitConcurrencyEdit(false);
@@ -3730,21 +3758,89 @@ struct TransferPage::Impl {
         if (!lifetime) {
             return;
         }
-        std::scoped_lock lock(lifetime->mutex);
-        if (!lifetime->alive || !lifetime->window) {
-            return;
+        std::unique_ptr<DirectoryResult> retired;
+        {
+            std::scoped_lock lock(lifetime->mutex);
+            if (!lifetime->alive || !lifetime->window)
+                return;
+            const auto slot = std::ranges::find(
+                lifetime->directories, result->pane_id, &DirectoryDelivery::pane_id);
+            if (slot == lifetime->directories.end() || slot->generation != result->generation)
+                return;
+            retired = std::move(slot->result);
+            slot->result = std::move(result);
+            if (lifetime->directory_notification_pending)
+                return;
+            lifetime->directory_notification_pending = true;
+            if (!PostMessageW(lifetime->window, kDirectoryResultMessage, 0, 0))
+                InvalidateRect(lifetime->window, nullptr, FALSE);
         }
-        DirectoryResult* raw = result.release();
-        if (!PostMessageW(
-                lifetime->window, kDirectoryResultMessage, 0, reinterpret_cast<LPARAM>(raw))) {
-            delete raw;
+    }
+
+    void RegisterDirectoryLoad(TransferPaneId pane_id, std::uint64_t generation) {
+        std::unique_ptr<DirectoryResult> retired;
+        {
+            std::scoped_lock lock(async_lifetime->mutex);
+            const auto slot = std::ranges::find(
+                async_lifetime->directories, pane_id, &DirectoryDelivery::pane_id);
+            if (slot == async_lifetime->directories.end()) {
+                async_lifetime->directories.push_back({pane_id, generation, {}});
+            } else {
+                retired = std::move(slot->result);
+                slot->generation = generation;
+            }
+        }
+        if (retired)
+            ReleaseRowsAsync(std::move(retired->rows));
+    }
+
+    void DropDirectoryLoad(TransferPaneId pane_id) {
+        std::unique_ptr<DirectoryResult> retired;
+        {
+            std::scoped_lock lock(async_lifetime->mutex);
+            const auto slot = std::ranges::find(
+                async_lifetime->directories, pane_id, &DirectoryDelivery::pane_id);
+            if (slot != async_lifetime->directories.end()) {
+                retired = std::move(slot->result);
+                async_lifetime->directories.erase(slot);
+            }
+        }
+        if (retired)
+            ReleaseRowsAsync(std::move(retired->rows));
+    }
+
+    void DrainDirectoryResults() {
+        const std::weak_ptr<AsyncLifetime> weak = async_lifetime;
+        for (;;) {
+            const auto lifetime = weak.lock();
+            if (!lifetime)
+                return;
+            std::unique_ptr<DirectoryResult> result;
+            {
+                std::scoped_lock lock(lifetime->mutex);
+                if (!lifetime->alive || !lifetime->window)
+                    return;
+                const auto slot =
+                    std::ranges::find_if(lifetime->directories, [](const auto& delivery) {
+                        return delivery.result != nullptr;
+                    });
+                if (slot == lifetime->directories.end()) {
+                    lifetime->directory_notification_pending = false;
+                    return;
+                }
+                result = std::move(slot->result);
+            }
+            ApplyDirectoryResult(std::move(result));
+            // 上面的页面通知可以销毁Page；下轮只先验证独立生命周期，不能直接读this。
         }
     }
 
     static void PostMutationResult(const std::weak_ptr<AsyncLifetime>& weak,
-                                   const std::shared_ptr<MutationResult>& result) {
+                                   const std::shared_ptr<MutationResult>& result,
+                                   bool completed = true) {
         // summary的全部写入完成后才公开ready；UI只在acquire成功后读取结果。
-        result->ready.store(true, std::memory_order_release);
+        if (completed)
+            result->ready.store(true, std::memory_order_release);
         const auto lifetime = weak.lock();
         if (!lifetime) {
             return;
@@ -3774,7 +3870,9 @@ struct TransferPage::Impl {
         return true;
     }
 
-    void WithdrawMutation(const std::shared_ptr<MutationResult>& result) {
+    void WithdrawMutation(const std::shared_ptr<MutationResult>& result,
+                          const std::uint64_t previous_id,
+                          const TransferPaneId previous_pane) {
         if (!result)
             return;
         std::shared_ptr<MutationResult> discarded;
@@ -3784,10 +3882,15 @@ struct TransferPage::Impl {
             if (found != async_lifetime->mutations.end())
                 discarded = std::move(*found);
         }
+        if (active_mutation_id == result->batch_id) {
+            active_mutation_id = previous_id;
+            active_mutation_pane = previous_pane;
+        }
     }
 
     void DrainMutationResults() {
         std::array<std::shared_ptr<MutationResult>, kMaximumPendingMutations> ready;
+        std::shared_ptr<MutationResult> progress;
         const std::weak_ptr<AsyncLifetime> weak = async_lifetime;
         {
             std::scoped_lock lock(async_lifetime->mutex);
@@ -3796,6 +3899,34 @@ struct TransferPage::Impl {
                 auto& result = async_lifetime->mutations[index];
                 if (result && result->ready.load(std::memory_order_acquire))
                     ready[index] = std::move(result);
+                else if (result && result->batch_id == active_mutation_id)
+                    progress = result;
+            }
+        }
+        if (progress) {
+            const auto* pane = FindPane(progress->pane_id);
+            if (pane && pane->mutation_epoch->load(std::memory_order_acquire) ==
+                            progress->binding_generation) {
+                const auto done = progress->completed.load(std::memory_order_acquire);
+                const auto failed =
+                    (std::min)(done, progress->failed.load(std::memory_order_acquire));
+                const auto cancel_requested =
+                    progress->cancel_requested.load(std::memory_order_acquire);
+                // WM_PAINT也负责补偿消息配额不足；数值不变时不能再次失效，形成绘制循环。
+                const bool changed = done != progress->shown_completed ||
+                                     failed != progress->shown_failed ||
+                                     cancel_requested != progress->shown_cancel_requested;
+                if (changed) {
+                    const auto message =
+                        cancel_requested ? L"正在取消，等待当前项目结束… " : L"正在处理 ";
+                    const auto text = std::wstring(message) + std::to_wstring(done) + L"/" +
+                                      std::to_wstring(progress->total) + L" 项，失败 " +
+                                      std::to_wstring(failed) + L" 项";
+                    progress->shown_completed = done;
+                    progress->shown_failed = failed;
+                    progress->shown_cancel_requested = cancel_requested;
+                    SaveStatus(text, progress->batch_id, progress->pane_id);
+                }
             }
         }
         for (auto& result : ready) {
@@ -3812,6 +3943,36 @@ struct TransferPage::Impl {
             // 槽已从共享区取出；Paint/通知重入也不能重复应用同一结果。
             ApplyMutationResult(std::move(result));
         }
+    }
+
+    bool CancelFileOperations() {
+        std::shared_ptr<MutationResult> result;
+        {
+            std::scoped_lock lock(async_lifetime->mutex);
+            for (const auto& slot : async_lifetime->mutations)
+                if (slot && slot->batch_id == active_mutation_id &&
+                    !slot->ready.load(std::memory_order_acquire)) {
+                    result = slot;
+                    result->cancel_requested.store(true, std::memory_order_release);
+                    break;
+                }
+        }
+        if (!result)
+            return false;
+        PostMutationResult(async_lifetime, result, false);
+        return true;
+    }
+
+    bool HasCancellableMutation() const {
+        if (active_mutation_id == 0)
+            return false;
+        std::scoped_lock lock(async_lifetime->mutex);
+        for (const auto& slot : async_lifetime->mutations)
+            if (slot && slot->batch_id == active_mutation_id &&
+                !slot->ready.load(std::memory_order_acquire) &&
+                !slot->cancel_requested.load(std::memory_order_acquire))
+                return true;
+        return false;
     }
 
     static std::shared_ptr<void> BeginAsyncWork(const std::weak_ptr<AsyncLifetime>& weak) noexcept {
@@ -3851,6 +4012,8 @@ struct TransferPage::Impl {
             return;
         }
         std::shared_ptr<MutationResult> result;
+        const auto previous_mutation_id = active_mutation_id;
+        const auto previous_mutation_pane = active_mutation_pane;
         try {
             result = std::make_shared<MutationResult>();
             result->batch_id = next_mutation_id++;
@@ -3858,12 +4021,14 @@ struct TransferPage::Impl {
             result->binding_generation = binding_generation;
             result->location = location;
             result->success.assign(success.substr(0, 512));
+            result->total = total;
             if (!RegisterMutation(result)) {
                 Report(L"等待中的文件操作较多，请完成后重试");
                 return;
             }
             // 状态构造/布局可分配内存，必须在工作入队前完成；入队后不能撤回结果槽。
-            SaveStatus(L"正在处理 " + std::to_wstring(total) + L" 项…", result->batch_id, pane_id);
+            SaveStatus(
+                L"正在处理 0/" + std::to_wstring(total) + L" 项…", result->batch_id, pane_id);
             const bool submitted =
                 background_executor.Submit([weak,
                                             work,
@@ -3873,10 +4038,26 @@ struct TransferPage::Impl {
                                             result,
                                             uris = std::move(uris),
                                             operation = std::move(operation)]() mutable {
+                    core::PerfScope timing("transfer_mutation");
+                    auto last_progress = std::chrono::steady_clock::now();
                     try {
-                        result->summary =
-                            detail::RunFileMutationBatch(*endpoint, uris, operation, [&] {
-                                return epoch->load(std::memory_order_acquire) != binding_generation;
+                        result->summary = detail::RunFileMutationBatch(
+                            *endpoint,
+                            uris,
+                            operation,
+                            [&] {
+                                return result->cancel_requested.load(std::memory_order_acquire) ||
+                                       epoch->load(std::memory_order_acquire) != binding_generation;
+                            },
+                            [&](const detail::FileMutationSummary& summary) {
+                                result->failed.store(summary.failed, std::memory_order_release);
+                                result->completed.store(summary.succeeded + summary.failed,
+                                                        std::memory_order_release);
+                                const auto now = std::chrono::steady_clock::now();
+                                if (now - last_progress >= std::chrono::milliseconds(100)) {
+                                    last_progress = now;
+                                    PostMutationResult(weak, result, false);
+                                }
                             });
                     } catch (...) {
                         // OOM等不能让已执行文件操作的槽永远停在未完成状态。
@@ -3885,14 +4066,14 @@ struct TransferPage::Impl {
                     PostMutationResult(weak, result);
                 });
             if (!submitted) {
-                WithdrawMutation(result);
+                WithdrawMutation(result, previous_mutation_id, previous_mutation_pane);
                 Report(L"文件操作后台执行器已停止");
             }
         } catch (const std::exception& error) {
-            WithdrawMutation(result);
+            WithdrawMutation(result, previous_mutation_id, previous_mutation_pane);
             Report(ExceptionText(error));
         } catch (...) {
-            WithdrawMutation(result);
+            WithdrawMutation(result, previous_mutation_id, previous_mutation_pane);
             Report(L"无法启动文件操作任务");
         }
     }
@@ -3938,6 +4119,13 @@ struct TransferPage::Impl {
         pane.view_state = {ViewPhase::Loading, L"正在加载目录…", ViewRecoveryAction::None};
         const std::uint64_t generation = pane.NextLoadGeneration();
         const auto epoch = pane.load_epoch;
+        try {
+            RegisterDirectoryLoad(pane.id, generation);
+        } catch (...) {
+            pane.loading = false;
+            Report(L"无法登记目录加载任务");
+            return false;
+        }
         SetWindowTextW(pane.path_control, PathText(location).c_str());
         if (pane.rows.empty() || location_changed) {
             ShowLoading(pane);
@@ -4129,19 +4317,24 @@ struct TransferPage::Impl {
         Pane* pane = FindPane(result->pane_id);
         if (!pane ||
             pane->mutation_epoch->load(std::memory_order_acquire) != result->binding_generation) {
-            if (status_mutation_id == result->batch_id)
+            if (active_mutation_id == result->batch_id) {
+                active_mutation_id = 0;
+                active_mutation_pane = 0;
                 SaveStatus(L"文件操作已取消");
+            }
             return;
         }
         const auto& summary = result->summary;
         std::wstring message;
         if (result->unexpected_failure) {
             message = L"文件操作未能正常结束，请刷新检查实际结果";
+        } else if (summary.cancelled) {
+            message = L"文件操作已取消：成功 " + std::to_wstring(summary.succeeded) +
+                      L" 项，失败 " + std::to_wstring(summary.failed) +
+                      L" 项；已完成的操作不会撤销";
         } else if (summary.failed != 0) {
             message = L"文件操作完成：成功 " + std::to_wstring(summary.succeeded) + L" 项，失败 " +
                       std::to_wstring(summary.failed) + L" 项；" + summary.first_error;
-        } else if (summary.cancelled) {
-            message = L"文件操作已取消";
         } else if (!result->success.empty()) {
             message = result->success;
         }
@@ -4149,7 +4342,11 @@ struct TransferPage::Impl {
         // 返回后先验证独立生命周期，再重新找Pane，绝不沿用回调前的裸指针。
         const std::weak_ptr<AsyncLifetime> weak = async_lifetime;
         const auto callback = status_callback;
-        const bool owns_status = status_mutation_id == result->batch_id;
+        const bool owns_status = active_mutation_id == result->batch_id;
+        if (owns_status) {
+            active_mutation_id = 0;
+            active_mutation_pane = 0;
+        }
         if (owns_status && !message.empty())
             SaveStatus(message);
         if (owns_status && callback && !message.empty())
@@ -4253,6 +4450,7 @@ struct TransferPage::Impl {
         const bool was_split = split_active;
         const unsigned closing_group = GroupOf(index);
         const TransferPaneId previous_active_id = active_pane_id;
+        DropDirectoryLoad(id);
         DestroyWindow(it->container);
         it->InvalidateDirectoryLoad();
         panes.erase(it);
@@ -4864,6 +5062,7 @@ struct TransferPage::Impl {
         layout.queue_y = queue_y;
         layout.queue_toolbar_height = queue_toolbar_height;
         layout.status_text = last_status;
+        layout.mutation_cancellable = HasCancellableMutation();
         layout.queue_splitter_y = queue_splitter_y;
         layout.concurrency_label_x = concurrency_label_x;
         layout.concurrency_label_width = concurrency_label_width;
@@ -5299,8 +5498,12 @@ void TransferPage::Show(const bool visible) {
     ShowWindow(window, visible ? SW_SHOW : SW_HIDE); // 原生显示通知同样可重入销毁。
     if (!alive())
         return;
-    if (visible)
+    if (visible) {
+        state->DrainDirectoryResults();
+        if (!alive())
+            return;
         state->DrainMutationResults(); // 此后不再访问state或Page本体。
+    }
 }
 
 void TransferPage::ApplyTheme() {
@@ -5535,6 +5738,10 @@ void TransferPage::SetStatusCallback(StatusCallback callback) {
 
 std::wstring TransferPage::status_message() const {
     return impl_->last_status;
+}
+
+bool TransferPage::CancelFileOperations() {
+    return impl_->CancelFileOperations();
 }
 
 std::size_t TransferPage::detail_cache_bytes() const noexcept {

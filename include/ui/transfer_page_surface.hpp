@@ -12,6 +12,7 @@ namespace SLink::ui::detail {
 
 inline constexpr int kTransferPaneTabBaseId = 3500;
 inline constexpr int kTransferPaneTabCloseBaseId = 3700;
+inline constexpr int kFileMutationCancelId = 3120;
 
 struct TransferSurfaceTab {
     std::wstring title;
@@ -44,6 +45,7 @@ struct TransferSurfaceLayout {
     int concurrency_label_width{};
     RECT concurrency_frame{};
     std::wstring status_text;
+    bool mutation_cancellable{};
     std::vector<TransferSurfaceTab> tabs;
     std::vector<TransferSurfaceGroup> groups;
     std::optional<RECT> split_separator;

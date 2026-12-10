@@ -82,6 +82,9 @@ private:
 // 仅独立测试目标编译，用于可重复注入投递失败和模态消息循环，不进入发布程序。
 struct EditorControllerTestAccess {
     static void FailUiPosts(EditorController& controller, unsigned count);
+    static void
+    FailUiCompletionAllocations(EditorController& controller, unsigned count, bool queue_node);
+    static void FailTeardownSnapshots(EditorController& controller, unsigned count);
     static void SetReopenConfirmation(EditorController& controller, std::function<bool()> confirm);
     static void Reopen(EditorController& controller, transfer::FileUri uri);
     static std::size_t PendingUiTasks(const EditorController& controller);

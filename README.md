@@ -110,6 +110,10 @@ out/
 `-Clean` 只清理 `out/build`，不会删除 `out/bin` 中已经生成的便携数据和凭据。
 版本统一来自 CMake，Windows 文件属性与设置页保持一致。
 
+生成发布包：`.\package.ps1 -CMakePath <cmake.exe路径>`；已有 Release 构建使用
+`.\package.ps1 -SkipBuild`。脚本校验版本与 x64 格式，仅打包程序和两个 DLL，
+排除运行数据、日志和草稿；输出在 `out/packages`，不会自动上传。
+
 ## 使用前了解
 
 - **断线重连是普通 Shell 重连。** 终端断开后输入可触发重连，但不会恢复原来的远端进程、工作目录或运行状态。
