@@ -5,6 +5,7 @@
 #include <memory>
 #ifdef SLINK_LOCAL_TERMINAL_TESTS
 #include <functional>
+#include <string_view>
 #endif
 
 namespace SLink::ui {
@@ -40,10 +41,12 @@ private:
 struct LocalTerminalSessionTestAccess {
     static void BeforeRead(LocalTerminalSession&, std::function<void()>);
     static void BeforeWrite(LocalTerminalSession&, std::function<void()>);
+    static void AfterWrite(LocalTerminalSession&, std::function<void(std::string_view)>);
     static bool Stopping(const LocalTerminalSession&);
     // 只在测试 I/O 闸门保持线程尚未退出时读取，不参与生产线程同步。
     static bool ReadPipeOpen(const LocalTerminalSession&);
     static bool WritePipeOpen(const LocalTerminalSession&);
+    static bool QueueInput(LocalTerminalSession&, std::string_view, bool interrupt = false);
 };
 #endif
 

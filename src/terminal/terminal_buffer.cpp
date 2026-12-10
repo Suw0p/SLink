@@ -1217,6 +1217,11 @@ TerminalBuffer& TerminalBuffer::operator=(TerminalBuffer&& other) noexcept {
 void TerminalBuffer::feed(std::string_view bytes) {
     impl_->Feed(bytes);
 }
+void TerminalBuffer::discard_incomplete_text() noexcept {
+    impl_->utf8_value = 0;
+    impl_->utf8_minimum = 0;
+    impl_->utf8_remaining = 0;
+}
 std::string TerminalBuffer::take_output() {
     return {};
 }

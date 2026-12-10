@@ -610,22 +610,13 @@ Status RunTerminalSession(
     if (history_ready)
         history_ready(history_context);
 
-    std::string pending_write;
-    struct PendingInputGuard {
-        std::string& bytes;
-        ~PendingInputGuard() {
-            if (!bytes.empty())
-                SecureZeroMemory(bytes.data(), bytes.size());
-        }
-    } pending_input_guard{pending_write};
-    std::size_t write_offset = 0;
+    terminal::TerminalInputDispatch input_dispatch;
 
     Status final_status = Status::ok();
     while (!cancellation.is_cancelled() && !pane.close_requested.load(std::memory_order_acquire) &&
            !io.eof()) {
         std::optional<std::pair<std::uint32_t, std::uint32_t>> resize;
-        if (pending_write.empty() && !io.write_pending() && pane.input->Pop(pending_write))
-            write_offset = 0;
+        (void)input_dispatch.Prepare(*pane.input);
         {
             std::scoped_lock lock(pane.command_mutex);
             resize = std::exchange(pane.resize, std::nullopt);
@@ -642,24 +633,20 @@ Status RunTerminalSession(
             }
         }
 
-        if (!pending_write.empty() && !io.write_pending()) {
-            const auto count = (std::min)(ssh::TerminalPtyPump::kMaximumWrite,
-                                          pending_write.size() - write_offset);
-            if (auto status = io.Write(std::string_view(pending_write).substr(write_offset, count));
-                !status) {
+        if (!input_dispatch.empty() && !io.write_pending()) {
+            // 不替换已交给库重试的缓冲；确认稳定复制后才提交共用调度器的进度。
+            const auto chunk = input_dispatch.Next();
+            if (auto status = io.Write(chunk); !status) {
                 final_status = status;
                 break;
             }
-            write_offset += count; // Coordinator now owns this exact stable chunk.
-            if (write_offset == pending_write.size()) {
-                SecureZeroMemory(pending_write.data(), pending_write.size());
-                pending_write.clear();
-                write_offset = 0;
-            }
+            input_dispatch.Commit(chunk.size());
         }
 
         if (cancellation.is_cancelled() || pane.close_requested.load(std::memory_order_acquire))
             break;
+        const bool output_paused = pane.terminal->output_backpressured();
+        io.SetOutputPaused(output_paused);
         const auto progress = io.Pump(std::chrono::steady_clock::now(),
                                       [&](std::string_view bytes) {
                                           // Both 4KiB stdout/stderr reads still go only to the
@@ -675,7 +662,13 @@ Status RunTerminalSession(
         if (cancellation.is_cancelled() || pane.close_requested.load(std::memory_order_acquire) ||
             io.eof())
             break;
-        if (progress.made_progress || (!pending_write.empty() && !io.write_pending()))
+        if (output_paused && !progress.pinned && !progress.retiring) {
+            // 只在水位回落前短暂让出后台线程。每轮仍处理输入/resize/保活；不能
+            // 监听持续可读的socket形成忙转，也不能暂停尚需重试的native操作。
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        if (progress.made_progress || (!input_dispatch.empty() && !io.write_pending()))
             continue;
 
         auto wait_duration =
@@ -1037,7 +1030,7 @@ struct TerminalSessionController::Impl {
     // 补全协调 4/4：合并历史/目录缓存/内置命令，排序去重后执行本轮元数据校验。
     void QueryHistoryImpl(PaneSession& pane) {
         if (!command_history || !command_history->preferences().enabled || pane.history_revoked ||
-            pane.history_context.server_id.empty() ||
+            pane.history_context.server_id.empty() || pane.input->state().activity_exhausted ||
             pane.state.load(std::memory_order_acquire) != PaneConnectionState::Connected)
             return;
         auto captured = pane.terminal->CaptureClientCompletion();
@@ -1551,15 +1544,27 @@ struct TerminalSessionController::Impl {
             return false;
         const bool invalidates_prompt = event.origin == ui::TerminalInputOrigin::User &&
                                         (event.bytes == "\r" || event.bytes == "\n");
-        if (!pane.input->Push(event.bytes, invalidates_prompt)) {
+        const bool interrupt =
+            event.origin == ui::TerminalInputOrigin::User && event.bytes == "\x03";
+        if (!(interrupt ? pane.input->PushInterrupt()
+                        : pane.input->Push(event.bytes, invalidates_prompt))) {
             pane.terminal->EnableClientCompletion(false);
             FeedStatus(pane.terminal, L"断线输入缓存已达到 1 MiB，后续输入已拒绝。", true);
             return false;
         }
+        // 入队成功就是回执边界。先唤醒，后续补全缓存失效即使失败也不能延误中断，
+        // 更不能向上报告“未入队”导致调用者重复提交。
+        pane.task.notify();
         // 在入队成功边界撤销，不等待rm/mv结束或Shell下一次返回提示符。
         if (event.origin == ui::TerminalInputOrigin::User &&
-            event.bytes.find_first_of("\r\n") != std::string_view::npos)
-            InvalidateRelatedValidation(pane.profile.id);
+            (interrupt || event.bytes.find_first_of("\r\n") != std::string_view::npos)) {
+            try {
+                InvalidateRelatedValidation(pane.profile.id);
+            } catch (...) {
+                OutputDebugStringW(
+                    L"SLink: input accepted; completion invalidation was deferred.\n");
+            }
+        }
         if (event.origin == ui::TerminalInputOrigin::User &&
             state == PaneConnectionState::DisconnectedReconnectable) {
             auto expected = PaneConnectionState::DisconnectedReconnectable;

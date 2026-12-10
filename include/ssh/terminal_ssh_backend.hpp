@@ -82,6 +82,8 @@ public:
     // drained covers this coordinator, not the caller's external UI input queue;
     // callers must account for their own pre-barrier ingress before accepting A.
     [[nodiscard]] Status SetInputPaused(bool paused);
+    // 仅停止新读请求；已提交的native操作仍按原有顺序完成。
+    void SetOutputPaused(bool paused);
     [[nodiscard]] InputState input_state() const noexcept;
     [[nodiscard]] bool write_pending() const noexcept;
     [[nodiscard]] bool eof() const noexcept;

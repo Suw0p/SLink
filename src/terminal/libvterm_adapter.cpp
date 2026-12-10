@@ -83,15 +83,21 @@ struct LibVTermAdapter::Impl {
     std::size_t rows;
     std::size_t columns;
     std::string pending_vterm_input;
+    std::string pending_utf8_input;
     std::vector<unsigned char> dirty_rows;
+    std::vector<unsigned char> pending_refresh_rows;
     bool full_damage{true};
     VTermScreenCallbacks screen_callbacks{};
+#ifdef SLINK_TERMINAL_MODEL_TESTS
+    std::size_t refreshed_cell_count{};
+#endif
 
     Impl(std::size_t row_count, std::size_t column_count)
         : fallback(row_count, column_count), rows(std::max<std::size_t>(1, row_count)),
           columns(std::max<std::size_t>(1, column_count)) {
         visible = MakeScreen(rows, columns);
         dirty_rows.resize(rows);
+        pending_refresh_rows.resize(rows);
         terminal = vterm_new(SafeInt(rows), SafeInt(columns));
         if (!terminal) {
             return;
@@ -117,6 +123,7 @@ struct LibVTermAdapter::Impl {
         // 首行continuation的边界已在库内保护；旧内容必须重排，否则缩窄直接丢列。
         vterm_screen_enable_reflow(vterm_screen, true);
         vterm_screen_reset(vterm_screen, 1);
+        FlushRefresh();
         fallback.enable_state_tracking_only();
         UpdateLineInfo();
     }
@@ -155,10 +162,76 @@ struct LibVTermAdapter::Impl {
         }
     }
 
+    std::string_view CompleteUtf8Input(std::string_view bytes, std::string& storage) {
+        if (!pending_utf8_input.empty()) {
+            storage.swap(pending_utf8_input);
+            storage.append(bytes);
+            bytes = storage;
+        }
+        std::string corrected;
+        std::size_t offset{}, copied{};
+        bool changed{};
+        const auto replace_invalid = [&](std::size_t consumed) {
+            corrected.append(bytes.substr(copied, offset - copied));
+            corrected.append("\xEF\xBF\xBD");
+            offset += consumed;
+            copied = offset;
+            changed = true;
+        };
+        while (offset < bytes.size()) {
+            const auto first = static_cast<unsigned char>(bytes[offset]);
+            if (first < 0x80) {
+                ++offset;
+                continue;
+            }
+            const std::size_t length = first >= 0xC2 && first <= 0xDF   ? 2
+                                       : first >= 0xE0 && first <= 0xEF ? 3
+                                       : first >= 0xF0 && first <= 0xF4 ? 4
+                                                                        : 0;
+            if (!length) {
+                replace_invalid(1);
+                continue;
+            }
+            std::size_t part = 1;
+            for (; part < length && offset + part < bytes.size(); ++part) {
+                const auto next = static_cast<unsigned char>(bytes[offset + part]);
+                if (next < 0x80 || next > 0xBF ||
+                    (part == 1 &&
+                     ((first == 0xE0 && next < 0xA0) || (first == 0xED && next >= 0xA0) ||
+                      (first == 0xF0 && next < 0x90) || (first == 0xF4 && next >= 0x90))))
+                    break;
+            }
+            if (offset + part == bytes.size() && part < length) {
+                // native on_text 为 ASCII/高位首字节使用不同的 UTF-8 decoder。
+                // 不完整尾部若先交给其中一个，下包续字节可能进入另一个。最多保留
+                // 三字节，完整码点才进入原生解析器；不改ANSI/OSC字节与事件顺序。
+                pending_utf8_input.assign(bytes.substr(offset));
+                break;
+            }
+            if (part < length) {
+                // CAN/ESC等控制字节必须原样保留，并终止先前的非法半个字符。
+                // 不能把旧尾部悬挂在原生decoder里污染取消之后的新输出。
+                replace_invalid(part);
+                continue;
+            }
+            offset += length;
+        }
+        if (changed) {
+            corrected.append(bytes.substr(copied, offset - copied));
+            storage.swap(corrected);
+            return storage;
+        }
+        return bytes.substr(0, offset);
+    }
+
     void WriteInput(std::string_view bytes) {
         if (!terminal || bytes.empty()) {
             return;
         }
+        std::string complete_utf8;
+        bytes = CompleteUtf8Input(bytes, complete_utf8);
+        if (bytes.empty())
+            return;
         if (pending_vterm_input.empty() && bytes.find('\x1B') == std::string_view::npos) {
             vterm_input_write(terminal, bytes.data(), bytes.size());
             vterm_screen_flush_damage(vterm_screen);
@@ -245,6 +318,9 @@ struct LibVTermAdapter::Impl {
                 VTermScreenCell source{};
                 const VTermPos position{row, column};
                 if (vterm_screen_get_cell(vterm_screen, position, &source)) {
+#ifdef SLINK_TERMINAL_MODEL_TESTS
+                    ++refreshed_cell_count;
+#endif
                     TerminalCell converted = ConvertCell(source);
                     if (continuation) {
                         converted.codepoint = 0;
@@ -276,19 +352,34 @@ struct LibVTermAdapter::Impl {
         }
     }
 
+    void QueueRefresh(int begin, int end) {
+        begin = std::clamp(begin, 0, SafeInt(rows));
+        end = std::clamp(end, begin, SafeInt(rows));
+        for (int row = begin; row < end; ++row)
+            pending_refresh_rows[static_cast<std::size_t>(row)] = 1;
+    }
+
+    void FlushRefresh() {
+        // scrollrect 在 ROW damage 模式下会逐次回调 moverect；若立即读取原生格，
+        // cat 大文件每滚一行就会转换整屏。只记录最终需要同步的行，在 feed 返回前
+        // 统一读取，每行最多一次；外部 screen()/光标观察仍能看到完整一致的最终屏幕。
+        for (std::size_t row = 0; row < pending_refresh_rows.size(); ++row) {
+            if (std::exchange(pending_refresh_rows[row], static_cast<unsigned char>(0)))
+                Refresh(VTermRect{SafeInt(row), SafeInt(row + 1), 0, SafeInt(columns)});
+        }
+    }
+
     static int OnDamage(VTermRect rect, void* user) {
         auto* self = static_cast<Impl*>(user);
-        self->Refresh(VTermRect{rect.start_row, rect.end_row, 0, SafeInt(self->columns)});
+        self->QueueRefresh(rect.start_row, rect.end_row);
         self->MarkRows(rect.start_row, rect.end_row);
         return 1;
     }
 
     static int OnMoveRect(VTermRect destination, VTermRect source, void* user) {
         auto* self = static_cast<Impl*>(user);
-        self->Refresh(VTermRect{std::min(source.start_row, destination.start_row),
-                                std::max(source.end_row, destination.end_row),
-                                0,
-                                SafeInt(self->columns)});
+        self->QueueRefresh(std::min(source.start_row, destination.start_row),
+                           std::max(source.end_row, destination.end_row));
         self->MarkRows(std::min(source.start_row, destination.start_row),
                        std::max(source.end_row, destination.end_row));
         return 1;
@@ -332,6 +423,7 @@ struct LibVTermAdapter::Impl {
         self->columns = std::max(1, columns);
         self->visible = MakeScreen(self->rows, self->columns);
         self->dirty_rows.assign(self->rows, static_cast<unsigned char>(0));
+        self->pending_refresh_rows.assign(self->rows, static_cast<unsigned char>(1));
         self->full_damage = true;
         return 1;
     }
@@ -619,9 +711,17 @@ void LibVTermAdapter::feed(std::string_view bytes) {
     impl_->fallback.feed(bytes);
     if (impl_->terminal) {
         impl_->WriteInput(bytes);
+        impl_->FlushRefresh();
     } else {
         impl_->full_damage = true;
     }
+}
+
+void LibVTermAdapter::discard_incomplete_text() noexcept {
+    // WriteInput只向native提交完整UTF-8码点，因此无需重置libvterm，也不能用CAN
+    // 吞掉合法的未完ANSI串。旧字符仅可能在这两个有界解码尾部中。
+    impl_->pending_utf8_input.clear();
+    impl_->fallback.discard_incomplete_text();
 }
 
 std::string LibVTermAdapter::take_output() {
@@ -652,7 +752,8 @@ void LibVTermAdapter::resize(std::size_t rows, std::size_t columns) {
         impl_->full_damage = true;
         vterm_set_size(impl_->terminal, Impl::SafeInt(rows), Impl::SafeInt(columns));
         vterm_screen_flush_damage(impl_->vterm_screen);
-        impl_->Refresh(VTermRect{0, Impl::SafeInt(rows), 0, Impl::SafeInt(columns)});
+        impl_->QueueRefresh(0, Impl::SafeInt(rows));
+        impl_->FlushRefresh();
         impl_->UpdateLineInfo();
     } else {
         impl_->fallback.resize(rows, columns);
@@ -718,6 +819,10 @@ bool LibVTermAdapter::pop_native_history_for_tests(std::size_t columns,
                                  static_cast<VTermScreenCell*>(cells),
                                  &continuation,
                                  impl_.get()) != 0;
+}
+
+std::size_t LibVTermAdapter::take_refreshed_cell_count_for_tests() noexcept {
+    return std::exchange(impl_->refreshed_cell_count, std::size_t{});
 }
 #endif
 

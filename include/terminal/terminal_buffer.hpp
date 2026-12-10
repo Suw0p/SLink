@@ -238,6 +238,9 @@ public:
     TerminalBuffer& operator=(TerminalBuffer&&) noexcept;
 
     void feed(std::string_view bytes);
+    // 字符集切换只丢弃尚未完成的UTF-8文本尾部，不输出替换符、不取消ANSI控制串，
+    // 也不改变屏幕、光标、样式、模式和回滚历史；操作不分配内存。
+    void discard_incomplete_text() noexcept;
     [[nodiscard]] std::string take_output();
     void resize(std::size_t rows, std::size_t columns);
     void reset();

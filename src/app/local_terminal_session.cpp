@@ -1,6 +1,7 @@
 // 本机终端实现：创建 ConPTY 与 cmd.exe 作业对象，并通过独立读写线程连接到
 // TerminalControl，确保关闭会终止完整子进程树。
 #include "app/local_terminal_session.hpp"
+#include "terminal/terminal_input_queue.hpp"
 
 #include "ui/terminal_control.hpp"
 
@@ -141,30 +142,28 @@ struct LocalTerminalSession::Impl {
     UniqueHandle job;
     std::mutex input_mutex;
     std::condition_variable input_changed;
-    std::deque<std::string> input_queue;
-    std::size_t queued_input_bytes{};
+    terminal::TerminalInputQueue input_queue{kMaximumQueuedInput};
     std::jthread reader;
     std::jthread writer;
     std::atomic_bool stopping{};
 #ifdef SLINK_LOCAL_TERMINAL_TESTS
     std::function<void()> before_read;
     std::function<void()> before_write;
+    std::function<void(std::string_view)> after_write;
 #endif
 
-    void QueueInput(const std::string_view input) {
+    bool QueueInput(const std::string_view input, const bool interrupt = false) {
         if (input.empty() || stopping.load(std::memory_order_acquire)) {
-            return;
+            return false;
         }
         {
             std::scoped_lock lock(input_mutex);
-            if (input.size() > kMaximumQueuedInput ||
-                queued_input_bytes > kMaximumQueuedInput - input.size()) {
-                return;
-            }
-            input_queue.emplace_back(input);
-            queued_input_bytes += input.size();
+            if (stopping.load(std::memory_order_acquire) ||
+                !(interrupt ? input_queue.PushInterrupt() : input_queue.Push(input)))
+                return false;
         }
         input_changed.notify_one();
+        return true;
     }
 
     void Resize(const std::size_t rows, const std::size_t columns) const {
@@ -182,6 +181,9 @@ struct LocalTerminalSession::Impl {
         // 停止期间只丢弃输出而不停止排空；旧版 Windows 的 ClosePseudoConsole
         // 会等待输出管道可写。必须等它返回后才能取消/回收 reader。
         while (!stop.stop_requested()) {
+            while (!stop.stop_requested() && !stopping.load(std::memory_order_acquire) &&
+                   terminal && terminal->output_backpressured())
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             DWORD received = 0;
 #ifdef SLINK_LOCAL_TERMINAL_TESTS
             if (before_read)
@@ -212,8 +214,8 @@ struct LocalTerminalSession::Impl {
     }
 
     void WriteInput(const std::stop_token stop) {
+        terminal::TerminalInputDispatch dispatch;
         while (!stop.stop_requested()) {
-            std::string input;
             {
                 std::unique_lock lock(input_mutex);
                 input_changed.wait(lock, [&] {
@@ -223,26 +225,31 @@ struct LocalTerminalSession::Impl {
                 if (stop.stop_requested() || stopping.load(std::memory_order_acquire)) {
                     break;
                 }
-                input = std::move(input_queue.front());
-                input_queue.pop_front();
-                queued_input_bytes -= input.size();
+                if (!dispatch.Prepare(input_queue))
+                    continue;
             }
-            std::size_t offset = 0;
-            while (offset < input.size() && !stop.stop_requested() &&
+            while (!dispatch.empty() && !stop.stop_requested() &&
                    !stopping.load(std::memory_order_acquire)) {
+                (void)dispatch.Prepare(input_queue);
+                const auto chunk = dispatch.Next();
                 DWORD written = 0;
-                const DWORD remaining =
-                    static_cast<DWORD>(std::min<std::size_t>(input.size() - offset, 64U * 1024U));
 #ifdef SLINK_LOCAL_TERMINAL_TESTS
                 if (before_write)
                     before_write();
 #endif
-                if (!WriteFile(
-                        input_write.get(), input.data() + offset, remaining, &written, nullptr) ||
+                if (!WriteFile(input_write.get(),
+                               chunk.data(),
+                               static_cast<DWORD>(chunk.size()),
+                               &written,
+                               nullptr) ||
                     written == 0) {
                     return;
                 }
-                offset += written;
+#ifdef SLINK_LOCAL_TERMINAL_TESTS
+                if (after_write)
+                    after_write(chunk.substr(0, written));
+#endif
+                dispatch.Commit(written);
             }
         }
     }
@@ -342,8 +349,10 @@ struct LocalTerminalSession::Impl {
             }
         }
 
-        terminal->SetInputCallback([this](const ui::TerminalInputEvent event) {
-            QueueInput(event.bytes);
+        terminal->SetInputEnqueueCallback([this](const ui::TerminalInputEvent event) {
+            return QueueInput(event.bytes,
+                              event.origin == ui::TerminalInputOrigin::User &&
+                                  event.bytes == "\x03");
         });
         terminal->SetResizeCallback([this](const std::size_t rows, const std::size_t columns) {
             Resize(rows, columns);
@@ -367,8 +376,7 @@ struct LocalTerminalSession::Impl {
         }
         {
             std::scoped_lock lock(input_mutex);
-            input_queue.clear();
-            queued_input_bytes = 0;
+            input_queue.Clear();
         }
         input_changed.notify_all();
         if (job) {
@@ -422,6 +430,10 @@ void LocalTerminalSessionTestAccess::BeforeWrite(LocalTerminalSession& session,
                                                  std::function<void()> callback) {
     session.impl_->before_write = std::move(callback);
 }
+void LocalTerminalSessionTestAccess::AfterWrite(LocalTerminalSession& session,
+                                                std::function<void(std::string_view)> callback) {
+    session.impl_->after_write = std::move(callback);
+}
 bool LocalTerminalSessionTestAccess::Stopping(const LocalTerminalSession& session) {
     return session.impl_->stopping.load(std::memory_order_acquire);
 }
@@ -430,6 +442,11 @@ bool LocalTerminalSessionTestAccess::ReadPipeOpen(const LocalTerminalSession& se
 }
 bool LocalTerminalSessionTestAccess::WritePipeOpen(const LocalTerminalSession& session) {
     return bool(session.impl_->input_write);
+}
+bool LocalTerminalSessionTestAccess::QueueInput(LocalTerminalSession& session,
+                                                std::string_view input,
+                                                bool interrupt) {
+    return session.impl_->QueueInput(input, interrupt);
 }
 #endif
 

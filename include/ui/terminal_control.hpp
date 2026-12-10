@@ -135,6 +135,8 @@ public:
     void FeedTransportBytes(std::string_view bytes);
     void FeedUtf8(std::string_view bytes);
     [[nodiscard]] TerminalFeedStatistics pending_feed_statistics() const;
+    // 生产者只查询水位，不等待UI；停止读取新数据时仍须处理输入、保活和取消。
+    [[nodiscard]] bool output_backpressured() const;
     void SetTransportEncoding(terminal::TerminalEncoding encoding);
     // 在 UI 线程消费编码切换事件后通知会话；不等待 SSH 或改变已有 Unicode 内容。
     void SetTransportEncodingCallback(std::function<void()> callback);

@@ -28,6 +28,8 @@ public:
     LibVTermAdapter& operator=(LibVTermAdapter&&) noexcept;
 
     void feed(std::string_view bytes);
+    // 切换会话字符集时清理适配器与安全状态解析器的旧UTF-8半字符，保留ANSI状态和画布。
+    void discard_incomplete_text() noexcept;
     [[nodiscard]] std::string take_output();
     void resize(std::size_t rows, std::size_t columns);
     void synchronize_cursor_row();
@@ -43,6 +45,8 @@ public:
 #ifdef SLINK_TERMINAL_MODEL_TESTS
     // 仅独立模型测试编译，用预分配原生行直接验证C回调的无分配恢复约束。
     bool pop_native_history_for_tests(std::size_t columns, void* cells, int& continuation) noexcept;
+    // 只统计原生屏幕到可见格的转换次数，避免用不稳定的墙钟阈值验证刷屏开销。
+    std::size_t take_refreshed_cell_count_for_tests() noexcept;
 #endif
 
 private:
