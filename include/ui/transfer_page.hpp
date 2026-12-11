@@ -15,27 +15,27 @@
 #include <string_view>
 #include <vector>
 
-namespace SLink::ui {
+namespace SLink::ui
+{
 
 using TransferPaneId = transfer::TransferPaneId;
 
-struct TransferServerOption {
+struct TransferServerOption
+{
     std::string id;
     std::wstring label;
     bool fixed_first{};
 };
 
-class TransferPage final {
+class TransferPage final
+{
 public:
-    using DirectoryListCompletion =
-        std::function<void(std::vector<transfer::DirectoryEntry>, std::wstring error)>;
-    using AsyncDirectoryList = std::function<void(TransferPaneId,
-                                                  std::shared_ptr<transfer::IFileEndpoint>,
-                                                  transfer::FileUri,
-                                                  DirectoryListCompletion)>;
-    using RemoteEditCallback = std::function<void(const transfer::FileUri&)>;
+    using DirectoryListCompletion = std::function<void(std::vector<transfer::DirectoryEntry>, std::wstring error)>;
+    using AsyncDirectoryList = std::function<void(
+        TransferPaneId, std::shared_ptr<transfer::IFileEndpoint>, transfer::FileUri, DirectoryListCompletion)>;
+    using RemoteEditCallback = std::function<void(const transfer::FileUri &)>;
     using PaneClosedCallback = std::function<void(TransferPaneId)>;
-    using PaneNavigatedCallback = std::function<void(TransferPaneId, const transfer::FileUri&)>;
+    using PaneNavigatedCallback = std::function<void(TransferPaneId, const transfer::FileUri &)>;
     using OpenRemoteSessionCallback = std::function<void(std::string)>;
     using StatusCallback = std::function<void(std::wstring)>;
     using PaneActionCallback = std::function<void(TransferPaneId, ViewRecoveryAction)>;
@@ -43,8 +43,8 @@ public:
     TransferPage();
     ~TransferPage();
 
-    TransferPage(const TransferPage&) = delete;
-    TransferPage& operator=(const TransferPage&) = delete;
+    TransferPage(const TransferPage &) = delete;
+    TransferPage &operator=(const TransferPage &) = delete;
 
     bool Create(HWND parent, HINSTANCE instance);
     void SetBounds(int x, int y, int width, int height);
@@ -65,9 +65,8 @@ public:
 
     // 窗格端点只用于目录快照；实际复制统一提交给 TransferManager，源/目标端点由
     // TransferManager 的 resolver 决定，避免浏览会话被传输线程并发使用。
-    bool BindPaneEndpoint(TransferPaneId id,
-                          std::shared_ptr<transfer::IFileEndpoint> endpoint,
-                          transfer::FileUri location);
+    bool
+    BindPaneEndpoint(TransferPaneId id, std::shared_ptr<transfer::IFileEndpoint> endpoint, transfer::FileUri location);
     void SetPaneViewState(TransferPaneId id, ViewState state);
     void SetPaneActionCallback(PaneActionCallback callback);
     bool NavigatePane(TransferPaneId id, transfer::FileUri location);
@@ -108,7 +107,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::ui

@@ -14,56 +14,70 @@
 #include <string_view>
 #include <vector>
 
-namespace SLink::ui {
+namespace SLink::ui
+{
 
-enum class TerminalInputOrigin {
+enum class TerminalInputOrigin
+{
     User,
     Protocol,
 };
 
-struct TerminalInputEvent {
+struct TerminalInputEvent
+{
     std::string_view bytes;
     TerminalInputOrigin origin{TerminalInputOrigin::User};
 };
 
-struct TerminalTransportSnapshot {
+struct TerminalTransportSnapshot
+{
     terminal::TerminalEncoding encoding{terminal::TerminalEncoding::Utf8};
     std::uint64_t generation{};
 };
 
-struct TerminalFeedStatistics {
+struct TerminalFeedStatistics
+{
     std::size_t pending_bytes{}, pending_blocks{};
 };
 
 // UI线程诊断：仅统计已知自有载荷，不冒充libvterm/字体/分配器或整个进程的总内存。
-struct TerminalMemoryStatistics {
+struct TerminalMemoryStatistics
+{
     std::size_t screen_cell_bytes{}, scrollback_bytes{}, back_buffer_bytes{};
     std::size_t pending_feed_bytes{}, pending_feed_capacity_bytes{};
 };
 
-struct TerminalFeedSchedulingStatistics {
+struct TerminalFeedSchedulingStatistics
+{
     std::uint64_t dispatches{}, chunks{};
     std::size_t maximum_dispatch_bytes{}, registered_controls{};
     bool timer_active{};
 };
 
 // 候选绑定到当前本机命令区及已到达输出；不是远端 Readline 的权威快照。
-struct TerminalCompletionSnapshot {
+struct TerminalCompletionSnapshot
+{
     std::wstring prefix;
     std::uint64_t input_revision{}, output_generation{}, model_generation{}, tracker_revision{};
     TerminalTransportSnapshot transport;
     terminal::CursorPosition cursor;
     terminal::WorkingDirectorySnapshot directory;
     std::size_t rows{}, columns{};
-    ~TerminalCompletionSnapshot() {
+    ~TerminalCompletionSnapshot()
+    {
         if (!prefix.empty())
+        {
             SecureZeroMemory(prefix.data(), prefix.size() * sizeof(wchar_t));
+        }
         if (!directory.path.empty())
+        {
             SecureZeroMemory(directory.path.data(), directory.path.size());
+        }
     }
 };
 
-class TerminalControl final {
+class TerminalControl final
+{
 public:
     using InputCallback = std::function<void(TerminalInputEvent)>;
     using InputEnqueueCallback = std::function<bool(TerminalInputEvent)>;
@@ -73,7 +87,8 @@ public:
     using CompletionAcceptCallback = std::function<bool(std::uint64_t)>;
     // 仅主动按 Esc 且候选仍可见时调用；失焦、重绘、换页和按键自动重复不算拒绝。
     using CompletionRejectCallback = std::function<void(std::uint64_t)>;
-    struct CompletionSuggestion {
+    struct CompletionSuggestion
+    {
         std::wstring suffix;
         CompletionAcceptCallback accept;
         CompletionRejectCallback reject;
@@ -82,15 +97,20 @@ public:
         CompletionSuggestion(std::wstring_view text,
                              CompletionAcceptCallback callback,
                              CompletionRejectCallback dismissed = {})
-            : suffix(text), accept(std::move(callback)), reject(std::move(dismissed)) {}
-        CompletionSuggestion(CompletionSuggestion&& other) noexcept {
+            : suffix(text), accept(std::move(callback)), reject(std::move(dismissed))
+        {
+        }
+        CompletionSuggestion(CompletionSuggestion &&other) noexcept
+        {
             suffix.swap(other.suffix);
             accept = std::move(other.accept);
             reject = std::move(other.reject);
             expires_at = other.expires_at;
         }
-        CompletionSuggestion& operator=(CompletionSuggestion&& other) noexcept {
-            if (this != &other) {
+        CompletionSuggestion &operator=(CompletionSuggestion &&other) noexcept
+        {
+            if (this != &other)
+            {
                 Wipe();
                 suffix.swap(other.suffix);
                 accept = std::move(other.accept);
@@ -99,16 +119,20 @@ public:
             }
             return *this;
         }
-        CompletionSuggestion(const CompletionSuggestion&) = delete;
-        CompletionSuggestion& operator=(const CompletionSuggestion&) = delete;
-        ~CompletionSuggestion() {
+        CompletionSuggestion(const CompletionSuggestion &) = delete;
+        CompletionSuggestion &operator=(const CompletionSuggestion &) = delete;
+        ~CompletionSuggestion()
+        {
             Wipe();
         }
 
     private:
-        void Wipe() noexcept {
+        void Wipe() noexcept
+        {
             if (!suffix.empty())
+            {
                 SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+            }
             suffix.clear();
         }
     };
@@ -116,13 +140,13 @@ public:
     // 整批终端字节解析完成后异步确认，同一 UI 线程的不同终端也串行展示。
     // 未设置回调时控件自行显示确认框。
     // 回调可继续泵消息或关闭控件；远端读取剪贴板的请求始终拒绝。
-    using Osc52PromptCallback = std::function<bool(const terminal::TerminalEvent&)>;
+    using Osc52PromptCallback = std::function<bool(const terminal::TerminalEvent &)>;
 
     TerminalControl();
     ~TerminalControl();
 
-    TerminalControl(const TerminalControl&) = delete;
-    TerminalControl& operator=(const TerminalControl&) = delete;
+    TerminalControl(const TerminalControl &) = delete;
+    TerminalControl &operator=(const TerminalControl &) = delete;
 
     bool Create(HWND parent, HINSTANCE instance, int control_id);
     void SetBounds(int x, int y, int width, int height);
@@ -171,8 +195,8 @@ public:
     [[nodiscard]] bool completion_query_allowed() const noexcept;
     void RequestCompletionQuery();
     void EnableClientCompletion(bool enabled, std::function<void(std::string)> submitted = {});
-    void EnableClientCompletionWithContext(
-        bool enabled, std::function<void(terminal::SubmittedClientCommand)> submitted);
+    void EnableClientCompletionWithContext(bool enabled,
+                                           std::function<void(terminal::SubmittedClientCommand)> submitted);
     void SetCompletionVerifiedHomeDirectory(std::string_view home);
     [[nodiscard]] terminal::WorkingDirectorySnapshot completion_working_directory() const;
     // 仅连接/重连建立新身份时调用；编码、清空历史和开关只失效当前行。
@@ -180,9 +204,9 @@ public:
     [[nodiscard]] std::optional<TerminalCompletionSnapshot> CaptureClientCompletion();
     // enqueue 必须只复制到有界输入队列，异常须保证未入队；不得重入窗口/等待网络/唤醒。
     // 返回成功后由调用者在锁外唤醒，避免后缀与紧随的 Enter 跨通道乱序。
-    bool TryAcceptClientCompletion(const TerminalCompletionSnapshot& expected,
+    bool TryAcceptClientCompletion(const TerminalCompletionSnapshot &expected,
                                    std::wstring_view suffix,
-                                   const std::function<bool(std::string_view)>& enqueue);
+                                   const std::function<bool(std::string_view)> &enqueue);
     bool SetCompletionSuggestion(std::wstring suffix,
                                  std::uint64_t expected_revision,
                                  std::wstring_view expected_prefix,
@@ -214,7 +238,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::ui

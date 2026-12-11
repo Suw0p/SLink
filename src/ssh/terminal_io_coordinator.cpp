@@ -12,677 +12,864 @@
 #include <utility>
 #include <vector>
 
-namespace SLink::ssh {
-namespace {
-void Wipe(std::string& value) noexcept {
-    volatile char* at = value.data();
-    for (std::size_t i = 0; i < value.size(); ++i)
-        at[i] = 0;
-    value.clear();
+namespace SLink::ssh
+{
+namespace
+{
+void Wipe(std::string &sValue) noexcept
+{
+    volatile char *pAt = sValue.data();
+    for (std::size_t nI = 0; nI < sValue.size(); ++nI)
+    {
+        pAt[nI] = 0;
+    }
+    sValue.clear();
 }
-void MoveText(std::string& target, std::string& source) noexcept {
-    const auto old_size = source.size();
-    const auto* old_data = source.data();
-    Wipe(target);
-    target = std::move(source);
-    if (source.data() == old_data) {
+void MoveText(std::string &sTarget, std::string &sSource) noexcept
+{
+    const auto tOldSize = sSource.size();
+    const auto *pOldData = sSource.data();
+    Wipe(sTarget);
+    sTarget = std::move(sSource);
+    if (sSource.data() == pOldData)
+    {
         // Restore only a live string's legal writable range; do not touch heap
         // storage that was transferred to target. Match the protocol's SSO wipe.
-        if (source.capacity() < old_size)
+        if (sSource.capacity() < tOldSize)
+        {
             std::terminate();
-        source.resize(old_size, '\0');
+        }
+        sSource.resize(tOldSize, '\0');
     }
-    Wipe(source);
+    Wipe(sSource);
 }
-bool Read(TerminalIoKind kind) {
-    return kind == TerminalIoKind::PtyRead || kind == TerminalIoKind::AuxiliaryRead;
+bool Read(TerminalIoKind tKind)
+{
+    return tKind == TerminalIoKind::PtyRead || tKind == TerminalIoKind::AuxiliaryRead;
 }
-bool Write(TerminalIoKind kind) {
-    return kind == TerminalIoKind::PtyWrite || kind == TerminalIoKind::AuxiliaryWrite;
+bool Write(TerminalIoKind tKind)
+{
+    return tKind == TerminalIoKind::PtyWrite || tKind == TerminalIoKind::AuxiliaryWrite;
 }
-bool Auxiliary(TerminalIoKind kind) {
-    return kind == TerminalIoKind::AuxiliaryOpen || kind == TerminalIoKind::AuxiliaryRead ||
-           kind == TerminalIoKind::AuxiliaryWrite || kind == TerminalIoKind::AuxiliaryClose;
+bool Auxiliary(TerminalIoKind tKind)
+{
+    return tKind == TerminalIoKind::AuxiliaryOpen || tKind == TerminalIoKind::AuxiliaryRead ||
+           tKind == TerminalIoKind::AuxiliaryWrite || tKind == TerminalIoKind::AuxiliaryClose;
 }
-TerminalIoCoordinator::TimePoint Deadline(TerminalIoCoordinator::TimePoint now,
-                                          std::chrono::milliseconds delay) {
-    return now > TerminalIoCoordinator::TimePoint::max() - delay
-               ? TerminalIoCoordinator::TimePoint::max()
-               : now + delay;
+TerminalIoCoordinator::TimePoint Deadline(TerminalIoCoordinator::TimePoint tNow, std::chrono::milliseconds tDelay)
+{
+    return tNow > TerminalIoCoordinator::TimePoint::max() - tDelay ? TerminalIoCoordinator::TimePoint::max()
+                                                                   : tNow + tDelay;
 }
-Status Error(ErrorCode code, const wchar_t* text) {
-    return {code, text};
+Status Error(ErrorCode tCode, const wchar_t *pText)
+{
+    return {tCode, pText};
 }
 } // namespace
 
-TerminalIoRequest::TerminalIoRequest(TerminalIoKind kind_value,
-                                     std::uint64_t channel_value,
-                                     std::uint64_t tag_value,
-                                     std::string_view payload_value,
-                                     std::size_t read_size_value,
-                                     bool stderr_value,
-                                     std::uint32_t columns_value,
-                                     std::uint32_t rows_value,
-                                     std::chrono::milliseconds timeout_value)
-    : kind(kind_value), channel(channel_value), user_tag(tag_value), read_size(read_size_value),
-      stderr_stream(stderr_value), columns(columns_value), rows(rows_value),
-      timeout(timeout_value) {
-    try {
-        payload.assign(payload_value);
-    } catch (...) {
+TerminalIoRequest::TerminalIoRequest(TerminalIoKind tKindValue,
+                                     std::uint64_t nChannelValue,
+                                     std::uint64_t nTagValue,
+                                     std::string_view sPayloadValue,
+                                     std::size_t nReadSizeValue,
+                                     bool bStderrValue,
+                                     std::uint32_t nColumnsValue,
+                                     std::uint32_t nRowsValue,
+                                     std::chrono::milliseconds tTimeoutValue)
+    : kind(tKindValue), channel(nChannelValue), user_tag(nTagValue), read_size(nReadSizeValue),
+      stderr_stream(bStderrValue), columns(nColumnsValue), rows(nRowsValue), timeout(tTimeoutValue)
+{
+    try
+    {
+        payload.assign(sPayloadValue);
+    }
+    catch (...)
+    {
         Wipe(payload);
         throw;
     }
 }
-TerminalIoRequest::TerminalIoRequest(const TerminalIoRequest& other)
-    : TerminalIoRequest(other.kind,
-                        other.channel,
-                        other.user_tag,
-                        other.payload,
-                        other.read_size,
-                        other.stderr_stream,
-                        other.columns,
-                        other.rows,
-                        other.timeout) {}
-TerminalIoRequest& TerminalIoRequest::operator=(const TerminalIoRequest& other) {
-    if (this != &other) {
-        TerminalIoRequest replacement(other);
-        *this = std::move(replacement);
+TerminalIoRequest::TerminalIoRequest(const TerminalIoRequest &tOther)
+    : TerminalIoRequest(tOther.kind,
+                        tOther.channel,
+                        tOther.user_tag,
+                        tOther.payload,
+                        tOther.read_size,
+                        tOther.stderr_stream,
+                        tOther.columns,
+                        tOther.rows,
+                        tOther.timeout)
+{
+}
+TerminalIoRequest &TerminalIoRequest::operator=(const TerminalIoRequest &tOther)
+{
+    if (this != &tOther)
+    {
+        TerminalIoRequest tReplacement(tOther);
+        *this = std::move(tReplacement);
     }
     return *this;
 }
-TerminalIoRequest::TerminalIoRequest(TerminalIoRequest&& other) noexcept {
-    *this = std::move(other);
+TerminalIoRequest::TerminalIoRequest(TerminalIoRequest &&tOther) noexcept
+{
+    *this = std::move(tOther);
 }
-TerminalIoRequest& TerminalIoRequest::operator=(TerminalIoRequest&& other) noexcept {
-    if (this != &other) {
-        kind = other.kind;
-        channel = other.channel;
-        user_tag = other.user_tag;
-        read_size = other.read_size;
-        stderr_stream = other.stderr_stream;
-        columns = other.columns;
-        rows = other.rows;
-        timeout = other.timeout;
-        MoveText(payload, other.payload);
+TerminalIoRequest &TerminalIoRequest::operator=(TerminalIoRequest &&tOther) noexcept
+{
+    if (this != &tOther)
+    {
+        kind = tOther.kind;
+        channel = tOther.channel;
+        user_tag = tOther.user_tag;
+        read_size = tOther.read_size;
+        stderr_stream = tOther.stderr_stream;
+        columns = tOther.columns;
+        rows = tOther.rows;
+        timeout = tOther.timeout;
+        MoveText(payload, tOther.payload);
     }
     return *this;
 }
-TerminalIoRequest::~TerminalIoRequest() {
+TerminalIoRequest::~TerminalIoRequest()
+{
     Wipe(payload);
 }
 
-TerminalIoCoordinator::Event::Event(Event&& other) noexcept {
-    *this = std::move(other);
+TerminalIoCoordinator::Event::Event(Event &&tOther) noexcept
+{
+    *this = std::move(tOther);
 }
-TerminalIoCoordinator::Event& TerminalIoCoordinator::Event::operator=(Event&& other) noexcept {
-    if (this != &other) {
-        kind = other.kind;
-        operation = other.operation;
-        ticket = other.ticket;
-        channel = other.channel;
-        user_tag = other.user_tag;
-        transferred = other.transferred;
-        eof = other.eof;
-        MoveText(data, other.data);
-        status = std::move(other.status);
+TerminalIoCoordinator::Event &TerminalIoCoordinator::Event::operator=(Event &&tOther) noexcept
+{
+    if (this != &tOther)
+    {
+        kind = tOther.kind;
+        operation = tOther.operation;
+        ticket = tOther.ticket;
+        channel = tOther.channel;
+        user_tag = tOther.user_tag;
+        transferred = tOther.transferred;
+        eof = tOther.eof;
+        MoveText(data, tOther.data);
+        status = std::move(tOther.status);
     }
     return *this;
 }
-TerminalIoCoordinator::Event::~Event() {
+TerminalIoCoordinator::Event::~Event()
+{
     Wipe(data);
 }
 
-class TerminalIoCoordinator::Impl {
+class TerminalIoCoordinator::Impl
+{
 public:
-    struct Task {
-        TerminalIoRequest request;
-        std::uint64_t ticket{}, eligible_round{};
-        std::size_t charge{}, offset{}, window{};
-        std::vector<std::byte> read_buffer;
-        std::atomic_bool cancelled{};
-        bool started{};
-        WaitDirection last_wait{WaitDirection::none};
-        std::optional<TimePoint> deadline, pin_deadline;
-        ~Task() {
-            volatile std::byte* at = read_buffer.data();
-            for (std::size_t i = 0; i < read_buffer.size(); ++i)
-                at[i] = std::byte{};
+    struct TTask
+    {
+        TerminalIoRequest m_tRequest;
+        std::uint64_t m_nTicket{};
+        std::uint64_t m_nEligibleRound{};
+        std::size_t m_nCharge{};
+        std::size_t m_tOffset{};
+        std::size_t m_tWindow{};
+        std::vector<std::byte> m_arReadBuffer;
+        std::atomic_bool m_bCancelled{};
+        bool m_bStarted{};
+        WaitDirection m_tLastWait{WaitDirection::none};
+        std::optional<TimePoint> m_tDeadline, m_tPinDeadline;
+        ~TTask()
+        {
+            volatile std::byte *pAt = m_arReadBuffer.data();
+            for (std::size_t nI = 0; nI < m_arReadBuffer.size(); ++nI)
+            {
+                pAt[nI] = std::byte{};
+            }
         }
     };
-    struct AuxiliaryState {
-        bool opened{}, closing{}, closed{};
+    struct AuxiliaryState
+    {
+        bool m_bOpened{};
+        bool m_tClosing{};
+        bool m_tClosed{};
     };
-    explicit Impl(Options value, Wake notify) : options(value), wake(std::move(notify)) {
-        if (!options.maximum_requests || options.maximum_requests > 1024 ||
-            !options.maximum_queued_bytes || options.maximum_queued_bytes > 4 * 1024 * 1024 ||
-            !options.maximum_payload_bytes || options.maximum_payload_bytes > 64 * 1024 ||
-            !options.maximum_auxiliary_channels || options.maximum_auxiliary_channels > 16 ||
-            !options.maximum_calls_per_pump || options.maximum_calls_per_pump > 128 ||
-            !options.maximum_bytes_per_pump || options.maximum_bytes_per_pump > 4 * 1024 * 1024 ||
-            !options.maximum_chunk_bytes || options.maximum_chunk_bytes > 64 * 1024 ||
-            options.maximum_chunk_bytes > options.maximum_bytes_per_pump ||
-            options.native_pending_timeout <= std::chrono::milliseconds::zero() ||
-            options.native_pending_timeout > std::chrono::minutes(1) ||
-            options.auxiliary_close_timeout <= std::chrono::milliseconds::zero() ||
-            options.auxiliary_close_timeout > std::chrono::minutes(1))
+    explicit Impl(Options tValue, Wake tNotify) : m_tOptions(tValue), m_tWake(std::move(tNotify))
+    {
+        if (!m_tOptions.maximum_requests || m_tOptions.maximum_requests > 1024 || !m_tOptions.maximum_queued_bytes ||
+            m_tOptions.maximum_queued_bytes > 4 * 1024 * 1024 || !m_tOptions.maximum_payload_bytes ||
+            m_tOptions.maximum_payload_bytes > 64 * 1024 || !m_tOptions.maximum_auxiliary_channels ||
+            m_tOptions.maximum_auxiliary_channels > 16 || !m_tOptions.maximum_calls_per_pump ||
+            m_tOptions.maximum_calls_per_pump > 128 || !m_tOptions.maximum_bytes_per_pump ||
+            m_tOptions.maximum_bytes_per_pump > 4 * 1024 * 1024 || !m_tOptions.maximum_chunk_bytes ||
+            m_tOptions.maximum_chunk_bytes > 64 * 1024 ||
+            m_tOptions.maximum_chunk_bytes > m_tOptions.maximum_bytes_per_pump ||
+            m_tOptions.native_pending_timeout <= std::chrono::milliseconds::zero() ||
+            m_tOptions.native_pending_timeout > std::chrono::minutes(1) ||
+            m_tOptions.auxiliary_close_timeout <= std::chrono::milliseconds::zero() ||
+            m_tOptions.auxiliary_close_timeout > std::chrono::minutes(1))
+        {
             throw std::invalid_argument("Invalid terminal I/O coordinator limits");
+        }
     }
-    Options options;
-    Wake wake;
+    Options m_tOptions;
+    Wake m_tWake;
     mutable std::mutex mutex;
-    std::deque<std::shared_ptr<Task>> queue;
-    std::map<std::uint64_t, std::shared_ptr<Task>> tasks;
+    std::deque<std::shared_ptr<TTask>> m_arQueue;
+    std::map<std::uint64_t, std::shared_ptr<TTask>> m_arTasks;
     // Bounded identities are not automatically recycled after retirement.
-    std::map<std::uint64_t, AuxiliaryState> auxiliaries;
-    std::size_t bytes{};
-    std::uint64_t next_ticket{}, round{};
-    std::atomic_bool fenced{};
-    std::shared_ptr<Task> pinned, recovery, recovery_cause;
-    Status recovery_status;
-    std::thread::id owner;
-    std::atomic_flag pumping = ATOMIC_FLAG_INIT;
+    std::map<std::uint64_t, AuxiliaryState> m_arAuxiliaries;
+    std::size_t m_nBytes{};
+    std::uint64_t m_nNextTicket{};
+    std::uint64_t m_nRound{};
+    std::atomic_bool m_bFenced{};
+    std::shared_ptr<TTask> m_pPinned, m_tRecovery, m_tRecoveryCause;
+    Status m_tRecoveryStatus;
+    std::thread::id m_tOwner;
+    std::atomic_flag m_tPumping = ATOMIC_FLAG_INIT;
 
-    void Notify() noexcept {
-        try {
-            if (wake)
-                wake();
-        } catch (...) {}
-    }
-    void Emit(Event event, const Sink& sink) {
-        if (sink)
-            sink(std::move(event));
-    }
-    Event MakeEvent(const Task& task, EventKind kind, Status status = {}) {
-        Event event;
-        event.kind = kind;
-        event.operation = task.request.kind;
-        event.ticket = task.ticket;
-        event.channel = task.request.channel;
-        event.user_tag = task.request.user_tag;
-        event.transferred = task.offset;
-        event.status = std::move(status);
-        return event;
-    }
-    void Release(const std::shared_ptr<Task>& task) {
-        std::lock_guard lock(mutex);
-        if (tasks.erase(task->ticket))
-            bytes -= task->charge;
-    }
-    void Requeue(const std::shared_ptr<Task>& task) {
-        std::lock_guard lock(mutex);
-        queue.push_back(task);
-    }
-    std::shared_ptr<Task> Take() {
-        std::lock_guard lock(mutex);
-        const auto count = queue.size();
-        for (std::size_t i = 0; i < count; ++i) {
-            auto task = std::move(queue.front());
-            queue.pop_front();
-            bool eligible = task->eligible_round <= round;
-            if (Auxiliary(task->request.kind)) {
-                const auto& state = auxiliaries.at(task->request.channel);
-                if ((Read(task->request.kind) || Write(task->request.kind)) && !state.opened &&
-                    !state.closed && !task->cancelled.load())
-                    eligible = false;
+    void Notify() noexcept
+    {
+        try
+        {
+            if (m_tWake)
+            {
+                m_tWake();
             }
-            if (eligible && Write(task->request.kind)) {
+        }
+        catch (...)
+        {
+        }
+    }
+    void Emit(Event tEvent, const Sink &tSink)
+    {
+        if (tSink)
+        {
+            tSink(std::move(tEvent));
+        }
+    }
+    Event MakeEvent(const TTask &tTask, EventKind tKind, Status tStatus = {})
+    {
+        Event tEvent;
+        tEvent.kind = tKind;
+        tEvent.operation = tTask.m_tRequest.kind;
+        tEvent.ticket = tTask.m_nTicket;
+        tEvent.channel = tTask.m_tRequest.channel;
+        tEvent.user_tag = tTask.m_tRequest.user_tag;
+        tEvent.transferred = tTask.m_tOffset;
+        tEvent.status = std::move(tStatus);
+        return tEvent;
+    }
+    void Release(const std::shared_ptr<TTask> &pTask)
+    {
+        std::lock_guard tLock(mutex);
+        if (m_arTasks.erase(pTask->m_nTicket))
+        {
+            m_nBytes -= pTask->m_nCharge;
+        }
+    }
+    void Requeue(const std::shared_ptr<TTask> &pTask)
+    {
+        std::lock_guard tLock(mutex);
+        m_arQueue.push_back(pTask);
+    }
+    std::shared_ptr<TTask> Take()
+    {
+        std::lock_guard tLock(mutex);
+        const auto tCount = m_arQueue.size();
+        for (std::size_t nI = 0; nI < tCount; ++nI)
+        {
+            auto tTask = std::move(m_arQueue.front());
+            m_arQueue.pop_front();
+            bool bEligible = tTask->m_nEligibleRound <= m_nRound;
+            if (Auxiliary(tTask->m_tRequest.kind))
+            {
+                const auto &tState = m_arAuxiliaries.at(tTask->m_tRequest.channel);
+                if ((Read(tTask->m_tRequest.kind) || Write(tTask->m_tRequest.kind)) && !tState.m_bOpened &&
+                    !tState.m_tClosed && !tTask->m_bCancelled.load())
+                {
+                    bEligible = false;
+                }
+            }
+            if (bEligible && Write(tTask->m_tRequest.kind))
+            {
                 // A native short write ends only that edge, not the logical
                 // byte-stream message. Fairness must not splice a later frame
                 // into its remainder. The bounded task map is in ticket order.
-                for (const auto& [ticket, earlier] : tasks) {
-                    if (ticket >= task->ticket) break;
-                    if (earlier->request.kind == task->request.kind &&
-                        earlier->request.channel == task->request.channel) {
-                        eligible = false;
+                for (const auto &[ticket, earlier] : m_arTasks)
+                {
+                    if (ticket >= tTask->m_nTicket)
+                    {
+                        break;
+                    }
+                    if (earlier->m_tRequest.kind == tTask->m_tRequest.kind &&
+                        earlier->m_tRequest.channel == tTask->m_tRequest.channel)
+                    {
+                        bEligible = false;
                         break;
                     }
                 }
             }
-            if (eligible)
-                return task;
-            queue.push_back(std::move(task));
+            if (bEligible)
+            {
+                return tTask;
+            }
+            m_arQueue.push_back(std::move(tTask));
         }
         return {};
     }
-    bool ClosedAuxiliary(const Task& task) {
-        if (!Auxiliary(task.request.kind))
-            return false;
-        std::lock_guard lock(mutex);
-        return auxiliaries.at(task.request.channel).closed;
-    }
-    void AbandonUnstartedOpen(const Task& task) {
-        std::lock_guard lock(mutex);
-        auto& state = auxiliaries.at(task.request.channel);
-        state.closed = true;
-        for (const auto& row : tasks)
-            if (Auxiliary(row.second->request.kind) &&
-                row.second->request.channel == task.request.channel)
-                row.second->cancelled.store(true);
-    }
-    void
-    Fence(const std::shared_ptr<Task>& current, const Sink& sink, const wchar_t* message,
-          const Status* cause = nullptr) noexcept {
-        if (fenced.exchange(true))
-            return;
-        // Never free parameters possibly borrowed by an interrupted native op.
-        if (current)
-            pinned = current;
+    bool ClosedAuxiliary(const TTask &tTask)
+    {
+        if (!Auxiliary(tTask.m_tRequest.kind))
         {
-            std::lock_guard lock(mutex);
-            queue.clear();
-            for (auto it = tasks.begin(); it != tasks.end();) {
-                if (it->second == pinned || it->second == recovery_cause) {
-                    ++it;
-                    continue;
-                }
-                bytes -= it->second->charge;
-                it = tasks.erase(it);
+            return false;
+        }
+        std::lock_guard tLock(mutex);
+        return m_arAuxiliaries.at(tTask.m_tRequest.channel).m_tClosed;
+    }
+    void AbandonUnstartedOpen(const TTask &tTask)
+    {
+        std::lock_guard tLock(mutex);
+        auto &tState = m_arAuxiliaries.at(tTask.m_tRequest.channel);
+        tState.m_tClosed = true;
+        for (const auto &tRow : m_arTasks)
+        {
+            if (Auxiliary(tRow.second->m_tRequest.kind) && tRow.second->m_tRequest.channel == tTask.m_tRequest.channel)
+            {
+                tRow.second->m_bCancelled.store(true);
             }
         }
-        try {
-            Event event = current ? MakeEvent(*current, EventKind::Fenced) : Event{};
-            event.status = cause && !*cause ? *cause : Error(ErrorCode::protocol_error, message);
-            Emit(std::move(event), sink);
-        } catch (...) {}
     }
-    void Retire(const std::shared_ptr<Task>& cause, TimePoint now, Status status) {
-        if (cause->request.kind == TerminalIoKind::AuxiliaryClose)
-            throw std::logic_error("Cannot recursively retire auxiliary close");
-        auto close = std::make_shared<Task>();
-        close->request.kind = TerminalIoKind::AuxiliaryClose;
-        close->request.channel = cause->request.channel;
-        close->request.user_tag = cause->request.user_tag;
-        close->ticket = cause->ticket;
-        close->deadline = Deadline(now, options.auxiliary_close_timeout);
+    void Fence(const std::shared_ptr<TTask> &pCurrent,
+               const Sink &tSink,
+               const wchar_t *pMessage,
+               const Status *pCause = nullptr) noexcept
+    {
+        if (m_bFenced.exchange(true))
         {
-            std::lock_guard lock(mutex);
-            auxiliaries.at(cause->request.channel).closing = true;
-            for (const auto& row : tasks)
-                if (Auxiliary(row.second->request.kind) &&
-                    row.second->request.channel == cause->request.channel && row.second != cause)
-                    row.second->cancelled.store(true);
+            return;
         }
-        recovery = std::move(close);
-        recovery_cause = cause;
-        recovery_status = std::move(status);
-        pinned.reset();
+        // Never free parameters possibly borrowed by an interrupted native op.
+        if (pCurrent)
+        {
+            m_pPinned = pCurrent;
+        }
+        {
+            std::lock_guard tLock(mutex);
+            m_arQueue.clear();
+            for (auto tIt = m_arTasks.begin(); tIt != m_arTasks.end();)
+            {
+                if (tIt->second == m_pPinned || tIt->second == m_tRecoveryCause)
+                {
+                    ++tIt;
+                    continue;
+                }
+                m_nBytes -= tIt->second->m_nCharge;
+                tIt = m_arTasks.erase(tIt);
+            }
+        }
+        try
+        {
+            Event tEvent = pCurrent ? MakeEvent(*pCurrent, EventKind::Fenced) : Event{};
+            tEvent.status = pCause && !*pCause ? *pCause : Error(ErrorCode::protocol_error, pMessage);
+            Emit(std::move(tEvent), tSink);
+        }
+        catch (...)
+        {
+        }
     }
-    TerminalIoOperation View(Task& task) {
-        TerminalIoOperation operation{
-            task.request.kind, task.ticket, task.request.channel, task.request.user_tag};
-        if (Write(task.request.kind))
-            operation.input =
-                std::as_bytes(std::span(task.request.payload.data() + task.offset, task.window));
-        if (Read(task.request.kind))
-            operation.output = std::span(task.read_buffer).first(task.window);
-        if (task.request.kind == TerminalIoKind::AuxiliaryOpen)
-            operation.command = task.request.payload;
-        operation.columns = task.request.columns;
-        operation.rows = task.request.rows;
-        operation.stderr_stream = task.request.stderr_stream;
-        return operation;
+    void Retire(const std::shared_ptr<TTask> &pCause, TimePoint tNow, Status tStatus)
+    {
+        if (pCause->m_tRequest.kind == TerminalIoKind::AuxiliaryClose)
+        {
+            throw std::logic_error("Cannot recursively retire auxiliary close");
+        }
+        auto tClose = std::make_shared<TTask>();
+        tClose->m_tRequest.kind = TerminalIoKind::AuxiliaryClose;
+        tClose->m_tRequest.channel = pCause->m_tRequest.channel;
+        tClose->m_tRequest.user_tag = pCause->m_tRequest.user_tag;
+        tClose->m_nTicket = pCause->m_nTicket;
+        tClose->m_tDeadline = Deadline(tNow, m_tOptions.auxiliary_close_timeout);
+        {
+            std::lock_guard tLock(mutex);
+            m_arAuxiliaries.at(pCause->m_tRequest.channel).m_tClosing = true;
+            for (const auto &tRow : m_arTasks)
+            {
+                if (Auxiliary(tRow.second->m_tRequest.kind) &&
+                    tRow.second->m_tRequest.channel == pCause->m_tRequest.channel && tRow.second != pCause)
+                {
+                    tRow.second->m_bCancelled.store(true);
+                }
+            }
+        }
+        m_tRecovery = std::move(tClose);
+        m_tRecoveryCause = pCause;
+        m_tRecoveryStatus = std::move(tStatus);
+        m_pPinned.reset();
     }
-    bool Valid(const Task& task, const TerminalIoStep& step) const {
-        if (static_cast<unsigned>(step.state) >
-                static_cast<unsigned>(TerminalIoStepState::NativeFailure) ||
-            static_cast<unsigned>(step.wait_for) > 3)
+    TerminalIoOperation View(TTask &tTask)
+    {
+        TerminalIoOperation tOperation{
+            tTask.m_tRequest.kind, tTask.m_nTicket, tTask.m_tRequest.channel, tTask.m_tRequest.user_tag};
+        if (Write(tTask.m_tRequest.kind))
+        {
+            tOperation.input =
+                std::as_bytes(std::span(tTask.m_tRequest.payload.data() + tTask.m_tOffset, tTask.m_tWindow));
+        }
+        if (Read(tTask.m_tRequest.kind))
+        {
+            tOperation.output = std::span(tTask.m_arReadBuffer).first(tTask.m_tWindow);
+        }
+        if (tTask.m_tRequest.kind == TerminalIoKind::AuxiliaryOpen)
+        {
+            tOperation.command = tTask.m_tRequest.payload;
+        }
+        tOperation.columns = tTask.m_tRequest.columns;
+        tOperation.rows = tTask.m_tRequest.rows;
+        tOperation.stderr_stream = tTask.m_tRequest.stderr_stream;
+        return tOperation;
+    }
+    bool Valid(const TTask &tTask, const TerminalIoStep &tStep) const
+    {
+        if (static_cast<unsigned>(tStep.state) > static_cast<unsigned>(TerminalIoStepState::NativeFailure) ||
+            static_cast<unsigned>(tStep.wait_for) > 3)
+        {
             return false;
-        if (step.state != TerminalIoStepState::Complete)
-            return step.transferred == 0 && !step.eof &&
-                   ((step.state != TerminalIoStepState::Yield &&
-                     step.state != TerminalIoStepState::BusinessFailure) ||
-                    step.wait_for == WaitDirection::none);
-        if (Read(task.request.kind))
-            return step.transferred <= task.window;
-        if (Write(task.request.kind))
-            return step.transferred > 0 && step.transferred <= task.window && !step.eof;
-        return step.transferred == 0 && !step.eof;
+        }
+        if (tStep.state != TerminalIoStepState::Complete)
+        {
+            return tStep.transferred == 0 && !tStep.eof &&
+                   ((tStep.state != TerminalIoStepState::Yield &&
+                     tStep.state != TerminalIoStepState::BusinessFailure) ||
+                    tStep.wait_for == WaitDirection::none);
+        }
+        if (Read(tTask.m_tRequest.kind))
+        {
+            return tStep.transferred <= tTask.m_tWindow;
+        }
+        if (Write(tTask.m_tRequest.kind))
+        {
+            return tStep.transferred > 0 && tStep.transferred <= tTask.m_tWindow && !tStep.eof;
+        }
+        return tStep.transferred == 0 && !tStep.eof;
     }
 };
 
-TerminalIoCoordinator::TerminalIoCoordinator() : TerminalIoCoordinator(Options{}) {}
-TerminalIoCoordinator::TerminalIoCoordinator(Options options, Wake wake)
-    : impl_(std::make_unique<Impl>(options, std::move(wake))) {}
+TerminalIoCoordinator::TerminalIoCoordinator() : TerminalIoCoordinator(Options{})
+{
+}
+TerminalIoCoordinator::TerminalIoCoordinator(Options tOptions, Wake tWake)
+    : m_pImpl(std::make_unique<Impl>(tOptions, std::move(tWake)))
+{
+}
 TerminalIoCoordinator::~TerminalIoCoordinator() = default;
 
-std::optional<std::uint64_t> TerminalIoCoordinator::Enqueue(TerminalIoRequest request) {
-    const auto kind = request.kind;
-    const bool valid_kind =
-        static_cast<unsigned>(kind) <= static_cast<unsigned>(TerminalIoKind::Keepalive);
-    const bool valid =
-        valid_kind &&
-        (kind == TerminalIoKind::Keepalive ? request.channel == 0 : request.channel > 0) &&
-        request.timeout >= std::chrono::milliseconds::zero() &&
-        request.timeout <= std::chrono::minutes(1) &&
-        request.payload.size() <= impl_->options.maximum_payload_bytes &&
-        ((Write(kind) || kind == TerminalIoKind::AuxiliaryOpen) ? !request.payload.empty()
-                                                                : request.payload.empty()) &&
-        (kind != TerminalIoKind::AuxiliaryOpen ||
-         request.payload.find('\0') == std::string::npos) &&
-        (!Read(kind) ||
-         (request.read_size > 0 && request.read_size <= impl_->options.maximum_chunk_bytes)) &&
-        (Read(kind) || !request.stderr_stream) &&
-        (kind != TerminalIoKind::Resize ||
-         (request.columns > 0 && request.rows > 0 && request.columns <= 0x7fffffffU &&
-          request.rows <= 0x7fffffffU));
-    if (!valid) {
-        Wipe(request.payload);
+std::optional<std::uint64_t> TerminalIoCoordinator::Enqueue(TerminalIoRequest tRequest)
+{
+    const auto tKind = tRequest.kind;
+    const bool bValidKind = static_cast<unsigned>(tKind) <= static_cast<unsigned>(TerminalIoKind::Keepalive);
+    const bool bValid =
+        bValidKind && (tKind == TerminalIoKind::Keepalive ? tRequest.channel == 0 : tRequest.channel > 0) &&
+        tRequest.timeout >= std::chrono::milliseconds::zero() && tRequest.timeout <= std::chrono::minutes(1) &&
+        tRequest.payload.size() <= m_pImpl->m_tOptions.maximum_payload_bytes &&
+        ((Write(tKind) || tKind == TerminalIoKind::AuxiliaryOpen) ? !tRequest.payload.empty()
+                                                                  : tRequest.payload.empty()) &&
+        (tKind != TerminalIoKind::AuxiliaryOpen || tRequest.payload.find('\0') == std::string::npos) &&
+        (!Read(tKind) || (tRequest.read_size > 0 && tRequest.read_size <= m_pImpl->m_tOptions.maximum_chunk_bytes)) &&
+        (Read(tKind) || !tRequest.stderr_stream) &&
+        (tKind != TerminalIoKind::Resize || (tRequest.columns > 0 && tRequest.rows > 0 &&
+                                             tRequest.columns <= 0x7fffffffU && tRequest.rows <= 0x7fffffffU));
+    if (!bValid)
+    {
+        Wipe(tRequest.payload);
         return {};
     }
-    auto task = std::make_shared<Impl::Task>();
-    task->request = std::move(request);
-    if (Read(kind))
-        task->read_buffer.resize(task->request.read_size);
-    task->charge = 128 + task->request.payload.size() + task->read_buffer.size();
-    std::uint64_t ticket{};
+    auto tTask = std::make_shared<Impl::TTask>();
+    tTask->m_tRequest = std::move(tRequest);
+    if (Read(tKind))
     {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->fenced.load() || impl_->tasks.size() >= impl_->options.maximum_requests ||
-            task->charge > impl_->options.maximum_queued_bytes -
-                               std::min(impl_->bytes, impl_->options.maximum_queued_bytes) ||
-            impl_->next_ticket == std::numeric_limits<std::uint64_t>::max())
+        tTask->m_arReadBuffer.resize(tTask->m_tRequest.read_size);
+    }
+    tTask->m_nCharge = 128 + tTask->m_tRequest.payload.size() + tTask->m_arReadBuffer.size();
+    std::uint64_t nTicket{};
+    {
+        std::lock_guard tLock(m_pImpl->mutex);
+        if (m_pImpl->m_bFenced.load() || m_pImpl->m_arTasks.size() >= m_pImpl->m_tOptions.maximum_requests ||
+            tTask->m_nCharge > m_pImpl->m_tOptions.maximum_queued_bytes -
+                                   std::min(m_pImpl->m_nBytes, m_pImpl->m_tOptions.maximum_queued_bytes) ||
+            m_pImpl->m_nNextTicket == std::numeric_limits<std::uint64_t>::max())
+        {
             return {};
+        }
         bool inserted_auxiliary{}, marked_closing{};
-        if (Auxiliary(kind)) {
-            const auto found = impl_->auxiliaries.find(task->request.channel);
-            if (kind == TerminalIoKind::AuxiliaryOpen) {
-                if (found != impl_->auxiliaries.end() ||
-                    impl_->auxiliaries.size() >= impl_->options.maximum_auxiliary_channels)
+        if (Auxiliary(tKind))
+        {
+            const auto tFound = m_pImpl->m_arAuxiliaries.find(tTask->m_tRequest.channel);
+            if (tKind == TerminalIoKind::AuxiliaryOpen)
+            {
+                if (tFound != m_pImpl->m_arAuxiliaries.end() ||
+                    m_pImpl->m_arAuxiliaries.size() >= m_pImpl->m_tOptions.maximum_auxiliary_channels)
+                {
                     return {};
-                impl_->auxiliaries.emplace(task->request.channel, Impl::AuxiliaryState{});
+                }
+                m_pImpl->m_arAuxiliaries.emplace(tTask->m_tRequest.channel, Impl::AuxiliaryState{});
                 inserted_auxiliary = true;
-            } else {
-                if (found == impl_->auxiliaries.end() || found->second.closed ||
-                    found->second.closing)
+            }
+            else
+            {
+                if (tFound == m_pImpl->m_arAuxiliaries.end() || tFound->second.m_tClosed || tFound->second.m_tClosing)
+                {
                     return {};
-                if (kind == TerminalIoKind::AuxiliaryClose) {
-                    found->second.closing = true;
+                }
+                if (tKind == TerminalIoKind::AuxiliaryClose)
+                {
+                    tFound->second.m_tClosing = true;
                     marked_closing = true;
                 }
             }
         }
-        ticket = task->ticket = ++impl_->next_ticket;
-        try {
-            impl_->tasks.emplace(ticket, task);
-            impl_->queue.push_back(task);
-        } catch (...) {
-            impl_->tasks.erase(ticket);
+        nTicket = tTask->m_nTicket = ++m_pImpl->m_nNextTicket;
+        try
+        {
+            m_pImpl->m_arTasks.emplace(nTicket, tTask);
+            m_pImpl->m_arQueue.push_back(tTask);
+        }
+        catch (...)
+        {
+            m_pImpl->m_arTasks.erase(nTicket);
             if (inserted_auxiliary)
-                impl_->auxiliaries.erase(task->request.channel);
+            {
+                m_pImpl->m_arAuxiliaries.erase(tTask->m_tRequest.channel);
+            }
             else if (marked_closing)
-                impl_->auxiliaries.at(task->request.channel).closing = false;
+            {
+                m_pImpl->m_arAuxiliaries.at(tTask->m_tRequest.channel).m_tClosing = false;
+            }
             throw;
         }
-        impl_->bytes += task->charge;
+        m_pImpl->m_nBytes += tTask->m_nCharge;
     }
-    impl_->Notify();
-    return ticket;
+    m_pImpl->Notify();
+    return nTicket;
 }
-bool TerminalIoCoordinator::Cancel(std::uint64_t ticket) {
+bool TerminalIoCoordinator::Cancel(std::uint64_t nTicket)
+{
     {
-        std::lock_guard lock(impl_->mutex);
-        const auto found = impl_->tasks.find(ticket);
-        if (found == impl_->tasks.end() || impl_->fenced.load())
+        std::lock_guard tLock(m_pImpl->mutex);
+        const auto tFound = m_pImpl->m_arTasks.find(nTicket);
+        if (tFound == m_pImpl->m_arTasks.end() || m_pImpl->m_bFenced.load())
+        {
             return false;
-        found->second->cancelled.store(true);
+        }
+        tFound->second->m_bCancelled.store(true);
     }
-    impl_->Notify();
+    m_pImpl->Notify();
     return true;
 }
-bool TerminalIoCoordinator::fenced() const noexcept {
-    return impl_->fenced.load();
+bool TerminalIoCoordinator::fenced() const noexcept
+{
+    return m_pImpl->m_bFenced.load();
 }
-std::size_t TerminalIoCoordinator::queued_count() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->tasks.size();
+std::size_t TerminalIoCoordinator::queued_count() const
+{
+    std::lock_guard tLock(m_pImpl->mutex);
+    return m_pImpl->m_arTasks.size();
 }
-std::size_t TerminalIoCoordinator::queued_bytes() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->bytes;
+std::size_t TerminalIoCoordinator::queued_bytes() const
+{
+    std::lock_guard tLock(m_pImpl->mutex);
+    return m_pImpl->m_nBytes;
 }
 
 TerminalIoCoordinator::Progress
-TerminalIoCoordinator::Pump(ITerminalIoBackend& backend, TimePoint now, const Sink& sink) {
-    if (impl_->pumping.test_and_set(std::memory_order_acquire))
+TerminalIoCoordinator::Pump(ITerminalIoBackend &tBackend, TimePoint tNow, const Sink &tSink)
+{
+    if (m_pImpl->m_tPumping.test_and_set(std::memory_order_acquire))
+    {
         throw std::logic_error("Terminal I/O Pump requires one non-reentrant Reactor owner");
-    struct Reset {
-        std::atomic_flag& value;
-        ~Reset() {
-            value.clear(std::memory_order_release);
+    }
+    struct TReset
+    {
+        std::atomic_flag &m_tValue;
+        ~TReset()
+        {
+            m_tValue.clear(std::memory_order_release);
         }
-    } reset{impl_->pumping};
-    if (impl_->owner != std::thread::id{} && impl_->owner != std::this_thread::get_id())
+    } tReset{m_pImpl->m_tPumping};
+    if (m_pImpl->m_tOwner != std::thread::id{} && m_pImpl->m_tOwner != std::this_thread::get_id())
+    {
         throw std::logic_error("Terminal I/O Pump requires one non-reentrant Reactor owner");
-    impl_->owner = std::this_thread::get_id();
-    Progress progress;
-    std::shared_ptr<Impl::Task> current;
-    try {
-        if (++impl_->round == 0)
-            impl_->Fence({}, sink, L"Terminal I/O scheduling epoch exhausted.");
-        while (!impl_->fenced.load() &&
-               progress.work_items < impl_->options.maximum_calls_per_pump &&
-               progress.bytes < impl_->options.maximum_bytes_per_pump) {
-            current = impl_->recovery ? impl_->recovery
-                      : impl_->pinned ? impl_->pinned
-                                      : impl_->Take();
-            if (!current)
+    }
+    m_pImpl->m_tOwner = std::this_thread::get_id();
+    Progress tProgress;
+    std::shared_ptr<Impl::TTask> pCurrent;
+    try
+    {
+        if (++m_pImpl->m_nRound == 0)
+        {
+            m_pImpl->Fence({}, tSink, L"Terminal I/O scheduling epoch exhausted.");
+        }
+        while (!m_pImpl->m_bFenced.load() && tProgress.work_items < m_pImpl->m_tOptions.maximum_calls_per_pump &&
+               tProgress.bytes < m_pImpl->m_tOptions.maximum_bytes_per_pump)
+        {
+            pCurrent = m_pImpl->m_tRecovery ? m_pImpl->m_tRecovery
+                       : m_pImpl->m_pPinned ? m_pImpl->m_pPinned
+                                            : m_pImpl->Take();
+            if (!pCurrent)
+            {
                 break;
-            ++progress.work_items;
-            const bool recovering = current == impl_->recovery;
-            const bool was_pinned = current == impl_->pinned;
-            const bool expired = (current->deadline && now >= *current->deadline) ||
-                                 (current->pin_deadline && now >= *current->pin_deadline);
-            if (expired) {
-                if (was_pinned || recovering ||
-                    current->request.kind == TerminalIoKind::AuxiliaryClose) {
-                    impl_->Fence(
-                        current,
-                        sink,
-                        L"Native I/O or auxiliary close deadline left an unresolved operation.");
+            }
+            ++tProgress.work_items;
+            const bool bRecovering = pCurrent == m_pImpl->m_tRecovery;
+            const bool bWasPinned = pCurrent == m_pImpl->m_pPinned;
+            const bool bExpired = (pCurrent->m_tDeadline && tNow >= *pCurrent->m_tDeadline) ||
+                                  (pCurrent->m_tPinDeadline && tNow >= *pCurrent->m_tPinDeadline);
+            if (bExpired)
+            {
+                if (bWasPinned || bRecovering || pCurrent->m_tRequest.kind == TerminalIoKind::AuxiliaryClose)
+                {
+                    m_pImpl->Fence(
+                        pCurrent, tSink, L"Native I/O or auxiliary close deadline left an unresolved operation.");
                     break;
                 }
-                if (Auxiliary(current->request.kind) && current->started) {
-                    impl_->Retire(
-                        current,
-                        now,
-                        Error(ErrorCode::network_error, L"Auxiliary operation timed out."));
-                } else {
-                    impl_->Emit(impl_->MakeEvent(
-                                    *current,
-                                    EventKind::Cancelled,
-                                    Error(ErrorCode::cancelled, L"Queued I/O deadline expired.")),
-                                sink);
-                    impl_->Release(current);
+                if (Auxiliary(pCurrent->m_tRequest.kind) && pCurrent->m_bStarted)
+                {
+                    m_pImpl->Retire(pCurrent, tNow, Error(ErrorCode::network_error, L"Auxiliary operation timed out."));
+                }
+                else
+                {
+                    m_pImpl->Emit(m_pImpl->MakeEvent(*pCurrent,
+                                                     EventKind::Cancelled,
+                                                     Error(ErrorCode::cancelled, L"Queued I/O deadline expired.")),
+                                  tSink);
+                    m_pImpl->Release(pCurrent);
                 }
                 continue;
             }
-            const bool aux_closed = impl_->ClosedAuxiliary(*current);
-            if (!recovering && !was_pinned &&
-                ((current->cancelled.load() &&
-                  current->request.kind != TerminalIoKind::AuxiliaryClose) ||
-                 aux_closed)) {
-                if (Auxiliary(current->request.kind) && current->started &&
-                    current->request.kind != TerminalIoKind::AuxiliaryClose && !aux_closed) {
-                    impl_->Retire(
-                        current, now, Error(ErrorCode::cancelled, L"Auxiliary I/O was cancelled."));
-                } else {
-                    if (current->request.kind == TerminalIoKind::AuxiliaryOpen &&
-                        !current->started && !aux_closed)
-                        impl_->AbandonUnstartedOpen(*current);
-                    impl_->Emit(
-                        impl_->MakeEvent(*current,
-                                         EventKind::Cancelled,
-                                         Error(ErrorCode::cancelled, L"Queued I/O was cancelled.")),
-                        sink);
-                    impl_->Release(current);
+            const bool bAuxClosed = m_pImpl->ClosedAuxiliary(*pCurrent);
+            if (!bRecovering && !bWasPinned &&
+                ((pCurrent->m_bCancelled.load() && pCurrent->m_tRequest.kind != TerminalIoKind::AuxiliaryClose) ||
+                 bAuxClosed))
+            {
+                if (Auxiliary(pCurrent->m_tRequest.kind) && pCurrent->m_bStarted &&
+                    pCurrent->m_tRequest.kind != TerminalIoKind::AuxiliaryClose && !bAuxClosed)
+                {
+                    m_pImpl->Retire(pCurrent, tNow, Error(ErrorCode::cancelled, L"Auxiliary I/O was cancelled."));
+                }
+                else
+                {
+                    if (pCurrent->m_tRequest.kind == TerminalIoKind::AuxiliaryOpen && !pCurrent->m_bStarted &&
+                        !bAuxClosed)
+                    {
+                        m_pImpl->AbandonUnstartedOpen(*pCurrent);
+                    }
+                    m_pImpl->Emit(m_pImpl->MakeEvent(*pCurrent,
+                                                     EventKind::Cancelled,
+                                                     Error(ErrorCode::cancelled, L"Queued I/O was cancelled.")),
+                                  tSink);
+                    m_pImpl->Release(pCurrent);
                 }
                 continue;
             }
-            if (!current->started) {
-                current->started = true;
-                if (current->request.timeout.count())
-                    current->deadline = Deadline(now, current->request.timeout);
-                if (current->request.kind == TerminalIoKind::AuxiliaryClose) {
-                    const auto close_deadline =
-                        Deadline(now, impl_->options.auxiliary_close_timeout);
-                    if (!current->deadline || close_deadline < *current->deadline)
-                        current->deadline = close_deadline;
+            if (!pCurrent->m_bStarted)
+            {
+                pCurrent->m_bStarted = true;
+                if (pCurrent->m_tRequest.timeout.count())
+                {
+                    pCurrent->m_tDeadline = Deadline(tNow, pCurrent->m_tRequest.timeout);
+                }
+                if (pCurrent->m_tRequest.kind == TerminalIoKind::AuxiliaryClose)
+                {
+                    const auto tCloseDeadline = Deadline(tNow, m_pImpl->m_tOptions.auxiliary_close_timeout);
+                    if (!pCurrent->m_tDeadline || tCloseDeadline < *pCurrent->m_tDeadline)
+                    {
+                        pCurrent->m_tDeadline = tCloseDeadline;
+                    }
                 }
             }
-            if (!current->window && (Read(current->request.kind) || Write(current->request.kind))) {
-                const auto size = Read(current->request.kind)
-                                      ? current->read_buffer.size()
-                                      : current->request.payload.size() - current->offset;
-                current->window =
-                    std::min({size,
-                              impl_->options.maximum_chunk_bytes,
-                              impl_->options.maximum_bytes_per_pump - progress.bytes});
+            if (!pCurrent->m_tWindow && (Read(pCurrent->m_tRequest.kind) || Write(pCurrent->m_tRequest.kind)))
+            {
+                const auto tSize = Read(pCurrent->m_tRequest.kind)
+                                       ? pCurrent->m_arReadBuffer.size()
+                                       : pCurrent->m_tRequest.payload.size() - pCurrent->m_tOffset;
+                pCurrent->m_tWindow = std::min({tSize,
+                                                m_pImpl->m_tOptions.maximum_chunk_bytes,
+                                                m_pImpl->m_tOptions.maximum_bytes_per_pump - tProgress.bytes});
             }
-            ++progress.calls;
-            const auto step = backend.Step(impl_->View(*current));
-            if (!impl_->Valid(*current, step)) {
-                impl_->Fence(current, sink, L"Backend returned an unprovable terminal I/O result.");
+            ++tProgress.calls;
+            const auto tStep = tBackend.Step(m_pImpl->View(*pCurrent));
+            if (!m_pImpl->Valid(*pCurrent, tStep))
+            {
+                m_pImpl->Fence(pCurrent, tSink, L"Backend returned an unprovable terminal I/O result.");
                 break;
             }
-            progress.bytes += step.transferred;
-            progress.wait_for = progress.wait_for | step.wait_for;
-            if (step.state == TerminalIoStepState::NativeFailure ||
-                (step.state == TerminalIoStepState::BusinessFailure &&
-                 (!step.native_operation_finished || !Auxiliary(current->request.kind) ||
-                  current->request.kind == TerminalIoKind::AuxiliaryClose))) {
-                impl_->Fence(
-                    current, sink, L"Native failure or unknown pending state fenced shared SSH.",
-                    step.state == TerminalIoStepState::NativeFailure ? &step.cause : nullptr);
+            tProgress.bytes += tStep.transferred;
+            tProgress.wait_for = tProgress.wait_for | tStep.wait_for;
+            if (tStep.state == TerminalIoStepState::NativeFailure ||
+                (tStep.state == TerminalIoStepState::BusinessFailure &&
+                 (!tStep.native_operation_finished || !Auxiliary(pCurrent->m_tRequest.kind) ||
+                  pCurrent->m_tRequest.kind == TerminalIoKind::AuxiliaryClose)))
+            {
+                m_pImpl->Fence(pCurrent,
+                               tSink,
+                               L"Native failure or unknown pending state fenced shared SSH.",
+                               tStep.state == TerminalIoStepState::NativeFailure ? &tStep.cause : nullptr);
                 break;
             }
-            if (step.state == TerminalIoStepState::BusinessFailure) {
-                impl_->Retire(
-                    current, now, Error(ErrorCode::protocol_error, L"Auxiliary feature failed."));
-                progress.made_progress = true;
+            if (tStep.state == TerminalIoStepState::BusinessFailure)
+            {
+                m_pImpl->Retire(pCurrent, tNow, Error(ErrorCode::protocol_error, L"Auxiliary feature failed."));
+                tProgress.made_progress = true;
                 continue;
             }
-            if (step.state == TerminalIoStepState::Blocked) {
-                current->last_wait = step.wait_for;
-                if (Read(current->request.kind) && step.wait_for == WaitDirection::read) {
-                    impl_->pinned.reset();
-                    current->pin_deadline.reset();
-                    current->eligible_round = impl_->round + 1;
-                    impl_->Requeue(current);
-                } else {
-                    impl_->pinned = current;
-                    if (!current->pin_deadline)
-                        current->pin_deadline =
-                            Deadline(now, impl_->options.native_pending_timeout);
+            if (tStep.state == TerminalIoStepState::Blocked)
+            {
+                pCurrent->m_tLastWait = tStep.wait_for;
+                if (Read(pCurrent->m_tRequest.kind) && tStep.wait_for == WaitDirection::read)
+                {
+                    m_pImpl->m_pPinned.reset();
+                    pCurrent->m_tPinDeadline.reset();
+                    pCurrent->m_nEligibleRound = m_pImpl->m_nRound + 1;
+                    m_pImpl->Requeue(pCurrent);
+                }
+                else
+                {
+                    m_pImpl->m_pPinned = pCurrent;
+                    if (!pCurrent->m_tPinDeadline)
+                    {
+                        pCurrent->m_tPinDeadline = Deadline(tNow, m_pImpl->m_tOptions.native_pending_timeout);
+                    }
                 }
                 // A blocked native operation is never retried in a tight loop.
-                if (impl_->pinned || recovering)
-                    break;
-                continue;
-            }
-            impl_->pinned.reset();
-            current->pin_deadline.reset();
-            current->last_wait = WaitDirection::none;
-            progress.made_progress = true;
-            if (step.state == TerminalIoStepState::Yield) {
-                progress.yielded = true;
-                if (!recovering) {
-                    current->eligible_round = impl_->round + 1;
-                    impl_->Requeue(current);
-                }
-                continue;
-            }
-            if (recovering) {
+                if (m_pImpl->m_pPinned || bRecovering)
                 {
-                    std::lock_guard lock(impl_->mutex);
-                    auto& state = impl_->auxiliaries.at(current->request.channel);
-                    state.opened = false;
-                    state.closed = true;
+                    break;
                 }
-                auto cause = impl_->recovery_cause;
-                auto event =
-                    impl_->MakeEvent(*cause, EventKind::AuxiliaryRetired, impl_->recovery_status);
-                impl_->recovery.reset();
-                impl_->recovery_cause.reset();
-                impl_->Emit(std::move(event), sink);
-                impl_->Release(cause);
                 continue;
             }
-            if (current->request.kind == TerminalIoKind::AuxiliaryOpen ||
-                current->request.kind == TerminalIoKind::AuxiliaryClose) {
-                std::lock_guard lock(impl_->mutex);
-                auto& state = impl_->auxiliaries.at(current->request.channel);
-                state.opened = current->request.kind == TerminalIoKind::AuxiliaryOpen;
-                state.closed = !state.opened;
+            m_pImpl->m_pPinned.reset();
+            pCurrent->m_tPinDeadline.reset();
+            pCurrent->m_tLastWait = WaitDirection::none;
+            tProgress.made_progress = true;
+            if (tStep.state == TerminalIoStepState::Yield)
+            {
+                tProgress.yielded = true;
+                if (!bRecovering)
+                {
+                    pCurrent->m_nEligibleRound = m_pImpl->m_nRound + 1;
+                    m_pImpl->Requeue(pCurrent);
+                }
+                continue;
             }
-            if (Write(current->request.kind)) {
-                current->offset += step.transferred;
-                current->window = 0;
-                if (!current->cancelled.load() &&
-                    current->offset != current->request.payload.size()) {
-                    impl_->Requeue(current);
+            if (bRecovering)
+            {
+                {
+                    std::lock_guard tLock(m_pImpl->mutex);
+                    auto &tState = m_pImpl->m_arAuxiliaries.at(pCurrent->m_tRequest.channel);
+                    tState.m_bOpened = false;
+                    tState.m_tClosed = true;
+                }
+                auto tCause = m_pImpl->m_tRecoveryCause;
+                auto tEvent = m_pImpl->MakeEvent(*tCause, EventKind::AuxiliaryRetired, m_pImpl->m_tRecoveryStatus);
+                m_pImpl->m_tRecovery.reset();
+                m_pImpl->m_tRecoveryCause.reset();
+                m_pImpl->Emit(std::move(tEvent), tSink);
+                m_pImpl->Release(tCause);
+                continue;
+            }
+            if (pCurrent->m_tRequest.kind == TerminalIoKind::AuxiliaryOpen ||
+                pCurrent->m_tRequest.kind == TerminalIoKind::AuxiliaryClose)
+            {
+                std::lock_guard tLock(m_pImpl->mutex);
+                auto &tState = m_pImpl->m_arAuxiliaries.at(pCurrent->m_tRequest.channel);
+                tState.m_bOpened = pCurrent->m_tRequest.kind == TerminalIoKind::AuxiliaryOpen;
+                tState.m_tClosed = !tState.m_bOpened;
+            }
+            if (Write(pCurrent->m_tRequest.kind))
+            {
+                pCurrent->m_tOffset += tStep.transferred;
+                pCurrent->m_tWindow = 0;
+                if (!pCurrent->m_bCancelled.load() && pCurrent->m_tOffset != pCurrent->m_tRequest.payload.size())
+                {
+                    m_pImpl->Requeue(pCurrent);
                     continue;
                 }
             }
-            if (current->cancelled.load() && Auxiliary(current->request.kind) &&
-                current->request.kind != TerminalIoKind::AuxiliaryClose) {
-                impl_->Retire(
-                    current, now, Error(ErrorCode::cancelled, L"Auxiliary I/O was cancelled."));
+            if (pCurrent->m_bCancelled.load() && Auxiliary(pCurrent->m_tRequest.kind) &&
+                pCurrent->m_tRequest.kind != TerminalIoKind::AuxiliaryClose)
+            {
+                m_pImpl->Retire(pCurrent, tNow, Error(ErrorCode::cancelled, L"Auxiliary I/O was cancelled."));
                 continue;
             }
-            auto event = impl_->MakeEvent(*current,
-                                          current->cancelled.load()     ? EventKind::Cancelled
-                                          : Read(current->request.kind) ? EventKind::Read
-                                                                        : EventKind::Completed);
-            if (current->cancelled.load())
-                event.status = Error(ErrorCode::cancelled,
-                                     L"I/O cancellation completed after its native operation.");
-            if (Read(current->request.kind) && !current->cancelled.load()) {
-                event.data.assign(reinterpret_cast<const char*>(current->read_buffer.data()),
-                                  step.transferred);
-                event.transferred = step.transferred;
-                event.eof = step.eof;
+            auto tEvent = m_pImpl->MakeEvent(*pCurrent,
+                                             pCurrent->m_bCancelled.load()     ? EventKind::Cancelled
+                                             : Read(pCurrent->m_tRequest.kind) ? EventKind::Read
+                                                                               : EventKind::Completed);
+            if (pCurrent->m_bCancelled.load())
+            {
+                tEvent.status = Error(ErrorCode::cancelled, L"I/O cancellation completed after its native operation.");
             }
-            impl_->Emit(std::move(event), sink);
-            if (current->request.kind == TerminalIoKind::AuxiliaryRead && step.eof) {
-                impl_->Retire(current,
-                              now,
-                              Error(ErrorCode::network_error, L"Auxiliary stream reached EOF."));
-            } else {
-                impl_->Release(current);
+            if (Read(pCurrent->m_tRequest.kind) && !pCurrent->m_bCancelled.load())
+            {
+                tEvent.data.assign(reinterpret_cast<const char *>(pCurrent->m_arReadBuffer.data()), tStep.transferred);
+                tEvent.transferred = tStep.transferred;
+                tEvent.eof = tStep.eof;
+            }
+            m_pImpl->Emit(std::move(tEvent), tSink);
+            if (pCurrent->m_tRequest.kind == TerminalIoKind::AuxiliaryRead && tStep.eof)
+            {
+                m_pImpl->Retire(pCurrent, tNow, Error(ErrorCode::network_error, L"Auxiliary stream reached EOF."));
+            }
+            else
+            {
+                m_pImpl->Release(pCurrent);
             }
         }
-    } catch (...) {
-        impl_->Fence(
-            current, sink, L"Terminal I/O backend or event delivery failed with unknown state.");
     }
-    const auto gate_owner = impl_->pinned ? impl_->pinned : impl_->recovery;
-    progress.wait_for = WaitDirection::none;
+    catch (...)
     {
-        std::lock_guard lock(impl_->mutex);
-        for (const auto& row : impl_->tasks) {
-            if (row.second == impl_->recovery_cause)
+        m_pImpl->Fence(pCurrent, tSink, L"Terminal I/O backend or event delivery failed with unknown state.");
+    }
+    const auto tGateOwner = m_pImpl->m_pPinned ? m_pImpl->m_pPinned : m_pImpl->m_tRecovery;
+    tProgress.wait_for = WaitDirection::none;
+    {
+        std::lock_guard tLock(m_pImpl->mutex);
+        for (const auto &tRow : m_pImpl->m_arTasks)
+        {
+            if (tRow.second == m_pImpl->m_tRecoveryCause)
+            {
                 continue;
-            if (gate_owner && row.second != gate_owner)
+            }
+            if (tGateOwner && tRow.second != tGateOwner)
+            {
                 continue;
-            const auto& task = *row.second;
-            for (const auto deadline : {task.deadline, task.pin_deadline})
-                if (deadline && (!progress.next_deadline || *deadline < *progress.next_deadline))
-                    progress.next_deadline = deadline;
-            if (!gate_owner)
-                progress.wait_for = progress.wait_for | task.last_wait;
+            }
+            const auto &tTask = *tRow.second;
+            for (const auto tDeadline : {tTask.m_tDeadline, tTask.m_tPinDeadline})
+            {
+                if (tDeadline && (!tProgress.next_deadline || *tDeadline < *tProgress.next_deadline))
+                {
+                    tProgress.next_deadline = tDeadline;
+                }
+            }
+            if (!tGateOwner)
+            {
+                tProgress.wait_for = tProgress.wait_for | tTask.m_tLastWait;
+            }
         }
     }
-    if (gate_owner) {
-        progress.wait_for = gate_owner->last_wait;
-        for (const auto deadline : {gate_owner->deadline, gate_owner->pin_deadline})
-            if (deadline && (!progress.next_deadline || *deadline < *progress.next_deadline))
-                progress.next_deadline = deadline;
+    if (tGateOwner)
+    {
+        tProgress.wait_for = tGateOwner->m_tLastWait;
+        for (const auto tDeadline : {tGateOwner->m_tDeadline, tGateOwner->m_tPinDeadline})
+        {
+            if (tDeadline && (!tProgress.next_deadline || *tDeadline < *tProgress.next_deadline))
+            {
+                tProgress.next_deadline = tDeadline;
+            }
+        }
     }
-    progress.pinned = static_cast<bool>(impl_->pinned);
-    progress.retiring = static_cast<bool>(impl_->recovery);
-    progress.fenced = impl_->fenced.load();
-    return progress;
+    tProgress.pinned = static_cast<bool>(m_pImpl->m_pPinned);
+    tProgress.retiring = static_cast<bool>(m_pImpl->m_tRecovery);
+    tProgress.fenced = m_pImpl->m_bFenced.load();
+    return tProgress;
 }
 
 } // namespace SLink::ssh

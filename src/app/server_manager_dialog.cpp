@@ -33,8 +33,10 @@
 #pragma comment(lib, "Ole32.lib")
 #pragma comment(lib, "Uxtheme.lib")
 
-namespace SLink::app {
-namespace {
+namespace SLink::app
+{
+namespace
+{
 
 using ui::theme::kAccentColor;
 using ui::theme::kBorderColor;
@@ -44,229 +46,250 @@ using ui::theme::kPanelColor;
 using ui::theme::kTextColor;
 using ui::theme::kWindowColor;
 
-HBRUSH WindowBrush() {
-    static const HBRUSH dark = CreateSolidBrush(ui::theme::kDarkPalette.window);
-    static const HBRUSH light = CreateSolidBrush(ui::theme::kLightPalette.window);
-    return ui::theme::IsDark() ? dark : light;
+HBRUSH WindowBrush()
+{
+    static const HBRUSH hDark = CreateSolidBrush(ui::theme::kDarkPalette.window);
+    static const HBRUSH hLight = CreateSolidBrush(ui::theme::kLightPalette.window);
+    return ui::theme::IsDark() ? hDark : hLight;
 }
 
-HBRUSH PanelAltBrush() {
-    static const HBRUSH dark = CreateSolidBrush(ui::theme::kDarkPalette.panel_alt);
-    static const HBRUSH light = CreateSolidBrush(ui::theme::kLightPalette.panel_alt);
-    return ui::theme::IsDark() ? dark : light;
+HBRUSH PanelAltBrush()
+{
+    static const HBRUSH hDark = CreateSolidBrush(ui::theme::kDarkPalette.panel_alt);
+    static const HBRUSH hLight = CreateSolidBrush(ui::theme::kLightPalette.panel_alt);
+    return ui::theme::IsDark() ? hDark : hLight;
 }
 
-constexpr std::array<std::byte, 8> kCredentialMagic{std::byte{'S'},
-                                                    std::byte{'W'},
-                                                    std::byte{'B'},
-                                                    std::byte{'C'},
-                                                    std::byte{'R'},
-                                                    std::byte{'E'},
-                                                    std::byte{'D'},
-                                                    std::byte{0}};
-constexpr std::uint16_t kCredentialVersion = 1;
-constexpr std::size_t kMaximumPasswordBytes = 64U * 1024U;
-constexpr std::size_t kMaximumPrivateKeyBytes = 8U * 1024U * 1024U;
-constexpr std::size_t kMaximumCredentialBytes =
-    kMaximumPrivateKeyBytes + (2U * kMaximumPasswordBytes) + 256U;
+constexpr std::array<std::byte, 8> arKCredentialMagic{std::byte{'S'},
+                                                      std::byte{'W'},
+                                                      std::byte{'B'},
+                                                      std::byte{'C'},
+                                                      std::byte{'R'},
+                                                      std::byte{'E'},
+                                                      std::byte{'D'},
+                                                      std::byte{0}};
+constexpr std::uint16_t nKCredentialVersion = 1;
+constexpr std::size_t nKMaximumPasswordBytes = 64U * 1024U;
+constexpr std::size_t nKMaximumPrivateKeyBytes = 8U * 1024U * 1024U;
+constexpr std::size_t nKMaximumCredentialBytes = nKMaximumPrivateKeyBytes + (2U * nKMaximumPasswordBytes) + 256U;
 
-enum class CredentialField : std::uint8_t {
+enum class CredentialField : std::uint8_t
+{
     Password = 1,
     PrivateKey = 2,
     PrivateKeyPassphrase = 3,
 };
 
-storage::StorageStatus InvalidCredential(std::wstring message) {
-    return storage::StorageStatus::Error(storage::StorageErrc::invalid_argument,
-                                         std::move(message));
+storage::StorageStatus InvalidCredential(std::wstring sMessage)
+{
+    return storage::StorageStatus::Error(storage::StorageErrc::invalid_argument, std::move(sMessage));
 }
 
-storage::StorageStatus CorruptCredential(std::wstring message) {
-    return storage::StorageStatus::Error(storage::StorageErrc::corrupt_data, std::move(message));
+storage::StorageStatus CorruptCredential(std::wstring sMessage)
+{
+    return storage::StorageStatus::Error(storage::StorageErrc::corrupt_data, std::move(sMessage));
 }
 
-template <typename UInt>
-void WriteUnsigned(std::span<std::byte> destination, std::size_t& cursor, UInt value) {
+template <typename UInt> void WriteUnsigned(std::span<std::byte> arDestination, std::size_t &nCursor, UInt tValue)
+{
     static_assert(std::is_unsigned_v<UInt>);
-    for (std::size_t index = 0; index < sizeof(UInt); ++index) {
-        destination[cursor++] = static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
+    for (std::size_t nIndex = 0; nIndex < sizeof(UInt); ++nIndex)
+    {
+        arDestination[nCursor++] = static_cast<std::byte>((tValue >> (nIndex * 8U)) & 0xffU);
     }
 }
 
-template <typename UInt>
-bool ReadUnsigned(std::span<const std::byte> source, std::size_t& cursor, UInt& value) {
+template <typename UInt> bool ReadUnsigned(std::span<const std::byte> arSource, std::size_t &nCursor, UInt &tValue)
+{
     static_assert(std::is_unsigned_v<UInt>);
-    if (cursor > source.size() || source.size() - cursor < sizeof(UInt)) {
+    if (nCursor > arSource.size() || arSource.size() - nCursor < sizeof(UInt))
+    {
         return false;
     }
-    value = 0;
-    for (std::size_t index = 0; index < sizeof(UInt); ++index) {
-        value |= static_cast<UInt>(std::to_integer<unsigned char>(source[cursor + index]))
-                 << (index * 8U);
+    tValue = 0;
+    for (std::size_t nIndex = 0; nIndex < sizeof(UInt); ++nIndex)
+    {
+        tValue |= static_cast<UInt>(std::to_integer<unsigned char>(arSource[nCursor + nIndex])) << (nIndex * 8U);
     }
-    cursor += sizeof(UInt);
+    nCursor += sizeof(UInt);
     return true;
 }
 
-storage::StorageResult<storage::SecureBuffer> CopySecure(std::span<const std::byte> source) {
-    try {
-        storage::SecureBuffer destination(source.size());
-        if (!source.empty()) {
-            std::memcpy(destination.bytes().data(), source.data(), source.size());
+storage::StorageResult<storage::SecureBuffer> CopySecure(std::span<const std::byte> arSource)
+{
+    try
+    {
+        storage::SecureBuffer tDestination(arSource.size());
+        if (!arSource.empty())
+        {
+            std::memcpy(tDestination.bytes().data(), arSource.data(), arSource.size());
         }
-        return storage::StorageResult<storage::SecureBuffer>::Success(std::move(destination));
-    } catch (...) {
-        return storage::StorageResult<storage::SecureBuffer>::Failure(storage::StorageStatus::Error(
-            storage::StorageErrc::backend_error, L"无法分配锁定内存来保存凭据。"));
+        return storage::StorageResult<storage::SecureBuffer>::Success(std::move(tDestination));
+    }
+    catch (...)
+    {
+        return storage::StorageResult<storage::SecureBuffer>::Failure(
+            storage::StorageStatus::Error(storage::StorageErrc::backend_error, L"无法分配锁定内存来保存凭据。"));
     }
 }
 
-std::wstring Utf8ToWide(std::string_view value) {
-    if (value.empty()) {
+std::wstring Utf8ToWide(std::string_view sValue)
+{
+    if (sValue.empty())
+    {
         return {};
     }
-    const int required = MultiByteToWideChar(
+    const int nRequired = MultiByteToWideChar(
         CP_UTF8,
         MB_ERR_INVALID_CHARS,
-        value.data(),
-        static_cast<int>(
-            (std::min)(value.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)()))),
+        sValue.data(),
+        static_cast<int>((std::min)(sValue.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)()))),
         nullptr,
         0);
-    if (required <= 0) {
+    if (nRequired <= 0)
+    {
         return {};
     }
-    std::wstring result(static_cast<std::size_t>(required), L'\0');
-    if (MultiByteToWideChar(CP_UTF8,
-                            MB_ERR_INVALID_CHARS,
-                            value.data(),
-                            static_cast<int>(value.size()),
-                            result.data(),
-                            required) != required) {
+    std::wstring sResult(static_cast<std::size_t>(nRequired), L'\0');
+    if (MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, sValue.data(), static_cast<int>(sValue.size()), sResult.data(), nRequired) !=
+        nRequired)
+    {
         return {};
     }
-    return result;
+    return sResult;
 }
 
-std::optional<std::string> WideToUtf8(std::wstring_view value) {
-    if (value.empty()) {
+std::optional<std::string> WideToUtf8(std::wstring_view sValue)
+{
+    if (sValue.empty())
+    {
         return std::string{};
     }
-    if (value.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+    if (sValue.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
+    {
         return std::nullopt;
     }
-    const int required = WideCharToMultiByte(CP_UTF8,
-                                             WC_ERR_INVALID_CHARS,
-                                             value.data(),
-                                             static_cast<int>(value.size()),
-                                             nullptr,
-                                             0,
-                                             nullptr,
-                                             nullptr);
-    if (required <= 0) {
+    const int nRequired = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, sValue.data(), static_cast<int>(sValue.size()), nullptr, 0, nullptr, nullptr);
+    if (nRequired <= 0)
+    {
         return std::nullopt;
     }
-    std::string result(static_cast<std::size_t>(required), '\0');
+    std::string sResult(static_cast<std::size_t>(nRequired), '\0');
     if (WideCharToMultiByte(CP_UTF8,
                             WC_ERR_INVALID_CHARS,
-                            value.data(),
-                            static_cast<int>(value.size()),
-                            result.data(),
-                            required,
+                            sValue.data(),
+                            static_cast<int>(sValue.size()),
+                            sResult.data(),
+                            nRequired,
                             nullptr,
-                            nullptr) != required) {
+                            nullptr) != nRequired)
+    {
         return std::nullopt;
     }
-    return result;
+    return sResult;
 }
 
-std::wstring WindowText(HWND control) {
-    const int length = GetWindowTextLengthW(control);
-    if (length <= 0) {
+std::wstring WindowText(HWND hControl)
+{
+    const int length = GetWindowTextLengthW(hControl);
+    if (length <= 0)
+    {
         return {};
     }
-    std::wstring text(static_cast<std::size_t>(length) + 1U, L'\0');
-    const int copied = GetWindowTextW(control, text.data(), length + 1);
-    text.resize(copied > 0 ? static_cast<std::size_t>(copied) : 0U);
-    return text;
+    std::wstring sText(static_cast<std::size_t>(length) + 1U, L'\0');
+    const int nCopied = GetWindowTextW(hControl, sText.data(), length + 1);
+    sText.resize(nCopied > 0 ? static_cast<std::size_t>(nCopied) : 0U);
+    return sText;
 }
 
-storage::StorageResult<storage::SecureBuffer> SecretControlUtf8(HWND control) {
-    const int length = GetWindowTextLengthW(control);
-    if (length <= 0) {
-        SetWindowTextW(control, L"");
+storage::StorageResult<storage::SecureBuffer> SecretControlUtf8(HWND hControl)
+{
+    const int length = GetWindowTextLengthW(hControl);
+    if (length <= 0)
+    {
+        SetWindowTextW(hControl, L"");
         return storage::StorageResult<storage::SecureBuffer>::Success({});
     }
 
-    try {
-        storage::SecureBuffer wide_bytes((static_cast<std::size_t>(length) + 1U) * sizeof(wchar_t));
-        auto* wide_text = reinterpret_cast<wchar_t*>(wide_bytes.bytes().data());
-        const int copied = GetWindowTextW(control, wide_text, length + 1);
-        SetWindowTextW(control, L"");
-        if (copied <= 0) {
-            return storage::StorageResult<storage::SecureBuffer>::Failure(
-                InvalidCredential(L"无法读取密码输入框。"));
+    try
+    {
+        storage::SecureBuffer tWideBytes((static_cast<std::size_t>(length) + 1U) * sizeof(wchar_t));
+        auto *pWideText = reinterpret_cast<wchar_t *>(tWideBytes.bytes().data());
+        const int nCopied = GetWindowTextW(hControl, pWideText, length + 1);
+        SetWindowTextW(hControl, L"");
+        if (nCopied <= 0)
+        {
+            return storage::StorageResult<storage::SecureBuffer>::Failure(InvalidCredential(L"无法读取密码输入框。"));
         }
 
-        const int required = WideCharToMultiByte(
-            CP_UTF8, WC_ERR_INVALID_CHARS, wide_text, copied, nullptr, 0, nullptr, nullptr);
-        if (required <= 0) {
+        const int nRequired =
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, pWideText, nCopied, nullptr, 0, nullptr, nullptr);
+        if (nRequired <= 0)
+        {
             return storage::StorageResult<storage::SecureBuffer>::Failure(
                 InvalidCredential(L"密码包含无效的 Unicode 字符。"));
         }
-        storage::SecureBuffer utf8(static_cast<std::size_t>(required));
+        storage::SecureBuffer tUtf8(static_cast<std::size_t>(nRequired));
         if (WideCharToMultiByte(CP_UTF8,
                                 WC_ERR_INVALID_CHARS,
-                                wide_text,
-                                copied,
-                                reinterpret_cast<char*>(utf8.bytes().data()),
-                                required,
+                                pWideText,
+                                nCopied,
+                                reinterpret_cast<char *>(tUtf8.bytes().data()),
+                                nRequired,
                                 nullptr,
-                                nullptr) != required) {
-            return storage::StorageResult<storage::SecureBuffer>::Failure(
-                InvalidCredential(L"无法转换密码编码。"));
+                                nullptr) != nRequired)
+        {
+            return storage::StorageResult<storage::SecureBuffer>::Failure(InvalidCredential(L"无法转换密码编码。"));
         }
-        return storage::StorageResult<storage::SecureBuffer>::Success(std::move(utf8));
-    } catch (...) {
-        SetWindowTextW(control, L"");
-        return storage::StorageResult<storage::SecureBuffer>::Failure(storage::StorageStatus::Error(
-            storage::StorageErrc::backend_error, L"无法分配锁定内存来读取密码。"));
+        return storage::StorageResult<storage::SecureBuffer>::Success(std::move(tUtf8));
+    }
+    catch (...)
+    {
+        SetWindowTextW(hControl, L"");
+        return storage::StorageResult<storage::SecureBuffer>::Failure(
+            storage::StorageStatus::Error(storage::StorageErrc::backend_error, L"无法分配锁定内存来读取密码。"));
     }
 }
 
-void ShowStorageError(HWND owner,
-                      std::wstring_view operation,
-                      const storage::StorageStatus& status) {
-    std::wstring message(operation);
-    if (!status.message.empty()) {
-        message += L"\r\n\r\n";
-        message += status.message;
+void ShowStorageError(HWND hOwner, std::wstring_view sOperation, const storage::StorageStatus &tStatus)
+{
+    std::wstring sMessage(sOperation);
+    if (!tStatus.message.empty())
+    {
+        sMessage += L"\r\n\r\n";
+        sMessage += tStatus.message;
     }
-    ::SLink::ui::ShowMessageDialog(owner, message.c_str(), L"SLink", MB_OK | MB_ICONERROR);
+    ::SLink::ui::ShowMessageDialog(hOwner, sMessage.c_str(), L"SLink", MB_OK | MB_ICONERROR);
 }
 
-UINT WindowDpi(HWND window) {
-    using GetDpiForWindowFunction = UINT(WINAPI*)(HWND);
-    const auto function = reinterpret_cast<GetDpiForWindowFunction>(
-        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
-    return function ? function(window) : 96U;
+UINT WindowDpi(HWND hWindow)
+{
+    using GetDpiForWindowFunction = UINT(WINAPI *)(HWND);
+    const auto tFunction =
+        reinterpret_cast<GetDpiForWindowFunction>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    return tFunction ? tFunction(hWindow) : 96U;
 }
 
-int Scale(int value, UINT dpi) {
-    return MulDiv(value, static_cast<int>(dpi), 96);
+int Scale(int nValue, UINT nDpi)
+{
+    return MulDiv(nValue, static_cast<int>(nDpi), 96);
 }
 
 // 表单与其他弹窗使用同一 DPI 比例，不再把输入框间距额外缩成 75%。
-int ProfileLayoutScale(int value, UINT dpi) {
-    return Scale(value, dpi);
+int ProfileLayoutScale(int nValue, UINT nDpi)
+{
+    return Scale(nValue, nDpi);
 }
 
-HFONT CreateDialogFont(UINT dpi, bool bold = false, int size = 14) {
-    return CreateFontW(-Scale(size, dpi),
+HFONT CreateDialogFont(UINT nDpi, bool bBold = false, int nSize = 14)
+{
+    return CreateFontW(-Scale(nSize, nDpi),
                        0,
                        0,
                        0,
-                       bold ? FW_SEMIBOLD : FW_NORMAL,
+                       bBold ? FW_SEMIBOLD : FW_NORMAL,
                        FALSE,
                        FALSE,
                        FALSE,
@@ -278,328 +301,372 @@ HFONT CreateDialogFont(UINT dpi, bool bold = false, int size = 14) {
                        L"Segoe UI");
 }
 
-void SetFont(HWND control, HFONT font) {
-    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+void SetFont(HWND hControl, HFONT hFont)
+{
+    SendMessageW(hControl, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 }
 
-void EnableDarkWindow(HWND window) {
-    ui::detail::ApplyPopupWindowTheme(window);
+void EnableDarkWindow(HWND hWindow)
+{
+    ui::detail::ApplyPopupWindowTheme(hWindow);
 }
 
-void ApplyDarkControl(HWND control) {
-    ui::detail::ApplySelfDrawnTheme(control);
+void ApplyDarkControl(HWND hControl)
+{
+    ui::detail::ApplySelfDrawnTheme(hControl);
 }
 
 // 管理类弹窗共用简洁的客户区标题栏；窗口边界/圆角仍由统一弹窗主题负责。
-std::optional<LRESULT> HandleManagerChrome(
-    HWND window, UINT message, WPARAM wparam, LPARAM lparam, HFONT heading_font, UINT dpi) {
-    RECT client{};
-    GetClientRect(window, &client);
-    const RECT close{client.right - Scale(46, dpi),
-                     Scale(8, dpi),
-                     client.right - Scale(10, dpi),
-                     Scale(44, dpi)};
-    if (message == WM_NCHITTEST) {
-        POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        ScreenToClient(window, &point);
-        if (PtInRect(&close, point))
+std::optional<LRESULT>
+HandleManagerChrome(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam, HFONT hHeadingFont, UINT nDpi)
+{
+    RECT tClient{};
+    GetClientRect(hWindow, &tClient);
+    const RECT tClose{
+        tClient.right - Scale(46, nDpi), Scale(8, nDpi), tClient.right - Scale(10, nDpi), Scale(44, nDpi)};
+    if (nMessage == WM_NCHITTEST)
+    {
+        POINT tPoint{GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)};
+        ScreenToClient(hWindow, &tPoint);
+        if (PtInRect(&tClose, tPoint))
+        {
             return HTCLIENT;
-        if (point.y >= 0 && point.y < Scale(48, dpi))
+        }
+        if (tPoint.y >= 0 && tPoint.y < Scale(48, nDpi))
+        {
             return HTCAPTION;
-    } else if (message == WM_LBUTTONUP) {
-        const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        if (PtInRect(&close, point)) {
-            SendMessageW(window, WM_CLOSE, 0, 0);
+        }
+    }
+    else if (nMessage == WM_LBUTTONUP)
+    {
+        const POINT tPoint{GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)};
+        if (PtInRect(&tClose, tPoint))
+        {
+            SendMessageW(hWindow, WM_CLOSE, 0, 0);
             return 0;
         }
-    } else if (message == WM_COMMAND &&
-               (HIWORD(wparam) == EN_SETFOCUS || HIWORD(wparam) == EN_KILLFOCUS)) {
-        InvalidateRect(window, nullptr, FALSE);
-    } else if (message == WM_PAINT || message == WM_PRINTCLIENT) {
-        PAINTSTRUCT paint{};
-        const HDC dc =
-            message == WM_PAINT ? BeginPaint(window, &paint) : reinterpret_cast<HDC>(wparam);
-        FillRect(dc, &client, WindowBrush());
+    }
+    else if (nMessage == WM_COMMAND && (HIWORD(nWparam) == EN_SETFOCUS || HIWORD(nWparam) == EN_KILLFOCUS))
+    {
+        InvalidateRect(hWindow, nullptr, FALSE);
+    }
+    else if (nMessage == WM_PAINT || nMessage == WM_PRINTCLIENT)
+    {
+        PAINTSTRUCT tPaint{};
+        const HDC hDc = nMessage == WM_PAINT ? BeginPaint(hWindow, &tPaint) : reinterpret_cast<HDC>(nWparam);
+        FillRect(hDc, &tClient, WindowBrush());
         // 原生 EDIT 只负责文本和 IME，父窗口统一绘制圆角输入框，不保留系统方形边框。
-        struct Frames {
-            HWND parent;
+        struct TFrames
+        {
+            HWND m_hParent;
             HDC dc;
-            UINT dpi;
-        } frames{window, dc, dpi};
+            UINT m_nDpi;
+        } tFrames{hWindow, hDc, nDpi};
         EnumChildWindows(
-            window,
-            [](HWND child, LPARAM value) -> BOOL {
-                wchar_t type[32]{};
-                GetClassNameW(child, type, static_cast<int>(std::size(type)));
-                if (_wcsicmp(type, L"EDIT") != 0 ||
-                    !(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE))
+            hWindow,
+            [](HWND hChild, LPARAM nValue) -> BOOL
+            {
+                wchar_t chType[32]{};
+                GetClassNameW(hChild, chType, static_cast<int>(std::size(chType)));
+                if (_wcsicmp(chType, L"EDIT") != 0 || !(GetWindowLongPtrW(hChild, GWL_STYLE) & WS_VISIBLE))
+                {
                     return TRUE;
-                const auto& frame = *reinterpret_cast<const Frames*>(value);
-                RECT bounds{};
-                GetWindowRect(child, &bounds);
-                MapWindowPoints(nullptr, frame.parent, reinterpret_cast<POINT*>(&bounds), 2);
-                InflateRect(&bounds, Scale(10, frame.dpi), Scale(5, frame.dpi));
+                }
+                const auto &frame = *reinterpret_cast<const TFrames *>(nValue);
+                RECT tBounds{};
+                GetWindowRect(hChild, &tBounds);
+                MapWindowPoints(nullptr, frame.m_hParent, reinterpret_cast<POINT *>(&tBounds), 2);
+                InflateRect(&tBounds, Scale(10, frame.m_nDpi), Scale(5, frame.m_nDpi));
                 const auto fill = CreateSolidBrush(kPanelAltColor);
-                const auto border =
-                    CreatePen(PS_SOLID, 1, GetFocus() == child ? kAccentColor : kBorderColor);
-                const auto old_fill = SelectObject(frame.dc, fill),
-                           old_border = SelectObject(frame.dc, border);
-                const auto radius = Scale(8, frame.dpi);
-                RoundRect(
-                    frame.dc, bounds.left, bounds.top, bounds.right, bounds.bottom, radius, radius);
+                const auto border = CreatePen(PS_SOLID, 1, GetFocus() == hChild ? kAccentColor : kBorderColor);
+                const auto old_fill = SelectObject(frame.dc, fill), old_border = SelectObject(frame.dc, border);
+                const auto tRadius = Scale(8, frame.m_nDpi);
+                RoundRect(frame.dc, tBounds.left, tBounds.top, tBounds.right, tBounds.bottom, tRadius, tRadius);
                 SelectObject(frame.dc, old_border);
                 SelectObject(frame.dc, old_fill);
                 DeleteObject(border);
                 DeleteObject(fill);
                 return TRUE;
             },
-            reinterpret_cast<LPARAM>(&frames));
-        const auto previous = heading_font ? SelectObject(dc, heading_font) : nullptr;
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, kTextColor);
-        wchar_t title[128]{};
-        GetWindowTextW(window, title, static_cast<int>(std::size(title)));
-        RECT title_bounds{
-            Scale(24, dpi), Scale(8, dpi), close.left - Scale(12, dpi), Scale(48, dpi)};
-        DrawTextW(dc,
-                  title,
-                  -1,
-                  &title_bounds,
-                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        SetTextColor(dc, kMutedTextColor);
-        RECT glyph = close;
-        DrawTextW(dc, L"×", 1, &glyph, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-        if (previous)
-            SelectObject(dc, previous);
-        if (message == WM_PAINT)
-            EndPaint(window, &paint);
+            reinterpret_cast<LPARAM>(&tFrames));
+        const auto tPrevious = hHeadingFont ? SelectObject(hDc, hHeadingFont) : nullptr;
+        SetBkMode(hDc, TRANSPARENT);
+        SetTextColor(hDc, kTextColor);
+        wchar_t chTitle[128]{};
+        GetWindowTextW(hWindow, chTitle, static_cast<int>(std::size(chTitle)));
+        RECT tTitleBounds{Scale(24, nDpi), Scale(8, nDpi), tClose.left - Scale(12, nDpi), Scale(48, nDpi)};
+        DrawTextW(hDc, chTitle, -1, &tTitleBounds, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SetTextColor(hDc, kMutedTextColor);
+        RECT tGlyph = tClose;
+        DrawTextW(hDc, L"×", 1, &tGlyph, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        if (tPrevious)
+        {
+            SelectObject(hDc, tPrevious);
+        }
+        if (nMessage == WM_PAINT)
+        {
+            EndPaint(hWindow, &tPaint);
+        }
         return 0;
     }
     return {};
 }
 
-void RefreshManagerFonts(HWND window, HFONT& font, HFONT& heading_font, UINT dpi) {
+void RefreshManagerFonts(HWND hWindow, HFONT &hFont, HFONT &hHeadingFont, UINT dpi)
+{
     const auto next = CreateDialogFont(dpi), heading = CreateDialogFont(dpi, true, 18);
-    if (!next || !heading) {
+    if (!next || !heading)
+    {
         DeleteObject(next);
         DeleteObject(heading);
         return;
     }
     EnumChildWindows(
-        window,
-        [](HWND child, LPARAM value) -> BOOL {
-            SetFont(child, reinterpret_cast<HFONT>(value));
+        hWindow,
+        [](HWND hChild, LPARAM nValue) -> BOOL
+        {
+            SetFont(hChild, reinterpret_cast<HFONT>(nValue));
             return TRUE;
         },
         reinterpret_cast<LPARAM>(next));
-    DeleteObject(font);
-    DeleteObject(heading_font);
-    font = next;
-    heading_font = heading;
+    DeleteObject(hFont);
+    DeleteObject(hHeadingFont);
+    hFont = next;
+    hHeadingFont = heading;
 }
 
-bool DrawDialogButton(const DRAWITEMSTRUCT& draw, HFONT font, bool primary) {
-    if (!draw.hDC || draw.CtlType != ODT_BUTTON) {
+bool DrawDialogButton(const DRAWITEMSTRUCT &tDraw, HFONT hFont, bool bPrimary)
+{
+    if (!tDraw.hDC || tDraw.CtlType != ODT_BUTTON)
+    {
         return false;
     }
-    RECT rect = draw.rcItem;
-    const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
-    const bool pressed = (draw.itemState & ODS_SELECTED) != 0;
-    const COLORREF fill_color = disabled ? kPanelColor
-                                : primary
-                                    ? (pressed ? RGB(59, 103, 174) : kAccentColor)
-                                    : (pressed ? ui::theme::kPanelHoverColor : kPanelAltColor);
-    const COLORREF border_color = primary && !disabled ? kAccentColor : kBorderColor;
-    const HBRUSH fill = CreateSolidBrush(fill_color);
-    const HPEN border = CreatePen(PS_SOLID, 1, border_color);
-    const HGDIOBJ old_brush = SelectObject(draw.hDC, fill);
-    const HGDIOBJ old_pen = SelectObject(draw.hDC, border);
-    const auto radius = Scale(8, WindowDpi(draw.hwndItem));
-    RoundRect(draw.hDC, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-    SelectObject(draw.hDC, old_pen);
-    SelectObject(draw.hDC, old_brush);
-    DeleteObject(border);
-    DeleteObject(fill);
+    RECT tRect = tDraw.rcItem;
+    const bool bDisabled = (tDraw.itemState & ODS_DISABLED) != 0;
+    const bool bPressed = (tDraw.itemState & ODS_SELECTED) != 0;
+    const COLORREF tFillColor = bDisabled  ? kPanelColor
+                                : bPrimary ? (bPressed ? RGB(59, 103, 174) : kAccentColor)
+                                           : (bPressed ? ui::theme::kPanelHoverColor : kPanelAltColor);
+    const COLORREF tBorderColor = bPrimary && !bDisabled ? kAccentColor : kBorderColor;
+    const HBRUSH hFill = CreateSolidBrush(tFillColor);
+    const HPEN hBorder = CreatePen(PS_SOLID, 1, tBorderColor);
+    const HGDIOBJ hOldBrush = SelectObject(tDraw.hDC, hFill);
+    const HGDIOBJ hOldPen = SelectObject(tDraw.hDC, hBorder);
+    const auto tRadius = Scale(8, WindowDpi(tDraw.hwndItem));
+    RoundRect(tDraw.hDC, tRect.left, tRect.top, tRect.right, tRect.bottom, tRadius, tRadius);
+    SelectObject(tDraw.hDC, hOldPen);
+    SelectObject(tDraw.hDC, hOldBrush);
+    DeleteObject(hBorder);
+    DeleteObject(hFill);
 
-    wchar_t text[128]{};
-    GetWindowTextW(draw.hwndItem, text, static_cast<int>(std::size(text)));
-    SetBkMode(draw.hDC, TRANSPARENT);
-    SetTextColor(draw.hDC, disabled ? kMutedTextColor : primary ? RGB(255, 255, 255) : kTextColor);
-    const HGDIOBJ old_font = font ? SelectObject(draw.hDC, font) : nullptr;
-    DrawTextW(draw.hDC, text, -1, &rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
-    if (old_font) {
-        SelectObject(draw.hDC, old_font);
+    wchar_t chText[128]{};
+    GetWindowTextW(tDraw.hwndItem, chText, static_cast<int>(std::size(chText)));
+    SetBkMode(tDraw.hDC, TRANSPARENT);
+    SetTextColor(tDraw.hDC, bDisabled ? kMutedTextColor : bPrimary ? RGB(255, 255, 255) : kTextColor);
+    const HGDIOBJ hOldFont = hFont ? SelectObject(tDraw.hDC, hFont) : nullptr;
+    DrawTextW(tDraw.hDC, chText, -1, &tRect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    if (hOldFont)
+    {
+        SelectObject(tDraw.hDC, hOldFont);
     }
-    if ((draw.itemState & ODS_FOCUS) != 0 && !disabled) {
-        RECT focus = rect;
-        InflateRect(&focus, -4, -4);
-        DrawFocusRect(draw.hDC, &focus);
+    if ((tDraw.itemState & ODS_FOCUS) != 0 && !bDisabled)
+    {
+        RECT tFocus = tRect;
+        InflateRect(&tFocus, -4, -4);
+        DrawFocusRect(tDraw.hDC, &tFocus);
     }
     return true;
 }
 
-LRESULT DialogControlColor(UINT message, WPARAM wparam) {
-    const HDC dc = reinterpret_cast<HDC>(wparam);
-    SetTextColor(dc, kTextColor);
-    if (message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX) {
-        SetBkColor(dc, kPanelAltColor);
+LRESULT DialogControlColor(UINT nMessage, WPARAM nWparam)
+{
+    const HDC hDc = reinterpret_cast<HDC>(nWparam);
+    SetTextColor(hDc, kTextColor);
+    if (nMessage == WM_CTLCOLOREDIT || nMessage == WM_CTLCOLORLISTBOX)
+    {
+        SetBkColor(hDc, kPanelAltColor);
         return reinterpret_cast<LRESULT>(PanelAltBrush());
     }
-    SetBkMode(dc, TRANSPARENT);
-    SetBkColor(dc, kWindowColor);
+    SetBkMode(hDc, TRANSPARENT);
+    SetBkColor(hDc, kWindowColor);
     return reinterpret_cast<LRESULT>(WindowBrush());
 }
 
-bool DrawDarkComboItem(const DRAWITEMSTRUCT& draw, HFONT font) {
-    if (!draw.hDC || draw.CtlType != ODT_COMBOBOX) {
+bool DrawDarkComboItem(const DRAWITEMSTRUCT &tDraw, HFONT hFont)
+{
+    if (!tDraw.hDC || tDraw.CtlType != ODT_COMBOBOX)
+    {
         return false;
     }
 
-    const bool selected = (draw.itemState & ODS_SELECTED) != 0;
-    const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
-    const COLORREF background = selected ? RGB(47, 79, 128) : kPanelAltColor;
-    const HBRUSH brush = CreateSolidBrush(background);
-    FillRect(draw.hDC, &draw.rcItem, brush);
-    DeleteObject(brush);
+    const bool bSelected = (tDraw.itemState & ODS_SELECTED) != 0;
+    const bool bDisabled = (tDraw.itemState & ODS_DISABLED) != 0;
+    const COLORREF tBackground = bSelected ? RGB(47, 79, 128) : kPanelAltColor;
+    const HBRUSH hBrush = CreateSolidBrush(tBackground);
+    FillRect(tDraw.hDC, &tDraw.rcItem, hBrush);
+    DeleteObject(hBrush);
 
-    if (draw.itemID != static_cast<UINT>(-1)) {
-        wchar_t text[128]{};
-        SendMessageW(draw.hwndItem, CB_GETLBTEXT, draw.itemID, reinterpret_cast<LPARAM>(text));
-        RECT text_rect = draw.rcItem;
-        text_rect.left += Scale(8, WindowDpi(draw.hwndItem));
-        text_rect.right -= Scale(4, WindowDpi(draw.hwndItem));
-        SetBkMode(draw.hDC, TRANSPARENT);
-        SetTextColor(draw.hDC, disabled ? kMutedTextColor : kTextColor);
-        const HGDIOBJ old_font = font ? SelectObject(draw.hDC, font) : nullptr;
-        DrawTextW(draw.hDC,
-                  text,
-                  -1,
-                  &text_rect,
-                  DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-        if (old_font) {
-            SelectObject(draw.hDC, old_font);
+    if (tDraw.itemID != static_cast<UINT>(-1))
+    {
+        wchar_t chText[128]{};
+        SendMessageW(tDraw.hwndItem, CB_GETLBTEXT, tDraw.itemID, reinterpret_cast<LPARAM>(chText));
+        RECT tTextRect = tDraw.rcItem;
+        tTextRect.left += Scale(8, WindowDpi(tDraw.hwndItem));
+        tTextRect.right -= Scale(4, WindowDpi(tDraw.hwndItem));
+        SetBkMode(tDraw.hDC, TRANSPARENT);
+        SetTextColor(tDraw.hDC, bDisabled ? kMutedTextColor : kTextColor);
+        const HGDIOBJ hOldFont = hFont ? SelectObject(tDraw.hDC, hFont) : nullptr;
+        DrawTextW(
+            tDraw.hDC, chText, -1, &tTextRect, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (hOldFont)
+        {
+            SelectObject(tDraw.hDC, hOldFont);
         }
     }
     return true;
 }
 
-void CenterWindow(HWND window, HWND owner) {
-    RECT window_rect{};
-    RECT owner_rect{};
-    GetWindowRect(window, &window_rect);
-    if (!owner || !GetWindowRect(owner, &owner_rect)) {
-        owner_rect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+void CenterWindow(HWND hWindow, HWND hOwner)
+{
+    RECT tWindowRect{};
+    RECT tOwnerRect{};
+    GetWindowRect(hWindow, &tWindowRect);
+    if (!hOwner || !GetWindowRect(hOwner, &tOwnerRect))
+    {
+        tOwnerRect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
     }
-    MONITORINFO monitor{sizeof(monitor)};
-    if (!GetMonitorInfoW(MonitorFromWindow(owner ? owner : window, MONITOR_DEFAULTTONEAREST),
-                         &monitor))
-        monitor.rcWork = owner_rect;
-    const int width = std::min(int(window_rect.right - window_rect.left),
-                               int(monitor.rcWork.right - monitor.rcWork.left));
-    const int height = std::min(int(window_rect.bottom - window_rect.top),
-                                int(monitor.rcWork.bottom - monitor.rcWork.top));
-    const int left =
-        std::clamp(owner_rect.left + ((owner_rect.right - owner_rect.left - width) / 2),
-                   monitor.rcWork.left,
-                   monitor.rcWork.right - width);
-    const int top = std::clamp(owner_rect.top + ((owner_rect.bottom - owner_rect.top - height) / 2),
-                               monitor.rcWork.top,
-                               monitor.rcWork.bottom - height);
-    SetWindowPos(window, HWND_TOP, left, top, width, height, SWP_NOACTIVATE);
+    MONITORINFO tMonitor{sizeof(tMonitor)};
+    if (!GetMonitorInfoW(MonitorFromWindow(hOwner ? hOwner : hWindow, MONITOR_DEFAULTTONEAREST), &tMonitor))
+    {
+        tMonitor.rcWork = tOwnerRect;
+    }
+    const int nWidth =
+        std::min(int(tWindowRect.right - tWindowRect.left), int(tMonitor.rcWork.right - tMonitor.rcWork.left));
+    const int nHeight =
+        std::min(int(tWindowRect.bottom - tWindowRect.top), int(tMonitor.rcWork.bottom - tMonitor.rcWork.top));
+    const int nLeft = std::clamp(tOwnerRect.left + ((tOwnerRect.right - tOwnerRect.left - nWidth) / 2),
+                                 tMonitor.rcWork.left,
+                                 tMonitor.rcWork.right - nWidth);
+    const int nTop = std::clamp(tOwnerRect.top + ((tOwnerRect.bottom - tOwnerRect.top - nHeight) / 2),
+                                tMonitor.rcWork.top,
+                                tMonitor.rcWork.bottom - nHeight);
+    SetWindowPos(hWindow, HWND_TOP, nLeft, nTop, nWidth, nHeight, SWP_NOACTIVATE);
 }
 
-void RaiseModalOwnerChain(HWND window) {
-    ui::detail::RaiseOwnedWindowGroup(window);
+void RaiseModalOwnerChain(HWND hWindow)
+{
+    ui::detail::RaiseOwnedWindowGroup(hWindow);
 }
 
-void CloseModalWindow(HWND window) {
-    if (!window || !IsWindow(window))
+void CloseModalWindow(HWND hWindow)
+{
+    if (!hWindow || !IsWindow(hWindow))
+    {
         return;
-    ui::detail::PrepareModalWindowClose(window);
-    DestroyWindow(window);
+    }
+    ui::detail::PrepareModalWindowClose(hWindow);
+    DestroyWindow(hWindow);
 }
 
-void RunModalWindow(HWND window, HWND owner) {
-    const bool owner_enabled = owner && IsWindowEnabled(owner);
-    if (owner_enabled) {
-        EnableWindow(owner, FALSE);
+void RunModalWindow(HWND hWindow, HWND hOwner)
+{
+    const bool bOwnerEnabled = hOwner && IsWindowEnabled(hOwner);
+    if (bOwnerEnabled)
+    {
+        EnableWindow(hOwner, FALSE);
     }
-    ShowWindow(window, SW_SHOW);
-    UpdateWindow(window);
+    ShowWindow(hWindow, SW_SHOW);
+    UpdateWindow(hWindow);
 
-    MSG message{};
-    bool quit_received = false;
-    int quit_code = 0;
-    while (IsWindow(window)) {
-        const BOOL result = GetMessageW(&message, nullptr, 0, 0);
-        if (result <= 0) {
-            if (result == 0) {
-                quit_received = true;
-                quit_code = static_cast<int>(message.wParam);
+    MSG tMessage{};
+    bool bQuitReceived = false;
+    int nQuitCode = 0;
+    while (IsWindow(hWindow))
+    {
+        const BOOL bResult = GetMessageW(&tMessage, nullptr, 0, 0);
+        if (bResult <= 0)
+        {
+            if (bResult == 0)
+            {
+                bQuitReceived = true;
+                nQuitCode = static_cast<int>(tMessage.wParam);
             }
             break;
         }
-        if (!IsDialogMessageW(window, &message)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+        if (!IsDialogMessageW(hWindow, &tMessage))
+        {
+            TranslateMessage(&tMessage);
+            DispatchMessageW(&tMessage);
         }
     }
 
-    if (IsWindow(window)) {
-        CloseModalWindow(window);
+    if (IsWindow(hWindow))
+    {
+        CloseModalWindow(hWindow);
     }
-    if (owner_enabled && owner && IsWindow(owner)) {
-        EnableWindow(owner, TRUE);
+    if (bOwnerEnabled && hOwner && IsWindow(hOwner))
+    {
+        EnableWindow(hOwner, TRUE);
     }
-    if (!quit_received) {
-        ui::detail::ActivateModalOwner(owner);
+    if (!bQuitReceived)
+    {
+        ui::detail::ActivateModalOwner(hOwner);
     }
-    if (quit_received) {
-        PostQuitMessage(quit_code);
+    if (bQuitReceived)
+    {
+        PostQuitMessage(nQuitCode);
     }
 }
 
-bool EnsureVaultUnlocked(HWND owner, storage::Vault* vault) {
-    if (!vault || !storage::Vault::IsSupported()) {
-        ::SLink::ui::ShowMessageDialog(owner,
+bool EnsureVaultUnlocked(HWND hOwner, storage::Vault *pVault)
+{
+    if (!pVault || !storage::Vault::IsSupported())
+    {
+        ::SLink::ui::ShowMessageDialog(hOwner,
                                        L"当前构建没有可用的加密凭据库，无法保存密码或私钥。\r\n"
                                        L"请使用包含 libsodium 的正式构建。",
                                        L"SLink",
                                        MB_OK | MB_ICONERROR);
         return false;
     }
-    if (vault->is_unlocked()) {
+    if (pVault->is_unlocked())
+    {
         return true;
     }
-    const auto status = vault->UnlockPortable();
-    if (!status) {
-        ShowStorageError(owner, L"无法打开便携凭据库。", status);
+    const auto tStatus = pVault->UnlockPortable();
+    if (!tStatus)
+    {
+        ShowStorageError(hOwner, L"无法打开便携凭据库。", tStatus);
         return false;
     }
     return true;
 }
 
-std::string NewServerId() {
-    GUID guid{};
-    if (FAILED(CoCreateGuid(&guid))) {
-        const ULONGLONG ticks = GetTickCount64();
-        return "server-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(ticks);
+std::string NewServerId()
+{
+    GUID tGuid{};
+    if (FAILED(CoCreateGuid(&tGuid)))
+    {
+        const ULONGLONG tTicks = GetTickCount64();
+        return "server-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(tTicks);
     }
-    constexpr char digits[] = "0123456789abcdef";
-    const auto bytes =
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(&guid), sizeof(guid));
-    std::string result = "server-";
-    result.reserve(result.size() + (bytes.size() * 2U));
-    for (const std::byte value : bytes) {
-        const unsigned char raw = std::to_integer<unsigned char>(value);
-        result.push_back(digits[raw >> 4U]);
-        result.push_back(digits[raw & 0x0fU]);
+    constexpr char chDigits[] = "0123456789abcdef";
+    const auto tBytes = std::span<const std::byte>(reinterpret_cast<const std::byte *>(&tGuid), sizeof(tGuid));
+    std::string sResult = "server-";
+    sResult.reserve(sResult.size() + (tBytes.size() * 2U));
+    for (const std::byte tValue : tBytes)
+    {
+        const unsigned char nRaw = std::to_integer<unsigned char>(tValue);
+        sResult.push_back(chDigits[nRaw >> 4U]);
+        sResult.push_back(chDigits[nRaw & 0x0fU]);
     }
-    return result;
+    return sResult;
 }
 
-std::wstring AuthenticationName(storage::AuthenticationKind kind) {
-    switch (kind) {
+std::wstring AuthenticationName(storage::AuthenticationKind tKind)
+{
+    switch (tKind)
+    {
     case storage::AuthenticationKind::Password:
         return L"密码";
     case storage::AuthenticationKind::PrivateKey:
@@ -612,8 +679,10 @@ std::wstring AuthenticationName(storage::AuthenticationKind kind) {
     return L"未知";
 }
 
-storage::AuthenticationKind AuthenticationFromCombo(int selection) {
-    switch (selection) {
+storage::AuthenticationKind AuthenticationFromCombo(int nSelection)
+{
+    switch (nSelection)
+    {
     case 1:
         return storage::AuthenticationKind::PrivateKey;
     case 2:
@@ -625,8 +694,10 @@ storage::AuthenticationKind AuthenticationFromCombo(int selection) {
     }
 }
 
-int AuthenticationComboIndex(storage::AuthenticationKind kind) {
-    switch (kind) {
+int AuthenticationComboIndex(storage::AuthenticationKind tKind)
+{
+    switch (tKind)
+    {
     case storage::AuthenticationKind::Password:
         return 0;
     case storage::AuthenticationKind::PrivateKey:
@@ -639,624 +710,655 @@ int AuthenticationComboIndex(storage::AuthenticationKind kind) {
     return 0;
 }
 
-storage::StorageResult<storage::SecureBuffer> ReadPrivateKeyFile(const std::wstring& path) {
-    HANDLE file = CreateFileW(path.c_str(),
-                              GENERIC_READ,
-                              FILE_SHARE_READ,
-                              nullptr,
-                              OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-                              nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+storage::StorageResult<storage::SecureBuffer> ReadPrivateKeyFile(const std::wstring &sPath)
+{
+    HANDLE hFile = CreateFileW(sPath.c_str(),
+                               GENERIC_READ,
+                               FILE_SHARE_READ,
+                               nullptr,
+                               OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                               nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
         return storage::StorageResult<storage::SecureBuffer>::Failure(storage::StorageStatus::Error(
-            storage::StorageErrc::io_error,
-            L"无法打开所选私钥文件。Windows 错误：" + std::to_wstring(GetLastError())));
+            storage::StorageErrc::io_error, L"无法打开所选私钥文件。Windows 错误：" + std::to_wstring(GetLastError())));
     }
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
-        static_cast<unsigned long long>(size.QuadPart) > kMaximumPrivateKeyBytes) {
-        CloseHandle(file);
+    LARGE_INTEGER tSize{};
+    if (!GetFileSizeEx(hFile, &tSize) || tSize.QuadPart <= 0 ||
+        static_cast<unsigned long long>(tSize.QuadPart) > nKMaximumPrivateKeyBytes)
+    {
+        CloseHandle(hFile);
         return storage::StorageResult<storage::SecureBuffer>::Failure(
             InvalidCredential(L"私钥文件必须大于 0 且不超过 8 MB。"));
     }
-    try {
-        storage::SecureBuffer content(static_cast<std::size_t>(size.QuadPart));
-        std::size_t offset = 0;
-        while (offset < content.size()) {
-            const DWORD chunk = static_cast<DWORD>(
-                (std::min)(content.size() - offset,
-                           static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())));
-            DWORD read = 0;
-            if (!ReadFile(file, content.bytes().data() + offset, chunk, &read, nullptr) ||
-                read == 0) {
-                const DWORD error = GetLastError();
-                CloseHandle(file);
-                return storage::StorageResult<storage::SecureBuffer>::Failure(
-                    storage::StorageStatus::Error(storage::StorageErrc::io_error,
-                                                  L"读取私钥文件失败。Windows 错误：" +
-                                                      std::to_wstring(error)));
+    try
+    {
+        storage::SecureBuffer tContent(static_cast<std::size_t>(tSize.QuadPart));
+        std::size_t nOffset = 0;
+        while (nOffset < tContent.size())
+        {
+            const DWORD nChunk = static_cast<DWORD>(
+                (std::min)(tContent.size() - nOffset, static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())));
+            DWORD nRead = 0;
+            if (!ReadFile(hFile, tContent.bytes().data() + nOffset, nChunk, &nRead, nullptr) || nRead == 0)
+            {
+                const DWORD nError = GetLastError();
+                CloseHandle(hFile);
+                return storage::StorageResult<storage::SecureBuffer>::Failure(storage::StorageStatus::Error(
+                    storage::StorageErrc::io_error, L"读取私钥文件失败。Windows 错误：" + std::to_wstring(nError)));
             }
-            offset += read;
+            nOffset += nRead;
         }
-        CloseHandle(file);
-        return storage::StorageResult<storage::SecureBuffer>::Success(std::move(content));
-    } catch (...) {
-        CloseHandle(file);
-        return storage::StorageResult<storage::SecureBuffer>::Failure(storage::StorageStatus::Error(
-            storage::StorageErrc::backend_error, L"无法分配锁定内存来读取私钥。"));
+        CloseHandle(hFile);
+        return storage::StorageResult<storage::SecureBuffer>::Success(std::move(tContent));
+    }
+    catch (...)
+    {
+        CloseHandle(hFile);
+        return storage::StorageResult<storage::SecureBuffer>::Failure(
+            storage::StorageStatus::Error(storage::StorageErrc::backend_error, L"无法分配锁定内存来读取私钥。"));
     }
 }
 
-enum class CredentialUpdate {
+enum class CredentialUpdate
+{
     Keep,
     Clear,
     Password,
     PrivateKey,
 };
 
-struct ProfileEditResult {
-    storage::ServerProfile profile;
-    CredentialUpdate credential_update{CredentialUpdate::Keep};
-    storage::SecureBuffer primary_secret;
-    storage::SecureBuffer secondary_secret;
+struct ProfileEditResult
+{
+    storage::ServerProfile m_tProfile;
+    CredentialUpdate m_tCredentialUpdate{CredentialUpdate::Keep};
+    storage::SecureBuffer m_tPrimarySecret;
+    storage::SecureBuffer m_tSecondarySecret;
 };
 
-constexpr wchar_t kProfileEditorClass[] = L"SLink.ServerManager.ProfileEditor";
-constexpr int kNameId = 3001;
-constexpr int kHostId = 3002;
-constexpr int kPortId = 3003;
-constexpr int kUsernameId = 3004;
-constexpr int kAuthenticationId = 3005;
-constexpr int kPasswordId = 3006;
-constexpr int kPrivateKeyPathId = 3007;
-constexpr int kBrowsePrivateKeyId = 3008;
-constexpr int kPassphraseId = 3009;
-constexpr int kInitialDirectoryId = 3010;
-constexpr int kProfileGroupId = 3011;
+constexpr wchar_t chKProfileEditorClass[] = L"SLink.ServerManager.ProfileEditor";
+constexpr int nKNameId = 3001;
+constexpr int nKHostId = 3002;
+constexpr int nKPortId = 3003;
+constexpr int nKUsernameId = 3004;
+constexpr int nKAuthenticationId = 3005;
+constexpr int nKPasswordId = 3006;
+constexpr int nKPrivateKeyPathId = 3007;
+constexpr int nKBrowsePrivateKeyId = 3008;
+constexpr int nKPassphraseId = 3009;
+constexpr int nKInitialDirectoryId = 3010;
+constexpr int nKProfileGroupId = 3011;
 
 // 新建/编辑窗口的短生命周期状态。敏感输入在提交时编码进 SecureBuffer，窗口销毁前
 // 清理临时字节；组合框和按钮只负责 UI，不直接修改数据库。
-struct ProfileEditorState {
-    UINT dpi{96};
-    HWND owner{};
-    storage::ServerProfile initial;
-    std::vector<storage::ServerGroup> groups;
-    bool editing{};
-    HWND name{};
-    HWND host{};
-    HWND port{};
-    HWND username{};
-    HWND initial_directory{};
-    HWND group{};
-    HWND authentication{};
-    std::array<HWND, 7> labels{};
-    HWND credential_label{};
-    HWND password{};
-    HWND private_key_path{};
-    HWND browse_private_key{};
-    HWND passphrase_label{};
-    HWND passphrase{};
-    HFONT font{};
-    HFONT heading_font{};
-    storage::SecureBuffer selected_private_key;
-    std::optional<ProfileEditResult> result;
+struct TProfileEditorState
+{
+    UINT m_nDpi{96};
+    HWND m_hOwner{};
+    storage::ServerProfile m_tInitial;
+    std::vector<storage::ServerGroup> m_arGroups;
+    bool m_bEditing{};
+    HWND m_hName{};
+    HWND m_hHost{};
+    HWND m_hPort{};
+    HWND m_hUsername{};
+    HWND m_hInitialDirectory{};
+    HWND m_hGroup{};
+    HWND m_hAuthentication{};
+    std::array<HWND, 7> m_hLabels{};
+    HWND m_hCredentialLabel{};
+    HWND m_hPassword{};
+    HWND m_hPrivateKeyPath{};
+    HWND m_hBrowsePrivateKey{};
+    HWND m_hPassphraseLabel{};
+    HWND m_hPassphrase{};
+    HFONT m_hFont{};
+    HFONT m_hHeadingFont{};
+    storage::SecureBuffer m_tSelectedPrivateKey;
+    std::optional<ProfileEditResult> m_tResult;
 
-    ~ProfileEditorState() {
-        if (password && IsWindow(password)) {
-            SetWindowTextW(password, L"");
+    ~TProfileEditorState()
+    {
+        if (m_hPassword && IsWindow(m_hPassword))
+        {
+            SetWindowTextW(m_hPassword, L"");
         }
-        if (passphrase && IsWindow(passphrase)) {
-            SetWindowTextW(passphrase, L"");
+        if (m_hPassphrase && IsWindow(m_hPassphrase))
+        {
+            SetWindowTextW(m_hPassphrase, L"");
         }
-        DeleteObject(font);
-        DeleteObject(heading_font);
+        DeleteObject(m_hFont);
+        DeleteObject(m_hHeadingFont);
     }
 };
 
-void LayoutProfileEditor(HWND window, ProfileEditorState& state) {
-    if (!state.authentication)
+void LayoutProfileEditor(HWND hWindow, TProfileEditorState &tState)
+{
+    if (!tState.m_hAuthentication)
+    {
         return;
-    const UINT dpi = state.dpi;
-    RECT client{};
-    GetClientRect(window, &client);
+    }
+    const UINT dpi = tState.m_nDpi;
+    RECT tClient{};
+    GetClientRect(hWindow, &tClient);
     const int pad = Scale(24, dpi), field_left = Scale(132, dpi);
-    const int field_width = std::max(Scale(160, dpi), int(client.right) - field_left - pad);
-    const int field_height = Scale(32, dpi);
-    const auto authentication = AuthenticationFromCombo(
-        static_cast<int>(SendMessageW(state.authentication, CB_GETCURSEL, 0, 0)));
-    const int rows = authentication == storage::AuthenticationKind::PrivateKey ? 9
-                     : authentication == storage::AuthenticationKind::Password ? 8
-                                                                               : 7;
-    const int step = std::clamp(
-        (int(client.bottom) - Scale(176, dpi)) / (rows - 1), Scale(32, dpi), Scale(40, dpi));
-    const std::array fields{state.name,
-                            state.host,
-                            state.port,
-                            state.username,
-                            state.initial_directory,
-                            state.group,
-                            state.authentication};
-    for (std::size_t index = 0; index < fields.size(); ++index) {
-        const int top = Scale(64, dpi) + static_cast<int>(index) * step;
-        MoveWindow(
-            state.labels[index], pad, top + Scale(5, dpi), Scale(96, dpi), Scale(24, dpi), TRUE);
-        const bool selector = fields[index] == state.group || fields[index] == state.authentication;
-        MoveWindow(fields[index],
-                   field_left + (selector ? 0 : Scale(10, dpi)),
-                   top + (selector ? 0 : Scale(5, dpi)),
-                   field_width - (selector ? 0 : Scale(20, dpi)),
-                   selector ? field_height : Scale(22, dpi),
+    const int nFieldWidth = std::max(Scale(160, dpi), int(tClient.right) - field_left - pad);
+    const int nFieldHeight = Scale(32, dpi);
+    const auto tAuthentication =
+        AuthenticationFromCombo(static_cast<int>(SendMessageW(tState.m_hAuthentication, CB_GETCURSEL, 0, 0)));
+    const int nRows = tAuthentication == storage::AuthenticationKind::PrivateKey ? 9
+                      : tAuthentication == storage::AuthenticationKind::Password ? 8
+                                                                                 : 7;
+    const int nStep = std::clamp((int(tClient.bottom) - Scale(176, dpi)) / (nRows - 1), Scale(32, dpi), Scale(40, dpi));
+    const std::array arFields{tState.m_hName,
+                              tState.m_hHost,
+                              tState.m_hPort,
+                              tState.m_hUsername,
+                              tState.m_hInitialDirectory,
+                              tState.m_hGroup,
+                              tState.m_hAuthentication};
+    for (std::size_t nIndex = 0; nIndex < arFields.size(); ++nIndex)
+    {
+        const int nTop = Scale(64, dpi) + static_cast<int>(nIndex) * nStep;
+        MoveWindow(tState.m_hLabels[nIndex], pad, nTop + Scale(5, dpi), Scale(96, dpi), Scale(24, dpi), TRUE);
+        const bool bSelector = arFields[nIndex] == tState.m_hGroup || arFields[nIndex] == tState.m_hAuthentication;
+        MoveWindow(arFields[nIndex],
+                   field_left + (bSelector ? 0 : Scale(10, dpi)),
+                   nTop + (bSelector ? 0 : Scale(5, dpi)),
+                   nFieldWidth - (bSelector ? 0 : Scale(20, dpi)),
+                   bSelector ? nFieldHeight : Scale(22, dpi),
                    TRUE);
     }
-    const int credential_top = Scale(64, dpi) + 7 * step;
-    const int passphrase_top = Scale(64, dpi) + 8 * step;
-    MoveWindow(state.credential_label,
-               pad,
-               credential_top + Scale(5, dpi),
-               Scale(96, dpi),
-               Scale(24, dpi),
-               TRUE);
-    MoveWindow(state.password,
+    const int nCredentialTop = Scale(64, dpi) + 7 * nStep;
+    const int nPassphraseTop = Scale(64, dpi) + 8 * nStep;
+    MoveWindow(tState.m_hCredentialLabel, pad, nCredentialTop + Scale(5, dpi), Scale(96, dpi), Scale(24, dpi), TRUE);
+    MoveWindow(tState.m_hPassword,
                field_left + Scale(10, dpi),
-               credential_top + Scale(5, dpi),
-               field_width - Scale(20, dpi),
+               nCredentialTop + Scale(5, dpi),
+               nFieldWidth - Scale(20, dpi),
                Scale(22, dpi),
                TRUE);
-    MoveWindow(state.private_key_path,
+    MoveWindow(tState.m_hPrivateKeyPath,
                field_left + Scale(10, dpi),
-               credential_top + Scale(5, dpi),
-               std::max(1, field_width - Scale(108, dpi)),
+               nCredentialTop + Scale(5, dpi),
+               std::max(1, nFieldWidth - Scale(108, dpi)),
                Scale(22, dpi),
                TRUE);
-    MoveWindow(state.browse_private_key,
-               client.right - pad - Scale(80, dpi),
-               credential_top,
+    MoveWindow(tState.m_hBrowsePrivateKey,
+               tClient.right - pad - Scale(80, dpi),
+               nCredentialTop,
                Scale(80, dpi),
-               field_height,
+               nFieldHeight,
                TRUE);
-    MoveWindow(state.passphrase_label,
-               pad,
-               passphrase_top + Scale(5, dpi),
-               Scale(96, dpi),
-               Scale(24, dpi),
-               TRUE);
-    MoveWindow(state.passphrase,
+    MoveWindow(tState.m_hPassphraseLabel, pad, nPassphraseTop + Scale(5, dpi), Scale(96, dpi), Scale(24, dpi), TRUE);
+    MoveWindow(tState.m_hPassphrase,
                field_left + Scale(10, dpi),
-               passphrase_top + Scale(5, dpi),
-               field_width - Scale(20, dpi),
+               nPassphraseTop + Scale(5, dpi),
+               nFieldWidth - Scale(20, dpi),
                Scale(22, dpi),
                TRUE);
-    MoveWindow(GetDlgItem(window, IDOK),
-               client.right - pad - Scale(176, dpi),
-               client.bottom - Scale(56, dpi),
+    MoveWindow(GetDlgItem(hWindow, IDOK),
+               tClient.right - pad - Scale(176, dpi),
+               tClient.bottom - Scale(56, dpi),
                Scale(84, dpi),
                Scale(32, dpi),
                TRUE);
-    MoveWindow(GetDlgItem(window, IDCANCEL),
-               client.right - pad - Scale(84, dpi),
-               client.bottom - Scale(56, dpi),
+    MoveWindow(GetDlgItem(hWindow, IDCANCEL),
+               tClient.right - pad - Scale(84, dpi),
+               tClient.bottom - Scale(56, dpi),
                Scale(84, dpi),
                Scale(32, dpi),
                TRUE);
-    InvalidateRect(window, nullptr, FALSE);
+    InvalidateRect(hWindow, nullptr, FALSE);
 }
 
-void ShowAuthenticationFields(ProfileEditorState& state) {
-    const auto authentication = AuthenticationFromCombo(
-        static_cast<int>(SendMessageW(state.authentication, CB_GETCURSEL, 0, 0)));
-    const bool password = authentication == storage::AuthenticationKind::Password;
-    const bool private_key = authentication == storage::AuthenticationKind::PrivateKey;
-    ShowWindow(state.credential_label, password || private_key ? SW_SHOW : SW_HIDE);
-    ShowWindow(state.password, password ? SW_SHOW : SW_HIDE);
-    ShowWindow(state.private_key_path, private_key ? SW_SHOW : SW_HIDE);
-    ShowWindow(state.browse_private_key, private_key ? SW_SHOW : SW_HIDE);
-    ShowWindow(state.passphrase_label, private_key ? SW_SHOW : SW_HIDE);
-    ShowWindow(state.passphrase, private_key ? SW_SHOW : SW_HIDE);
-    const HWND window = GetParent(state.authentication);
-    const UINT dpi = state.dpi;
-    SetWindowTextW(state.credential_label, private_key ? L"私钥文件" : L"密码");
+void ShowAuthenticationFields(TProfileEditorState &tState)
+{
+    const auto tAuthentication =
+        AuthenticationFromCombo(static_cast<int>(SendMessageW(tState.m_hAuthentication, CB_GETCURSEL, 0, 0)));
+    const bool bPassword = tAuthentication == storage::AuthenticationKind::Password;
+    const bool bPrivateKey = tAuthentication == storage::AuthenticationKind::PrivateKey;
+    ShowWindow(tState.m_hCredentialLabel, bPassword || bPrivateKey ? SW_SHOW : SW_HIDE);
+    ShowWindow(tState.m_hPassword, bPassword ? SW_SHOW : SW_HIDE);
+    ShowWindow(tState.m_hPrivateKeyPath, bPrivateKey ? SW_SHOW : SW_HIDE);
+    ShowWindow(tState.m_hBrowsePrivateKey, bPrivateKey ? SW_SHOW : SW_HIDE);
+    ShowWindow(tState.m_hPassphraseLabel, bPrivateKey ? SW_SHOW : SW_HIDE);
+    ShowWindow(tState.m_hPassphrase, bPrivateKey ? SW_SHOW : SW_HIDE);
+    const HWND hWindow = GetParent(tState.m_hAuthentication);
+    const UINT nDpi = tState.m_nDpi;
+    SetWindowTextW(tState.m_hCredentialLabel, bPrivateKey ? L"私钥文件" : L"密码");
     // 不显示不存在的凭据行，也不留两行空洞；切换认证只调整当前弹窗的底部高度。
-    MONITORINFO monitor{sizeof(monitor)};
-    const bool have_monitor =
-        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
-    const int desired_height = Scale(private_key ? 500 : password ? 460 : 416, dpi);
-    SetWindowPos(window,
+    MONITORINFO tMonitor{sizeof(tMonitor)};
+    const bool bHaveMonitor = GetMonitorInfoW(MonitorFromWindow(hWindow, MONITOR_DEFAULTTONEAREST), &tMonitor);
+    const int nDesiredHeight = Scale(bPrivateKey ? 500 : bPassword ? 460 : 416, nDpi);
+    SetWindowPos(hWindow,
                  nullptr,
                  0,
                  0,
-                 Scale(560, dpi),
-                 have_monitor
-                     ? std::min(desired_height, int(monitor.rcWork.bottom - monitor.rcWork.top))
-                     : desired_height,
+                 Scale(560, nDpi),
+                 bHaveMonitor ? std::min(nDesiredHeight, int(tMonitor.rcWork.bottom - tMonitor.rcWork.top))
+                              : nDesiredHeight,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    LayoutProfileEditor(window, state);
+    LayoutProfileEditor(hWindow, tState);
 }
 
-void ClearProfileSecretControls(ProfileEditorState& state) {
-    if (state.password) {
-        SetWindowTextW(state.password, L"");
+void ClearProfileSecretControls(TProfileEditorState &tState)
+{
+    if (tState.m_hPassword)
+    {
+        SetWindowTextW(tState.m_hPassword, L"");
     }
-    if (state.passphrase) {
-        SetWindowTextW(state.passphrase, L"");
+    if (tState.m_hPassphrase)
+    {
+        SetWindowTextW(tState.m_hPassphrase, L"");
     }
 }
 
-bool ValidateAndCloseProfileEditor(HWND window, ProfileEditorState& state) {
-    auto name = WideToUtf8(WindowText(state.name));
-    auto host = WideToUtf8(WindowText(state.host));
-    auto username = WideToUtf8(WindowText(state.username));
-    auto initial_directory = WideToUtf8(WindowText(state.initial_directory));
-    const std::wstring port_text = WindowText(state.port);
-    if (!name || name->empty()) {
-        ::SLink::ui::ShowMessageDialog(
-            window, L"请输入服务器名称。", L"SLink", MB_OK | MB_ICONWARNING);
-        SetFocus(state.name);
+bool ValidateAndCloseProfileEditor(HWND hWindow, TProfileEditorState &tState)
+{
+    auto tName = WideToUtf8(WindowText(tState.m_hName));
+    auto tHost = WideToUtf8(WindowText(tState.m_hHost));
+    auto tUsername = WideToUtf8(WindowText(tState.m_hUsername));
+    auto tInitialDirectory = WideToUtf8(WindowText(tState.m_hInitialDirectory));
+    const std::wstring sPortText = WindowText(tState.m_hPort);
+    if (!tName || tName->empty())
+    {
+        ::SLink::ui::ShowMessageDialog(hWindow, L"请输入服务器名称。", L"SLink", MB_OK | MB_ICONWARNING);
+        SetFocus(tState.m_hName);
         return false;
     }
-    if (!host || host->empty()) {
-        ::SLink::ui::ShowMessageDialog(
-            window, L"请输入服务器地址。", L"SLink", MB_OK | MB_ICONWARNING);
-        SetFocus(state.host);
+    if (!tHost || tHost->empty())
+    {
+        ::SLink::ui::ShowMessageDialog(hWindow, L"请输入服务器地址。", L"SLink", MB_OK | MB_ICONWARNING);
+        SetFocus(tState.m_hHost);
         return false;
     }
-    if (!username || username->empty()) {
-        ::SLink::ui::ShowMessageDialog(window, L"请输入用户名。", L"SLink", MB_OK | MB_ICONWARNING);
-        SetFocus(state.username);
+    if (!tUsername || tUsername->empty())
+    {
+        ::SLink::ui::ShowMessageDialog(hWindow, L"请输入用户名。", L"SLink", MB_OK | MB_ICONWARNING);
+        SetFocus(tState.m_hUsername);
         return false;
     }
-    if (!initial_directory) {
-        ::SLink::ui::ShowMessageDialog(
-            window, L"初始目录包含无效字符。", L"SLink", MB_OK | MB_ICONWARNING);
-        SetFocus(state.initial_directory);
+    if (!tInitialDirectory)
+    {
+        ::SLink::ui::ShowMessageDialog(hWindow, L"初始目录包含无效字符。", L"SLink", MB_OK | MB_ICONWARNING);
+        SetFocus(tState.m_hInitialDirectory);
         return false;
     }
-    wchar_t* port_end = nullptr;
-    const unsigned long parsed_port = std::wcstoul(port_text.c_str(), &port_end, 10);
-    if (port_text.empty() || !port_end || *port_end != L'\0' || parsed_port == 0 ||
-        parsed_port > 65535UL) {
-        ::SLink::ui::ShowMessageDialog(
-            window, L"端口必须是 1–65535 之间的数字。", L"SLink", MB_OK | MB_ICONWARNING);
-        SetFocus(state.port);
+    wchar_t *pPortEnd = nullptr;
+    const unsigned long nParsedPort = std::wcstoul(sPortText.c_str(), &pPortEnd, 10);
+    if (sPortText.empty() || !pPortEnd || *pPortEnd != L'\0' || nParsedPort == 0 || nParsedPort > 65535UL)
+    {
+        ::SLink::ui::ShowMessageDialog(hWindow, L"端口必须是 1–65535 之间的数字。", L"SLink", MB_OK | MB_ICONWARNING);
+        SetFocus(tState.m_hPort);
         return false;
     }
 
-    ProfileEditResult output;
-    output.profile = state.initial;
-    output.profile.name = std::move(*name);
-    output.profile.host = std::move(*host);
-    output.profile.username = std::move(*username);
-    output.profile.initial_directory = std::move(*initial_directory);
-    output.profile.port = static_cast<std::uint16_t>(parsed_port);
-    const auto group_selection = static_cast<int>(SendMessageW(state.group, CB_GETCURSEL, 0, 0));
-    if (group_selection < 0 || static_cast<std::size_t>(group_selection) > state.groups.size()) {
-        ::SLink::ui::ShowMessageDialog(
-            window, L"请选择有效的服务器分组。", L"SLink", MB_OK | MB_ICONWARNING);
+    ProfileEditResult tOutput;
+    tOutput.m_tProfile = tState.m_tInitial;
+    tOutput.m_tProfile.name = std::move(*tName);
+    tOutput.m_tProfile.host = std::move(*tHost);
+    tOutput.m_tProfile.username = std::move(*tUsername);
+    tOutput.m_tProfile.initial_directory = std::move(*tInitialDirectory);
+    tOutput.m_tProfile.port = static_cast<std::uint16_t>(nParsedPort);
+    const auto tGroupSelection = static_cast<int>(SendMessageW(tState.m_hGroup, CB_GETCURSEL, 0, 0));
+    if (tGroupSelection < 0 || static_cast<std::size_t>(tGroupSelection) > tState.m_arGroups.size())
+    {
+        ::SLink::ui::ShowMessageDialog(hWindow, L"请选择有效的服务器分组。", L"SLink", MB_OK | MB_ICONWARNING);
         return false;
     }
-    output.profile.group_id =
-        group_selection == 0 ? std::nullopt
-                             : std::optional<std::string>(
-                                   state.groups[static_cast<std::size_t>(group_selection - 1)].id);
-    output.profile.authentication = AuthenticationFromCombo(
-        static_cast<int>(SendMessageW(state.authentication, CB_GETCURSEL, 0, 0)));
+    tOutput.m_tProfile.group_id =
+        tGroupSelection == 0
+            ? std::nullopt
+            : std::optional<std::string>(tState.m_arGroups[static_cast<std::size_t>(tGroupSelection - 1)].id);
+    tOutput.m_tProfile.authentication =
+        AuthenticationFromCombo(static_cast<int>(SendMessageW(tState.m_hAuthentication, CB_GETCURSEL, 0, 0)));
 
-    switch (output.profile.authentication) {
-    case storage::AuthenticationKind::Password: {
-        auto password = SecretControlUtf8(state.password);
-        if (!password) {
-            ShowStorageError(window, L"无法读取密码。", password.status());
+    switch (tOutput.m_tProfile.authentication)
+    {
+    case storage::AuthenticationKind::Password:
+    {
+        auto tPassword = SecretControlUtf8(tState.m_hPassword);
+        if (!tPassword)
+        {
+            ShowStorageError(hWindow, L"无法读取密码。", tPassword.status());
             return false;
         }
-        if (!password.value().empty()) {
-            output.credential_update = CredentialUpdate::Password;
-            output.primary_secret = std::move(password).value();
-        } else if (state.editing &&
-                   state.initial.authentication == storage::AuthenticationKind::Password &&
-                   state.initial.credential_ref) {
-            output.credential_update = CredentialUpdate::Keep;
-        } else {
-            output.credential_update = CredentialUpdate::Clear;
+        if (!tPassword.value().empty())
+        {
+            tOutput.m_tCredentialUpdate = CredentialUpdate::Password;
+            tOutput.m_tPrimarySecret = std::move(tPassword).value();
+        }
+        else if (tState.m_bEditing && tState.m_tInitial.authentication == storage::AuthenticationKind::Password &&
+                 tState.m_tInitial.credential_ref)
+        {
+            tOutput.m_tCredentialUpdate = CredentialUpdate::Keep;
+        }
+        else
+        {
+            tOutput.m_tCredentialUpdate = CredentialUpdate::Clear;
         }
         break;
     }
-    case storage::AuthenticationKind::PrivateKey: {
-        if (!state.selected_private_key.empty()) {
-            auto passphrase = SecretControlUtf8(state.passphrase);
-            if (!passphrase) {
-                ShowStorageError(window, L"无法读取私钥口令。", passphrase.status());
+    case storage::AuthenticationKind::PrivateKey:
+    {
+        if (!tState.m_tSelectedPrivateKey.empty())
+        {
+            auto tPassphrase = SecretControlUtf8(tState.m_hPassphrase);
+            if (!tPassphrase)
+            {
+                ShowStorageError(hWindow, L"无法读取私钥口令。", tPassphrase.status());
                 return false;
             }
-            output.credential_update = CredentialUpdate::PrivateKey;
-            output.primary_secret = std::move(state.selected_private_key);
-            output.secondary_secret = std::move(passphrase).value();
-        } else if (state.editing &&
-                   state.initial.authentication == storage::AuthenticationKind::PrivateKey &&
-                   state.initial.credential_ref) {
-            output.credential_update = CredentialUpdate::Keep;
-        } else {
-            ::SLink::ui::ShowMessageDialog(
-                window, L"请选择私钥文件。", L"SLink", MB_OK | MB_ICONWARNING);
-            SetFocus(state.browse_private_key);
+            tOutput.m_tCredentialUpdate = CredentialUpdate::PrivateKey;
+            tOutput.m_tPrimarySecret = std::move(tState.m_tSelectedPrivateKey);
+            tOutput.m_tSecondarySecret = std::move(tPassphrase).value();
+        }
+        else if (tState.m_bEditing && tState.m_tInitial.authentication == storage::AuthenticationKind::PrivateKey &&
+                 tState.m_tInitial.credential_ref)
+        {
+            tOutput.m_tCredentialUpdate = CredentialUpdate::Keep;
+        }
+        else
+        {
+            ::SLink::ui::ShowMessageDialog(hWindow, L"请选择私钥文件。", L"SLink", MB_OK | MB_ICONWARNING);
+            SetFocus(tState.m_hBrowsePrivateKey);
             return false;
         }
         break;
     }
     case storage::AuthenticationKind::OpenSshAgent:
     case storage::AuthenticationKind::KeyboardInteractive:
-        output.credential_update = CredentialUpdate::Clear;
+        tOutput.m_tCredentialUpdate = CredentialUpdate::Clear;
         break;
     }
-    ClearProfileSecretControls(state);
-    state.result.emplace(std::move(output));
-    CloseModalWindow(window);
+    ClearProfileSecretControls(tState);
+    tState.m_tResult.emplace(std::move(tOutput));
+    CloseModalWindow(hWindow);
     return true;
 }
 
-LRESULT CALLBACK ProfileEditorProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    auto* state = reinterpret_cast<ProfileEditorState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    if (message == WM_NCCREATE) {
-        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
-        state = static_cast<ProfileEditorState*>(create->lpCreateParams);
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+LRESULT CALLBACK ProfileEditorProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+{
+    auto *pState = reinterpret_cast<TProfileEditorState *>(GetWindowLongPtrW(hWindow, GWLP_USERDATA));
+    if (nMessage == WM_NCCREATE)
+    {
+        const auto *pCreate = reinterpret_cast<const CREATESTRUCTW *>(nLparam);
+        pState = static_cast<TProfileEditorState *>(pCreate->lpCreateParams);
+        SetWindowLongPtrW(hWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pState));
     }
-    if (!state) {
-        return DefWindowProcW(window, message, wparam, lparam);
+    if (!pState)
+    {
+        return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     }
 
-    if (const auto chrome =
-            HandleManagerChrome(window, message, wparam, lparam, state->heading_font, state->dpi))
-        return *chrome;
-    switch (message) {
+    if (const auto tChrome =
+            HandleManagerChrome(hWindow, nMessage, nWparam, nLparam, pState->m_hHeadingFont, pState->m_nDpi))
+    {
+        return *tChrome;
+    }
+    switch (nMessage)
+    {
     case WM_SIZE:
-        LayoutProfileEditor(window, *state);
+        LayoutProfileEditor(hWindow, *pState);
         return 0;
-    case WM_DPICHANGED: {
-        state->dpi = HIWORD(wparam);
-        RefreshManagerFonts(window, state->font, state->heading_font, state->dpi);
-        const auto* next = reinterpret_cast<const RECT*>(lparam);
-        if (next)
-            SetWindowPos(window,
+    case WM_DPICHANGED:
+    {
+        pState->m_nDpi = HIWORD(nWparam);
+        RefreshManagerFonts(hWindow, pState->m_hFont, pState->m_hHeadingFont, pState->m_nDpi);
+        const auto *pNext = reinterpret_cast<const RECT *>(nLparam);
+        if (pNext)
+        {
+            SetWindowPos(hWindow,
                          nullptr,
-                         next->left,
-                         next->top,
-                         next->right - next->left,
-                         next->bottom - next->top,
+                         pNext->left,
+                         pNext->top,
+                         pNext->right - pNext->left,
+                         pNext->bottom - pNext->top,
                          SWP_NOACTIVATE | SWP_NOZORDER);
-        LayoutProfileEditor(window, *state);
+        }
+        LayoutProfileEditor(hWindow, *pState);
         return 0;
     }
     case WM_ACTIVATE:
-        if (LOWORD(wparam) != WA_INACTIVE) {
-            RaiseModalOwnerChain(window);
+        if (LOWORD(nWparam) != WA_INACTIVE)
+        {
+            RaiseModalOwnerChain(hWindow);
         }
         break;
-    case WM_CREATE: {
-        const UINT dpi = WindowDpi(window);
-        state->dpi = dpi;
-        EnableDarkWindow(window);
-        state->font = CreateDialogFont(dpi);
-        state->heading_font = CreateDialogFont(dpi, true, 18);
-        constexpr std::array labels{
-            L"名称", L"主机", L"端口", L"用户名", L"初始目录", L"分组", L"认证方式"};
-        constexpr std::array<int, labels.size()> label_y{22, 67, 112, 157, 202, 247, 292};
-        for (std::size_t index = 0; index < labels.size(); ++index) {
-            HWND label = CreateWindowExW(0,
-                                         L"STATIC",
-                                         labels[index],
-                                         WS_CHILD | WS_VISIBLE,
-                                         ProfileLayoutScale(20, dpi),
-                                         ProfileLayoutScale(label_y[index], dpi),
-                                         ProfileLayoutScale(122, dpi),
-                                         Scale(24, dpi),
-                                         window,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr);
-            SetFont(label, state->font);
-            state->labels[index] = label;
+    case WM_CREATE:
+    {
+        const UINT nDpi = WindowDpi(hWindow);
+        pState->m_nDpi = nDpi;
+        EnableDarkWindow(hWindow);
+        pState->m_hFont = CreateDialogFont(nDpi);
+        pState->m_hHeadingFont = CreateDialogFont(nDpi, true, 18);
+        constexpr std::array arLabels{L"名称", L"主机", L"端口", L"用户名", L"初始目录", L"分组", L"认证方式"};
+        constexpr std::array<int, arLabels.size()> arLabelY{22, 67, 112, 157, 202, 247, 292};
+        for (std::size_t nIndex = 0; nIndex < arLabels.size(); ++nIndex)
+        {
+            HWND hLabel = CreateWindowExW(0,
+                                          L"STATIC",
+                                          arLabels[nIndex],
+                                          WS_CHILD | WS_VISIBLE,
+                                          ProfileLayoutScale(20, nDpi),
+                                          ProfileLayoutScale(arLabelY[nIndex], nDpi),
+                                          ProfileLayoutScale(122, nDpi),
+                                          Scale(24, nDpi),
+                                          hWindow,
+                                          nullptr,
+                                          nullptr,
+                                          nullptr);
+            SetFont(hLabel, pState->m_hFont);
+            pState->m_hLabels[nIndex] = hLabel;
         }
-        const auto create_edit = [&](int id, int y, DWORD style = 0) {
-            HWND control =
-                CreateWindowExW(0,
-                                L"EDIT",
-                                L"",
-                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | style,
-                                ProfileLayoutScale(150, dpi),
-                                ProfileLayoutScale(y, dpi),
-                                ProfileLayoutScale(420, dpi),
-                                Scale(27, dpi),
-                                window,
-                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                nullptr,
-                                nullptr);
-            SetFont(control, state->font);
-            return control;
+        const auto tCreateEdit = [&](int nId, int nY, DWORD nStyle = 0)
+        {
+            HWND hControl = CreateWindowExW(0,
+                                            L"EDIT",
+                                            L"",
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | nStyle,
+                                            ProfileLayoutScale(150, nDpi),
+                                            ProfileLayoutScale(nY, nDpi),
+                                            ProfileLayoutScale(420, nDpi),
+                                            Scale(27, nDpi),
+                                            hWindow,
+                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(nId)),
+                                            nullptr,
+                                            nullptr);
+            SetFont(hControl, pState->m_hFont);
+            return hControl;
         };
-        state->name = create_edit(kNameId, 18);
-        state->host = create_edit(kHostId, 63);
-        state->port = create_edit(kPortId, 108, ES_NUMBER);
-        state->username = create_edit(kUsernameId, 153);
-        state->initial_directory = create_edit(kInitialDirectoryId, 198);
-        state->group =
-            CreateWindowExW(0,
-                            ui::selector::kClassName,
-                            L"",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                            ProfileLayoutScale(150, dpi),
-                            ProfileLayoutScale(243, dpi),
-                            ProfileLayoutScale(420, dpi),
-                            Scale(27, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kProfileGroupId)),
-                            nullptr,
-                            nullptr);
-        SetFont(state->group, state->font);
-        ui::detail::ApplySelfDrawnTheme(state->group);
-        SendMessageW(state->group, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"未分组"));
-        for (const auto& group : state->groups) {
-            const auto label = Utf8ToWide(group.name);
-            SendMessageW(state->group, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        pState->m_hName = tCreateEdit(nKNameId, 18);
+        pState->m_hHost = tCreateEdit(nKHostId, 63);
+        pState->m_hPort = tCreateEdit(nKPortId, 108, ES_NUMBER);
+        pState->m_hUsername = tCreateEdit(nKUsernameId, 153);
+        pState->m_hInitialDirectory = tCreateEdit(nKInitialDirectoryId, 198);
+        pState->m_hGroup = CreateWindowExW(0,
+                                           ui::selector::kClassName,
+                                           L"",
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                           ProfileLayoutScale(150, nDpi),
+                                           ProfileLayoutScale(243, nDpi),
+                                           ProfileLayoutScale(420, nDpi),
+                                           Scale(27, nDpi),
+                                           hWindow,
+                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKProfileGroupId)),
+                                           nullptr,
+                                           nullptr);
+        SetFont(pState->m_hGroup, pState->m_hFont);
+        ui::detail::ApplySelfDrawnTheme(pState->m_hGroup);
+        SendMessageW(pState->m_hGroup, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"未分组"));
+        for (const auto &tGroup : pState->m_arGroups)
+        {
+            const auto tLabel = Utf8ToWide(tGroup.name);
+            SendMessageW(pState->m_hGroup, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tLabel.c_str()));
         }
-        state->authentication =
-            CreateWindowExW(0,
-                            ui::selector::kClassName,
-                            L"",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                            ProfileLayoutScale(150, dpi),
-                            ProfileLayoutScale(288, dpi),
-                            ProfileLayoutScale(420, dpi),
-                            Scale(27, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAuthenticationId)),
-                            nullptr,
-                            nullptr);
-        SetFont(state->authentication, state->font);
-        ui::detail::ApplySelfDrawnTheme(state->authentication);
-        SendMessageW(state->authentication, CB_SETITEMHEIGHT, 0, Scale(24, dpi));
-        SendMessageW(
-            state->authentication, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Scale(25, dpi));
-        for (const wchar_t* label :
-             {L"密码", L"私钥", L"Windows OpenSSH Agent", L"Keyboard-interactive"}) {
-            SendMessageW(state->authentication, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        pState->m_hAuthentication = CreateWindowExW(0,
+                                                    ui::selector::kClassName,
+                                                    L"",
+                                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                                    ProfileLayoutScale(150, nDpi),
+                                                    ProfileLayoutScale(288, nDpi),
+                                                    ProfileLayoutScale(420, nDpi),
+                                                    Scale(27, nDpi),
+                                                    hWindow,
+                                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKAuthenticationId)),
+                                                    nullptr,
+                                                    nullptr);
+        SetFont(pState->m_hAuthentication, pState->m_hFont);
+        ui::detail::ApplySelfDrawnTheme(pState->m_hAuthentication);
+        SendMessageW(pState->m_hAuthentication, CB_SETITEMHEIGHT, 0, Scale(24, nDpi));
+        SendMessageW(pState->m_hAuthentication, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Scale(25, nDpi));
+        for (const wchar_t *pLabel : {L"密码", L"私钥", L"Windows OpenSSH Agent", L"Keyboard-interactive"})
+        {
+            SendMessageW(pState->m_hAuthentication, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(pLabel));
         }
 
-        state->credential_label = CreateWindowExW(0,
-                                                  L"STATIC",
-                                                  L"密码",
-                                                  WS_CHILD | WS_VISIBLE,
-                                                  ProfileLayoutScale(20, dpi),
-                                                  ProfileLayoutScale(344, dpi),
-                                                  ProfileLayoutScale(250, dpi),
-                                                  Scale(23, dpi),
-                                                  window,
-                                                  nullptr,
-                                                  nullptr,
-                                                  nullptr);
-        state->password = create_edit(kPasswordId, 340, ES_PASSWORD);
-        state->private_key_path =
-            CreateWindowExW(0,
-                            L"EDIT",
-                            L"",
-                            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
-                            ProfileLayoutScale(150, dpi),
-                            ProfileLayoutScale(340, dpi),
-                            ProfileLayoutScale(324, dpi),
-                            Scale(27, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPrivateKeyPathId)),
-                            nullptr,
-                            nullptr);
-        state->browse_private_key =
+        pState->m_hCredentialLabel = CreateWindowExW(0,
+                                                     L"STATIC",
+                                                     L"密码",
+                                                     WS_CHILD | WS_VISIBLE,
+                                                     ProfileLayoutScale(20, nDpi),
+                                                     ProfileLayoutScale(344, nDpi),
+                                                     ProfileLayoutScale(250, nDpi),
+                                                     Scale(23, nDpi),
+                                                     hWindow,
+                                                     nullptr,
+                                                     nullptr,
+                                                     nullptr);
+        pState->m_hPassword = tCreateEdit(nKPasswordId, 340, ES_PASSWORD);
+        pState->m_hPrivateKeyPath = CreateWindowExW(0,
+                                                    L"EDIT",
+                                                    L"",
+                                                    WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
+                                                    ProfileLayoutScale(150, nDpi),
+                                                    ProfileLayoutScale(340, nDpi),
+                                                    ProfileLayoutScale(324, nDpi),
+                                                    Scale(27, nDpi),
+                                                    hWindow,
+                                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKPrivateKeyPathId)),
+                                                    nullptr,
+                                                    nullptr);
+        pState->m_hBrowsePrivateKey =
             CreateWindowExW(0,
                             L"BUTTON",
                             L"选择…",
                             WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-                            ProfileLayoutScale(482, dpi),
-                            ProfileLayoutScale(339, dpi),
-                            ProfileLayoutScale(88, dpi),
-                            Scale(29, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBrowsePrivateKeyId)),
+                            ProfileLayoutScale(482, nDpi),
+                            ProfileLayoutScale(339, nDpi),
+                            ProfileLayoutScale(88, nDpi),
+                            Scale(29, nDpi),
+                            hWindow,
+                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKBrowsePrivateKeyId)),
                             nullptr,
                             nullptr);
-        state->passphrase_label = CreateWindowExW(0,
-                                                  L"STATIC",
-                                                  L"私钥口令",
-                                                  WS_CHILD,
-                                                  ProfileLayoutScale(20, dpi),
-                                                  ProfileLayoutScale(388, dpi),
-                                                  ProfileLayoutScale(122, dpi),
-                                                  Scale(24, dpi),
-                                                  window,
-                                                  nullptr,
-                                                  nullptr,
-                                                  nullptr);
-        state->passphrase = create_edit(kPassphraseId, 384, ES_PASSWORD);
-        for (HWND control : {state->credential_label,
-                             state->private_key_path,
-                             state->browse_private_key,
-                             state->passphrase_label}) {
-            SetFont(control, state->font);
+        pState->m_hPassphraseLabel = CreateWindowExW(0,
+                                                     L"STATIC",
+                                                     L"私钥口令",
+                                                     WS_CHILD,
+                                                     ProfileLayoutScale(20, nDpi),
+                                                     ProfileLayoutScale(388, nDpi),
+                                                     ProfileLayoutScale(122, nDpi),
+                                                     Scale(24, nDpi),
+                                                     hWindow,
+                                                     nullptr,
+                                                     nullptr,
+                                                     nullptr);
+        pState->m_hPassphrase = tCreateEdit(nKPassphraseId, 384, ES_PASSWORD);
+        for (HWND hControl : {pState->m_hCredentialLabel,
+                              pState->m_hPrivateKeyPath,
+                              pState->m_hBrowsePrivateKey,
+                              pState->m_hPassphraseLabel})
+        {
+            SetFont(hControl, pState->m_hFont);
         }
-        HWND save = CreateWindowExW(0,
-                                    L"BUTTON",
-                                    L"保存",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                    ProfileLayoutScale(386, dpi),
-                                    ProfileLayoutScale(434, dpi),
-                                    ProfileLayoutScale(88, dpi),
-                                    Scale(30, dpi),
-                                    window,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
-                                    nullptr,
-                                    nullptr);
-        HWND cancel = CreateWindowExW(0,
-                                      L"BUTTON",
-                                      L"取消",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                      ProfileLayoutScale(482, dpi),
-                                      ProfileLayoutScale(434, dpi),
-                                      ProfileLayoutScale(88, dpi),
-                                      Scale(30, dpi),
-                                      window,
-                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
-                                      nullptr,
-                                      nullptr);
-        for (HWND control : {save, cancel}) {
-            SetFont(control, state->font);
+        HWND hSave = CreateWindowExW(0,
+                                     L"BUTTON",
+                                     L"保存",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                     ProfileLayoutScale(386, nDpi),
+                                     ProfileLayoutScale(434, nDpi),
+                                     ProfileLayoutScale(88, nDpi),
+                                     Scale(30, nDpi),
+                                     hWindow,
+                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
+                                     nullptr,
+                                     nullptr);
+        HWND hCancel = CreateWindowExW(0,
+                                       L"BUTTON",
+                                       L"取消",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                       ProfileLayoutScale(482, nDpi),
+                                       ProfileLayoutScale(434, nDpi),
+                                       ProfileLayoutScale(88, nDpi),
+                                       Scale(30, nDpi),
+                                       hWindow,
+                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
+                                       nullptr,
+                                       nullptr);
+        for (HWND hControl : {hSave, hCancel})
+        {
+            SetFont(hControl, pState->m_hFont);
         }
-        for (HWND control : {state->name,
-                             state->host,
-                             state->port,
-                             state->username,
-                             state->initial_directory,
-                             state->password,
-                             state->private_key_path,
-                             state->browse_private_key,
-                             state->passphrase}) {
-            ApplyDarkControl(control);
+        for (HWND hControl : {pState->m_hName,
+                              pState->m_hHost,
+                              pState->m_hPort,
+                              pState->m_hUsername,
+                              pState->m_hInitialDirectory,
+                              pState->m_hPassword,
+                              pState->m_hPrivateKeyPath,
+                              pState->m_hBrowsePrivateKey,
+                              pState->m_hPassphrase})
+        {
+            ApplyDarkControl(hControl);
         }
-        ui::detail::ApplySelfDrawnTheme(state->authentication);
-        ui::detail::ApplySelfDrawnTheme(state->group);
-        SendMessageW(state->name, EM_SETLIMITTEXT, 256, 0);
-        SendMessageW(state->host, EM_SETLIMITTEXT, 1024, 0);
-        SendMessageW(state->port, EM_SETLIMITTEXT, 5, 0);
-        SendMessageW(state->username, EM_SETLIMITTEXT, 256, 0);
-        SendMessageW(state->initial_directory, EM_SETLIMITTEXT, 4096, 0);
-        SendMessageW(state->password, EM_SETLIMITTEXT, 65535, 0);
-        SendMessageW(state->passphrase, EM_SETLIMITTEXT, 65535, 0);
-        SetWindowTextW(state->name, Utf8ToWide(state->initial.name).c_str());
-        SetWindowTextW(state->host, Utf8ToWide(state->initial.host).c_str());
-        SetWindowTextW(state->port, std::to_wstring(state->initial.port).c_str());
-        SetWindowTextW(state->username, Utf8ToWide(state->initial.username).c_str());
-        SetWindowTextW(state->initial_directory,
-                       Utf8ToWide(state->initial.initial_directory).c_str());
-        SendMessageW(state->authentication,
+        ui::detail::ApplySelfDrawnTheme(pState->m_hAuthentication);
+        ui::detail::ApplySelfDrawnTheme(pState->m_hGroup);
+        SendMessageW(pState->m_hName, EM_SETLIMITTEXT, 256, 0);
+        SendMessageW(pState->m_hHost, EM_SETLIMITTEXT, 1024, 0);
+        SendMessageW(pState->m_hPort, EM_SETLIMITTEXT, 5, 0);
+        SendMessageW(pState->m_hUsername, EM_SETLIMITTEXT, 256, 0);
+        SendMessageW(pState->m_hInitialDirectory, EM_SETLIMITTEXT, 4096, 0);
+        SendMessageW(pState->m_hPassword, EM_SETLIMITTEXT, 65535, 0);
+        SendMessageW(pState->m_hPassphrase, EM_SETLIMITTEXT, 65535, 0);
+        SetWindowTextW(pState->m_hName, Utf8ToWide(pState->m_tInitial.name).c_str());
+        SetWindowTextW(pState->m_hHost, Utf8ToWide(pState->m_tInitial.host).c_str());
+        SetWindowTextW(pState->m_hPort, std::to_wstring(pState->m_tInitial.port).c_str());
+        SetWindowTextW(pState->m_hUsername, Utf8ToWide(pState->m_tInitial.username).c_str());
+        SetWindowTextW(pState->m_hInitialDirectory, Utf8ToWide(pState->m_tInitial.initial_directory).c_str());
+        SendMessageW(pState->m_hAuthentication,
                      CB_SETCURSEL,
-                     static_cast<WPARAM>(AuthenticationComboIndex(state->initial.authentication)),
+                     static_cast<WPARAM>(AuthenticationComboIndex(pState->m_tInitial.authentication)),
                      0);
-        int group_index = 0;
-        for (std::size_t index = 0; index < state->groups.size(); ++index) {
-            if (state->initial.group_id == state->groups[index].id) {
-                group_index = static_cast<int>(index + 1);
+        int nGroupIndex = 0;
+        for (std::size_t nIndex = 0; nIndex < pState->m_arGroups.size(); ++nIndex)
+        {
+            if (pState->m_tInitial.group_id == pState->m_arGroups[nIndex].id)
+            {
+                nGroupIndex = static_cast<int>(nIndex + 1);
                 break;
             }
         }
-        SendMessageW(state->group, CB_SETCURSEL, static_cast<WPARAM>(group_index), 0);
-        if (state->editing &&
-            state->initial.authentication == storage::AuthenticationKind::PrivateKey &&
-            state->initial.credential_ref) {
-            SetWindowTextW(state->private_key_path, L"已保存私钥");
+        SendMessageW(pState->m_hGroup, CB_SETCURSEL, static_cast<WPARAM>(nGroupIndex), 0);
+        if (pState->m_bEditing && pState->m_tInitial.authentication == storage::AuthenticationKind::PrivateKey &&
+            pState->m_tInitial.credential_ref)
+        {
+            SetWindowTextW(pState->m_hPrivateKeyPath, L"已保存私钥");
         }
-        ShowAuthenticationFields(*state);
-        SetFocus(state->name);
+        ShowAuthenticationFields(*pState);
+        SetFocus(pState->m_hName);
         return 0;
     }
-    case WM_DRAWITEM: {
-        const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
-        if (draw) {
-            if (DrawDarkComboItem(*draw, state->font) ||
-                DrawDialogButton(*draw, state->font, draw->CtlID == static_cast<UINT>(IDOK))) {
+    case WM_DRAWITEM:
+    {
+        const auto *pDraw = reinterpret_cast<const DRAWITEMSTRUCT *>(nLparam);
+        if (pDraw)
+        {
+            if (DrawDarkComboItem(*pDraw, pState->m_hFont) ||
+                DrawDialogButton(*pDraw, pState->m_hFont, pDraw->CtlID == static_cast<UINT>(IDOK)))
+            {
                 return TRUE;
             }
         }
@@ -1266,702 +1368,808 @@ LRESULT CALLBACK ProfileEditorProc(HWND window, UINT message, WPARAM wparam, LPA
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLORBTN:
-        return DialogControlColor(message, wparam);
-    case WM_ERASEBKGND: {
-        RECT rect{};
-        GetClientRect(window, &rect);
-        FillRect(reinterpret_cast<HDC>(wparam), &rect, WindowBrush());
+        return DialogControlColor(nMessage, nWparam);
+    case WM_ERASEBKGND:
+    {
+        RECT tRect{};
+        GetClientRect(hWindow, &tRect);
+        FillRect(reinterpret_cast<HDC>(nWparam), &tRect, WindowBrush());
         return 1;
     }
-    case WM_COMMAND: {
-        const int id = LOWORD(wparam);
-        if (id == kAuthenticationId && HIWORD(wparam) == CBN_SELCHANGE) {
-            ShowAuthenticationFields(*state);
+    case WM_COMMAND:
+    {
+        const int nId = LOWORD(nWparam);
+        if (nId == nKAuthenticationId && HIWORD(nWparam) == CBN_SELCHANGE)
+        {
+            ShowAuthenticationFields(*pState);
             return 0;
         }
-        if (id == kBrowsePrivateKeyId) {
-            std::array<wchar_t, 32768> path{};
-            OPENFILENAMEW dialog{sizeof(dialog)};
-            dialog.hwndOwner = window;
-            dialog.lpstrFilter = L"私钥文件\0id_*;*.pem;*.key;*\0所有文件\0*\0";
-            dialog.lpstrFile = path.data();
-            dialog.nMaxFile = static_cast<DWORD>(path.size());
-            dialog.Flags =
-                OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
-            if (GetOpenFileNameW(&dialog)) {
-                auto content = ReadPrivateKeyFile(path.data());
-                if (!content) {
-                    ShowStorageError(window, L"无法读取私钥。", content.status());
+        if (nId == nKBrowsePrivateKeyId)
+        {
+            std::array<wchar_t, 32768> arPath{};
+            OPENFILENAMEW tDialog{sizeof(tDialog)};
+            tDialog.hwndOwner = hWindow;
+            tDialog.lpstrFilter = L"私钥文件\0id_*;*.pem;*.key;*\0所有文件\0*\0";
+            tDialog.lpstrFile = arPath.data();
+            tDialog.nMaxFile = static_cast<DWORD>(arPath.size());
+            tDialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
+            if (GetOpenFileNameW(&tDialog))
+            {
+                auto tContent = ReadPrivateKeyFile(arPath.data());
+                if (!tContent)
+                {
+                    ShowStorageError(hWindow, L"无法读取私钥。", tContent.status());
                     return 0;
                 }
-                state->selected_private_key = std::move(content).value();
-                SetWindowTextW(state->private_key_path, path.data());
+                pState->m_tSelectedPrivateKey = std::move(tContent).value();
+                SetWindowTextW(pState->m_hPrivateKeyPath, arPath.data());
             }
             return 0;
         }
-        if (id == IDOK) {
-            (void)ValidateAndCloseProfileEditor(window, *state);
+        if (nId == IDOK)
+        {
+            (void)ValidateAndCloseProfileEditor(hWindow, *pState);
             return 0;
         }
-        if (id == IDCANCEL) {
-            ClearProfileSecretControls(*state);
-            CloseModalWindow(window);
+        if (nId == IDCANCEL)
+        {
+            ClearProfileSecretControls(*pState);
+            CloseModalWindow(hWindow);
             return 0;
         }
         break;
     }
     case WM_CLOSE:
-        ClearProfileSecretControls(*state);
-        CloseModalWindow(window);
+        ClearProfileSecretControls(*pState);
+        CloseModalWindow(hWindow);
         return 0;
     case WM_DESTROY:
         return 0;
     default:
         break;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
 }
 
-bool RegisterProfileEditorClass(HINSTANCE instance) {
-    if (!ui::selector::RegisterClass(instance)) {
+bool RegisterProfileEditorClass(HINSTANCE instance)
+{
+    if (!ui::selector::RegisterClass(instance))
+    {
         return false;
     }
-    WNDCLASSEXW window_class{sizeof(window_class)};
-    window_class.lpfnWndProc = &ProfileEditorProc;
-    window_class.hInstance = instance;
-    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    window_class.hbrBackground = WindowBrush();
-    window_class.lpszClassName = kProfileEditorClass;
-    const ATOM atom = RegisterClassExW(&window_class);
-    return atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    WNDCLASSEXW tWindowClass{sizeof(tWindowClass)};
+    tWindowClass.lpfnWndProc = &ProfileEditorProc;
+    tWindowClass.hInstance = instance;
+    tWindowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    tWindowClass.hbrBackground = WindowBrush();
+    tWindowClass.lpszClassName = chKProfileEditorClass;
+    const ATOM tAtom = RegisterClassExW(&tWindowClass);
+    return tAtom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-std::optional<ProfileEditResult> ShowProfileEditor(HWND owner,
-                                                   storage::ServerProfile profile,
-                                                   bool editing,
-                                                   std::vector<storage::ServerGroup> groups) {
-    HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(owner, GWLP_HINSTANCE));
-    if (!RegisterProfileEditorClass(instance)) {
+std::optional<ProfileEditResult> ShowProfileEditor(HWND hOwner,
+                                                   storage::ServerProfile tProfile,
+                                                   bool bEditing,
+                                                   std::vector<storage::ServerGroup> arGroups)
+{
+    HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hOwner, GWLP_HINSTANCE));
+    if (!RegisterProfileEditorClass(instance))
+    {
         return std::nullopt;
     }
-    ProfileEditorState state;
-    state.owner = owner;
-    state.initial = std::move(profile);
-    state.groups = std::move(groups);
-    state.editing = editing;
-    const UINT dpi = WindowDpi(owner);
-    constexpr DWORD profile_style = WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN;
-    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME,
-                                  kProfileEditorClass,
-                                  editing ? L"编辑服务器" : L"新建服务器",
-                                  profile_style,
-                                  0,
-                                  0,
-                                  Scale(560, dpi),
-                                  Scale(460, dpi),
-                                  owner,
-                                  nullptr,
-                                  instance,
-                                  &state);
-    if (!window) {
+    TProfileEditorState tState;
+    tState.m_hOwner = hOwner;
+    tState.m_tInitial = std::move(tProfile);
+    tState.m_arGroups = std::move(arGroups);
+    tState.m_bEditing = bEditing;
+    const UINT nDpi = WindowDpi(hOwner);
+    constexpr DWORD nProfileStyle = WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN;
+    HWND hWindow = CreateWindowExW(WS_EX_DLGMODALFRAME,
+                                   chKProfileEditorClass,
+                                   bEditing ? L"编辑服务器" : L"新建服务器",
+                                   nProfileStyle,
+                                   0,
+                                   0,
+                                   Scale(560, nDpi),
+                                   Scale(460, nDpi),
+                                   hOwner,
+                                   nullptr,
+                                   instance,
+                                   &tState);
+    if (!hWindow)
+    {
         return std::nullopt;
     }
-    CenterWindow(window, owner);
-    RunModalWindow(window, owner);
-    return std::move(state.result);
+    CenterWindow(hWindow, hOwner);
+    RunModalWindow(hWindow, hOwner);
+    return std::move(tState.m_tResult);
 }
 
-constexpr wchar_t kServerManagerClass[] = L"SLink.ServerManager";
-constexpr int kServerListId = 4001;
-constexpr int kNewServerId = 4002;
-constexpr int kEditServerId = 4003;
-constexpr int kDeleteServerId = 4004;
-constexpr int kManageGroupsId = 4005;
-constexpr int kCloseManagerId = IDCANCEL;
+constexpr wchar_t chKServerManagerClass[] = L"SLink.ServerManager";
+constexpr int nKServerListId = 4001;
+constexpr int nKNewServerId = 4002;
+constexpr int nKEditServerId = 4003;
+constexpr int nKDeleteServerId = 4004;
+constexpr int nKManageGroupsId = 4005;
+constexpr int nKCloseManagerId = IDCANCEL;
 
 // 管理器列表使用快照展示。新增、编辑和删除成功提交后重新查询仓库并通知主窗口，
 // 保证三个业务页面使用同一份服务器配置来源。
-struct ServerManagerState {
-    UINT dpi{96};
-    storage::ApplicationRepository* repository{};
-    storage::Vault* vault{};
-    ServerProfilesChangedCallback changed_callback;
-    HWND list{};
-    HWND new_button{};
-    HWND edit_button{};
-    HWND delete_button{};
-    HWND groups_button{};
-    HWND close_button{};
-    HFONT font{};
-    HFONT heading_font{};
-    int columns_width{};
-    std::vector<storage::ServerProfile> profiles;
-    std::vector<storage::ServerGroup> groups;
-    bool changed{};
+struct TServerManagerState
+{
+    UINT m_nDpi{96};
+    storage::ApplicationRepository *m_pRepository{};
+    storage::Vault *m_pVault{};
+    ServerProfilesChangedCallback m_tChangedCallback;
+    HWND m_hList{};
+    HWND m_hNewButton{};
+    HWND m_hEditButton{};
+    HWND m_hDeleteButton{};
+    HWND m_hGroupsButton{};
+    HWND m_hCloseButton{};
+    HFONT m_hFont{};
+    HFONT m_hHeadingFont{};
+    int m_nColumnsWidth{};
+    std::vector<storage::ServerProfile> m_arProfiles;
+    std::vector<storage::ServerGroup> m_arGroups;
+    bool m_bChanged{};
 
-    ~ServerManagerState() {
-        DeleteObject(font);
-        DeleteObject(heading_font);
+    ~TServerManagerState()
+    {
+        DeleteObject(m_hFont);
+        DeleteObject(m_hHeadingFont);
     }
 };
 
-void LayoutServerManager(HWND window, ServerManagerState& state) {
-    if (!state.list)
+void LayoutServerManager(HWND hWindow, TServerManagerState &tState)
+{
+    if (!tState.m_hList)
+    {
         return;
-    const UINT dpi = state.dpi;
-    RECT client{};
-    GetClientRect(window, &client);
-    const int pad = Scale(24, dpi), content = std::max(1, int(client.right) - pad * 2);
-    const int table_height = std::max(1, int(client.bottom) - Scale(136, dpi));
-    MoveWindow(state.list, pad, Scale(64, dpi), content, table_height, TRUE);
-    ui::detail::SetRoundedControlRegion(state.list, content, table_height, Scale(12, dpi));
-    if (state.columns_width != content) {
-        state.columns_width = content;
-        const int usable = std::max(Scale(560, dpi), content - Scale(14, dpi));
-        const int port = Scale(64, dpi), auth = Scale(150, dpi);
-        const int flexible = usable - port - auth;
-        const int name = flexible * 26 / 100, group = flexible * 22 / 100;
-        const int host = flexible * 32 / 100;
-        ui::table::SetColumnWidths(
-            state.list, std::array{name, group, host, port, flexible - name - group - host, auth});
     }
-    const int footer = client.bottom - Scale(56, dpi);
-    const std::array buttons{
-        state.new_button, state.edit_button, state.delete_button, state.groups_button};
-    for (std::size_t index = 0; index < buttons.size(); ++index)
-        MoveWindow(buttons[index],
-                   pad + Scale(static_cast<int>(index) * 92, dpi),
-                   footer,
-                   Scale(index == 3 ? 104 : 84, dpi),
+    const UINT dpi = tState.m_nDpi;
+    RECT client{};
+    GetClientRect(hWindow, &client);
+    const int pad = Scale(24, dpi), content = std::max(1, int(client.right) - pad * 2);
+    const int nTableHeight = std::max(1, int(client.bottom) - Scale(136, dpi));
+    MoveWindow(tState.m_hList, pad, Scale(64, dpi), content, nTableHeight, TRUE);
+    ui::detail::SetRoundedControlRegion(tState.m_hList, content, nTableHeight, Scale(12, dpi));
+    if (tState.m_nColumnsWidth != content)
+    {
+        tState.m_nColumnsWidth = content;
+        const int nUsable = std::max(Scale(560, dpi), content - Scale(14, dpi));
+        const int port = Scale(64, dpi), auth = Scale(150, dpi);
+        const int flexible = nUsable - port - auth;
+        const int name = flexible * 26 / 100, group = flexible * 22 / 100;
+        const int nHost = flexible * 32 / 100;
+        ui::table::SetColumnWidths(tState.m_hList,
+                                   std::array{name, group, nHost, port, flexible - name - group - nHost, auth});
+    }
+    const int nFooter = client.bottom - Scale(56, dpi);
+    const std::array arButtons{
+        tState.m_hNewButton, tState.m_hEditButton, tState.m_hDeleteButton, tState.m_hGroupsButton};
+    for (std::size_t nIndex = 0; nIndex < arButtons.size(); ++nIndex)
+    {
+        MoveWindow(arButtons[nIndex],
+                   pad + Scale(static_cast<int>(nIndex) * 92, dpi),
+                   nFooter,
+                   Scale(nIndex == 3 ? 104 : 84, dpi),
                    Scale(32, dpi),
                    TRUE);
-    MoveWindow(state.close_button,
-               client.right - pad - Scale(84, dpi),
-               footer,
-               Scale(84, dpi),
-               Scale(32, dpi),
-               TRUE);
-    InvalidateRect(window, nullptr, FALSE);
+    }
+    MoveWindow(
+        tState.m_hCloseButton, client.right - pad - Scale(84, dpi), nFooter, Scale(84, dpi), Scale(32, dpi), TRUE);
+    InvalidateRect(hWindow, nullptr, FALSE);
 }
 
-int SelectedProfileIndex(const ServerManagerState& state) {
-    return ui::table::SelectedRow(state.list);
+int SelectedProfileIndex(const TServerManagerState &tState)
+{
+    return ui::table::SelectedRow(tState.m_hList);
 }
 
-void UpdateManagerButtons(ServerManagerState& state) {
-    const bool selected = SelectedProfileIndex(state) >= 0;
-    EnableWindow(state.edit_button, selected);
-    EnableWindow(state.delete_button, selected);
+void UpdateManagerButtons(TServerManagerState &tState)
+{
+    const bool bSelected = SelectedProfileIndex(tState) >= 0;
+    EnableWindow(tState.m_hEditButton, bSelected);
+    EnableWindow(tState.m_hDeleteButton, bSelected);
 }
 
-bool RefreshProfiles(HWND owner, ServerManagerState& state) {
-    auto groups = state.repository->ListServerGroups();
-    if (!groups) {
-        ShowStorageError(owner, L"无法读取服务器分组。", groups.status());
+bool RefreshProfiles(HWND hOwner, TServerManagerState &tState)
+{
+    auto tGroups = tState.m_pRepository->ListServerGroups();
+    if (!tGroups)
+    {
+        ShowStorageError(hOwner, L"无法读取服务器分组。", tGroups.status());
         return false;
     }
-    auto profiles = state.repository->ListServerProfiles();
-    if (!profiles) {
-        ShowStorageError(owner, L"无法读取服务器配置。", profiles.status());
+    auto tProfiles = tState.m_pRepository->ListServerProfiles();
+    if (!tProfiles)
+    {
+        ShowStorageError(hOwner, L"无法读取服务器配置。", tProfiles.status());
         return false;
     }
-    state.profiles = std::move(profiles).value();
-    state.groups = std::move(groups).value();
-    std::ranges::sort(state.groups, [](const auto& left, const auto& right) {
-        return left.sort_order != right.sort_order ? left.sort_order < right.sort_order
-                                                   : left.name < right.name;
-    });
-    std::ranges::sort(state.profiles, {}, [](const storage::ServerProfile& profile) {
-        return profile.name;
-    });
-    ui::table::ClearSelection(state.list);
-    ui::table::SetRowCount(state.list, state.profiles.size(), false);
-    ui::table::Refresh(state.list);
-    UpdateManagerButtons(state);
+    tState.m_arProfiles = std::move(tProfiles).value();
+    tState.m_arGroups = std::move(tGroups).value();
+    std::ranges::sort(tState.m_arGroups,
+                      [](const auto &tLeft, const auto &tRight)
+                      {
+                          return tLeft.sort_order != tRight.sort_order ? tLeft.sort_order < tRight.sort_order
+                                                                       : tLeft.name < tRight.name;
+                      });
+    std::ranges::sort(tState.m_arProfiles,
+                      {},
+                      [](const storage::ServerProfile &tProfile)
+                      {
+                          return tProfile.name;
+                      });
+    ui::table::ClearSelection(tState.m_hList);
+    ui::table::SetRowCount(tState.m_hList, tState.m_arProfiles.size(), false);
+    ui::table::Refresh(tState.m_hList);
+    UpdateManagerButtons(tState);
     return true;
 }
 
-void NotifyProfilesChanged(ServerManagerState& state) {
-    state.changed = true;
-    if (state.changed_callback) {
-        try {
-            state.changed_callback();
-        } catch (...) {
-            ::SLink::ui::ShowMessageDialog(state.list,
-                                           L"服务器配置已保存，但刷新主界面时发生错误。",
-                                           L"SLink",
-                                           MB_OK | MB_ICONWARNING);
+void NotifyProfilesChanged(TServerManagerState &tState)
+{
+    tState.m_bChanged = true;
+    if (tState.m_tChangedCallback)
+    {
+        try
+        {
+            tState.m_tChangedCallback();
+        }
+        catch (...)
+        {
+            ::SLink::ui::ShowMessageDialog(
+                tState.m_hList, L"服务器配置已保存，但刷新主界面时发生错误。", L"SLink", MB_OK | MB_ICONWARNING);
         }
     }
 }
 
-bool CommitProfile(HWND owner, ServerManagerState& state, ProfileEditResult& edit) {
-    const auto old_profile = state.repository->FindServerProfile(edit.profile.id);
-    if (!old_profile) {
-        ShowStorageError(owner, L"无法读取原服务器配置。", old_profile.status());
+bool CommitProfile(HWND hOwner, TServerManagerState &tState, ProfileEditResult &tEdit)
+{
+    const auto tOldProfile = tState.m_pRepository->FindServerProfile(tEdit.m_tProfile.id);
+    if (!tOldProfile)
+    {
+        ShowStorageError(hOwner, L"无法读取原服务器配置。", tOldProfile.status());
         return false;
     }
-    const std::optional<std::string> old_reference =
-        old_profile.value() ? old_profile.value()->credential_ref : std::nullopt;
-    std::optional<storage::SecureBuffer> rollback_secret;
-    std::optional<std::string> written_reference;
+    const std::optional<std::string> sOldReference =
+        tOldProfile.value() ? tOldProfile.value()->credential_ref : std::nullopt;
+    std::optional<storage::SecureBuffer> tRollbackSecret;
+    std::optional<std::string> sWrittenReference;
 
-    if (edit.credential_update == CredentialUpdate::Keep) {
-        edit.profile.credential_ref = old_reference;
-    } else if (edit.credential_update == CredentialUpdate::Password ||
-               edit.credential_update == CredentialUpdate::PrivateKey) {
-        if (!EnsureVaultUnlocked(owner, state.vault)) {
+    if (tEdit.m_tCredentialUpdate == CredentialUpdate::Keep)
+    {
+        tEdit.m_tProfile.credential_ref = sOldReference;
+    }
+    else if (tEdit.m_tCredentialUpdate == CredentialUpdate::Password ||
+             tEdit.m_tCredentialUpdate == CredentialUpdate::PrivateKey)
+    {
+        if (!EnsureVaultUnlocked(hOwner, tState.m_pVault))
+        {
             return false;
         }
-        const std::string credential_reference =
-            old_reference.value_or("credential-" + edit.profile.id);
-        if (old_reference) {
-            auto old_secret = state.vault->Get(*old_reference);
-            if (old_secret) {
-                rollback_secret.emplace(std::move(old_secret).value());
-            } else if (old_secret.status().code != storage::StorageErrc::not_found) {
-                ShowStorageError(owner, L"无法读取原凭据。", old_secret.status());
+        const std::string sCredentialReference = sOldReference.value_or("credential-" + tEdit.m_tProfile.id);
+        if (sOldReference)
+        {
+            auto tOldSecret = tState.m_pVault->Get(*sOldReference);
+            if (tOldSecret)
+            {
+                tRollbackSecret.emplace(std::move(tOldSecret).value());
+            }
+            else if (tOldSecret.status().code != storage::StorageErrc::not_found)
+            {
+                ShowStorageError(hOwner, L"无法读取原凭据。", tOldSecret.status());
                 return false;
             }
         }
-        StoredCredentialView view;
-        if (edit.credential_update == CredentialUpdate::Password) {
-            view.kind = StoredCredentialKind::Password;
-            view.password = edit.primary_secret.bytes();
-        } else {
-            view.kind = StoredCredentialKind::PrivateKey;
-            view.private_key = edit.primary_secret.bytes();
-            view.private_key_passphrase = edit.secondary_secret.bytes();
+        StoredCredentialView tView;
+        if (tEdit.m_tCredentialUpdate == CredentialUpdate::Password)
+        {
+            tView.kind = StoredCredentialKind::Password;
+            tView.password = tEdit.m_tPrimarySecret.bytes();
         }
-        auto encoded = EncodeStoredCredential(view);
-        if (!encoded) {
-            ShowStorageError(owner, L"无法编码凭据。", encoded.status());
+        else
+        {
+            tView.kind = StoredCredentialKind::PrivateKey;
+            tView.private_key = tEdit.m_tPrimarySecret.bytes();
+            tView.private_key_passphrase = tEdit.m_tSecondarySecret.bytes();
+        }
+        auto tEncoded = EncodeStoredCredential(tView);
+        if (!tEncoded)
+        {
+            ShowStorageError(hOwner, L"无法编码凭据。", tEncoded.status());
             return false;
         }
-        const auto stored = state.vault->Put(credential_reference, encoded.value().bytes());
-        encoded.value().clear();
-        if (!stored) {
-            ShowStorageError(owner, L"无法保存加密凭据。", stored);
+        const auto tStored = tState.m_pVault->Put(sCredentialReference, tEncoded.value().bytes());
+        tEncoded.value().clear();
+        if (!tStored)
+        {
+            ShowStorageError(hOwner, L"无法保存加密凭据。", tStored);
             return false;
         }
-        edit.profile.credential_ref = credential_reference;
-        written_reference = credential_reference;
-    } else {
-        edit.profile.credential_ref.reset();
-        if (old_reference && state.vault && !EnsureVaultUnlocked(owner, state.vault)) {
+        tEdit.m_tProfile.credential_ref = sCredentialReference;
+        sWrittenReference = sCredentialReference;
+    }
+    else
+    {
+        tEdit.m_tProfile.credential_ref.reset();
+        if (sOldReference && tState.m_pVault && !EnsureVaultUnlocked(hOwner, tState.m_pVault))
+        {
             return false;
         }
     }
 
-    const auto saved = state.repository->UpsertServerProfile(edit.profile);
-    if (!saved) {
-        if (written_reference && state.vault && state.vault->is_unlocked()) {
-            if (rollback_secret) {
-                (void)state.vault->Put(*written_reference, rollback_secret->bytes());
-            } else {
-                (void)state.vault->Remove(*written_reference);
+    const auto tSaved = tState.m_pRepository->UpsertServerProfile(tEdit.m_tProfile);
+    if (!tSaved)
+    {
+        if (sWrittenReference && tState.m_pVault && tState.m_pVault->is_unlocked())
+        {
+            if (tRollbackSecret)
+            {
+                (void)tState.m_pVault->Put(*sWrittenReference, tRollbackSecret->bytes());
+            }
+            else
+            {
+                (void)tState.m_pVault->Remove(*sWrittenReference);
             }
         }
-        ShowStorageError(owner, L"无法保存服务器配置。", saved);
+        ShowStorageError(hOwner, L"无法保存服务器配置。", tSaved);
         return false;
     }
 
-    if (edit.credential_update == CredentialUpdate::Clear && old_reference && state.vault &&
-        state.vault->is_unlocked()) {
-        const auto removed = state.vault->Remove(*old_reference);
-        if (!removed) {
-            ShowStorageError(owner, L"服务器配置已保存，但无法清理原加密凭据。", removed);
+    if (tEdit.m_tCredentialUpdate == CredentialUpdate::Clear && sOldReference && tState.m_pVault &&
+        tState.m_pVault->is_unlocked())
+    {
+        const auto tRemoved = tState.m_pVault->Remove(*sOldReference);
+        if (!tRemoved)
+        {
+            ShowStorageError(hOwner, L"服务器配置已保存，但无法清理原加密凭据。", tRemoved);
         }
     }
-    edit.primary_secret.clear();
-    edit.secondary_secret.clear();
-    if (rollback_secret) {
-        rollback_secret->clear();
+    tEdit.m_tPrimarySecret.clear();
+    tEdit.m_tSecondarySecret.clear();
+    if (tRollbackSecret)
+    {
+        tRollbackSecret->clear();
     }
-    NotifyProfilesChanged(state);
+    NotifyProfilesChanged(tState);
     return true;
 }
 
-void CreateServer(HWND owner, ServerManagerState& state) {
-    storage::ServerProfile profile;
-    profile.id = NewServerId();
-    profile.port = 22;
-    profile.authentication = storage::AuthenticationKind::Password;
-    auto edited = ShowProfileEditor(owner, std::move(profile), false, state.groups);
-    if (edited && CommitProfile(owner, state, *edited)) {
-        (void)RefreshProfiles(owner, state);
+void CreateServer(HWND hOwner, TServerManagerState &tState)
+{
+    storage::ServerProfile tProfile;
+    tProfile.id = NewServerId();
+    tProfile.port = 22;
+    tProfile.authentication = storage::AuthenticationKind::Password;
+    auto tEdited = ShowProfileEditor(hOwner, std::move(tProfile), false, tState.m_arGroups);
+    if (tEdited && CommitProfile(hOwner, tState, *tEdited))
+    {
+        (void)RefreshProfiles(hOwner, tState);
     }
 }
 
-void EditSelectedServer(HWND owner, ServerManagerState& state) {
-    const int index = SelectedProfileIndex(state);
-    if (index < 0 || static_cast<std::size_t>(index) >= state.profiles.size()) {
+void EditSelectedServer(HWND hOwner, TServerManagerState &tState)
+{
+    const int nIndex = SelectedProfileIndex(tState);
+    if (nIndex < 0 || static_cast<std::size_t>(nIndex) >= tState.m_arProfiles.size())
+    {
         return;
     }
-    auto edited = ShowProfileEditor(
-        owner, state.profiles[static_cast<std::size_t>(index)], true, state.groups);
-    if (edited && CommitProfile(owner, state, *edited)) {
-        (void)RefreshProfiles(owner, state);
+    auto tEdited =
+        ShowProfileEditor(hOwner, tState.m_arProfiles[static_cast<std::size_t>(nIndex)], true, tState.m_arGroups);
+    if (tEdited && CommitProfile(hOwner, tState, *tEdited))
+    {
+        (void)RefreshProfiles(hOwner, tState);
     }
 }
 
-void DeleteSelectedServer(HWND owner, ServerManagerState& state) {
-    const int index = SelectedProfileIndex(state);
-    if (index < 0 || static_cast<std::size_t>(index) >= state.profiles.size()) {
+void DeleteSelectedServer(HWND hOwner, TServerManagerState &tState)
+{
+    const int nIndex = SelectedProfileIndex(tState);
+    if (nIndex < 0 || static_cast<std::size_t>(nIndex) >= tState.m_arProfiles.size())
+    {
         return;
     }
-    const auto profile = state.profiles[static_cast<std::size_t>(index)];
-    const std::wstring message =
-        L"确定删除服务器“" + Utf8ToWide(profile.name) + L"”吗？\r\n\r\n此操作不会删除远端文件。";
+    const auto tProfile = tState.m_arProfiles[static_cast<std::size_t>(nIndex)];
+    const std::wstring sMessage =
+        L"确定删除服务器“" + Utf8ToWide(tProfile.name) + L"”吗？\r\n\r\n此操作不会删除远端文件。";
     if (::SLink::ui::ShowMessageDialog(
-            owner, message.c_str(), L"删除服务器", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) !=
-        IDYES) {
+            hOwner, sMessage.c_str(), L"删除服务器", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+    {
         return;
     }
-    if (profile.credential_ref && state.vault && !EnsureVaultUnlocked(owner, state.vault)) {
+    if (tProfile.credential_ref && tState.m_pVault && !EnsureVaultUnlocked(hOwner, tState.m_pVault))
+    {
         return;
     }
-    const auto removed = state.repository->RemoveServerProfile(profile.id);
-    if (!removed) {
-        ShowStorageError(owner, L"无法删除服务器配置。", removed);
+    const auto tRemoved = tState.m_pRepository->RemoveServerProfile(tProfile.id);
+    if (!tRemoved)
+    {
+        ShowStorageError(hOwner, L"无法删除服务器配置。", tRemoved);
         return;
     }
-    if (profile.credential_ref && state.vault && state.vault->is_unlocked()) {
-        const auto secret_removed = state.vault->Remove(*profile.credential_ref);
-        if (!secret_removed) {
-            ShowStorageError(owner, L"服务器已删除，但无法清理对应的加密凭据。", secret_removed);
+    if (tProfile.credential_ref && tState.m_pVault && tState.m_pVault->is_unlocked())
+    {
+        const auto tSecretRemoved = tState.m_pVault->Remove(*tProfile.credential_ref);
+        if (!tSecretRemoved)
+        {
+            ShowStorageError(hOwner, L"服务器已删除，但无法清理对应的加密凭据。", tSecretRemoved);
         }
     }
-    NotifyProfilesChanged(state);
-    (void)RefreshProfiles(owner, state);
+    NotifyProfilesChanged(tState);
+    (void)RefreshProfiles(hOwner, tState);
 }
 
-constexpr wchar_t kGroupManagerClass[] = L"SLink.ServerManager.Groups";
-constexpr int kGroupListId = 5001;
-constexpr int kGroupNameId = 5002;
-constexpr int kNewGroupId = 5003;
-constexpr int kRenameGroupId = 5004;
-constexpr int kDeleteGroupId = 5005;
+constexpr wchar_t chKGroupManagerClass[] = L"SLink.ServerManager.Groups";
+constexpr int nKGroupListId = 5001;
+constexpr int nKGroupNameId = 5002;
+constexpr int nKNewGroupId = 5003;
+constexpr int nKRenameGroupId = 5004;
+constexpr int nKDeleteGroupId = 5005;
 
-struct GroupManagerState {
-    UINT dpi{96};
-    storage::ApplicationRepository* repository{};
-    HWND list{};
-    HWND name{};
-    HWND name_label{};
-    HWND rename_button{};
-    HWND delete_button{};
-    HFONT font{};
-    HFONT heading_font{};
-    std::vector<storage::ServerGroup> groups;
-    bool changed{};
+struct TGroupManagerState
+{
+    UINT m_nDpi{96};
+    storage::ApplicationRepository *m_pRepository{};
+    HWND m_hList{};
+    HWND m_hName{};
+    HWND m_hNameLabel{};
+    HWND m_hRenameButton{};
+    HWND m_hDeleteButton{};
+    HFONT m_hFont{};
+    HFONT m_hHeadingFont{};
+    std::vector<storage::ServerGroup> m_arGroups;
+    bool m_bChanged{};
 
-    ~GroupManagerState() {
-        DeleteObject(font);
-        DeleteObject(heading_font);
+    ~TGroupManagerState()
+    {
+        DeleteObject(m_hFont);
+        DeleteObject(m_hHeadingFont);
     }
 };
 
-void LayoutGroupManager(HWND window, GroupManagerState& state) {
-    if (!state.list)
+void LayoutGroupManager(HWND hWindow, TGroupManagerState &tState)
+{
+    if (!tState.m_hList)
+    {
         return;
-    const UINT dpi = state.dpi;
+    }
+    const UINT dpi = tState.m_nDpi;
     RECT client{};
-    GetClientRect(window, &client);
+    GetClientRect(hWindow, &client);
     const int pad = Scale(24, dpi), content = std::max(1, int(client.right) - pad * 2);
-    const int table_height = std::max(1, int(client.bottom) - Scale(192, dpi));
-    MoveWindow(state.list, pad, Scale(64, dpi), content, table_height, TRUE);
-    ui::detail::SetRoundedControlRegion(state.list, content, table_height, Scale(12, dpi));
-    const int field_top = client.bottom - Scale(112, dpi);
-    MoveWindow(
-        state.name_label, pad, field_top + Scale(5, dpi), Scale(56, dpi), Scale(24, dpi), TRUE);
-    MoveWindow(state.name,
+    const int nTableHeight = std::max(1, int(client.bottom) - Scale(192, dpi));
+    MoveWindow(tState.m_hList, pad, Scale(64, dpi), content, nTableHeight, TRUE);
+    ui::detail::SetRoundedControlRegion(tState.m_hList, content, nTableHeight, Scale(12, dpi));
+    const int nFieldTop = client.bottom - Scale(112, dpi);
+    MoveWindow(tState.m_hNameLabel, pad, nFieldTop + Scale(5, dpi), Scale(56, dpi), Scale(24, dpi), TRUE);
+    MoveWindow(tState.m_hName,
                pad + Scale(78, dpi),
-               field_top + Scale(5, dpi),
+               nFieldTop + Scale(5, dpi),
                std::max(1, content - Scale(88, dpi)),
                Scale(22, dpi),
                TRUE);
-    const int footer = client.bottom - Scale(56, dpi);
-    const std::array ids{kNewGroupId, kRenameGroupId, kDeleteGroupId};
-    for (std::size_t index = 0; index < ids.size(); ++index)
-        MoveWindow(GetDlgItem(window, ids[index]),
-                   pad + Scale(static_cast<int>(index) * 92, dpi),
-                   footer,
+    const int nFooter = client.bottom - Scale(56, dpi);
+    const std::array arIds{nKNewGroupId, nKRenameGroupId, nKDeleteGroupId};
+    for (std::size_t nIndex = 0; nIndex < arIds.size(); ++nIndex)
+    {
+        MoveWindow(GetDlgItem(hWindow, arIds[nIndex]),
+                   pad + Scale(static_cast<int>(nIndex) * 92, dpi),
+                   nFooter,
                    Scale(84, dpi),
                    Scale(32, dpi),
                    TRUE);
-    MoveWindow(GetDlgItem(window, IDCANCEL),
+    }
+    MoveWindow(GetDlgItem(hWindow, IDCANCEL),
                client.right - pad - Scale(84, dpi),
-               footer,
+               nFooter,
                Scale(84, dpi),
                Scale(32, dpi),
                TRUE);
-    InvalidateRect(window, nullptr, FALSE);
+    InvalidateRect(hWindow, nullptr, FALSE);
 }
 
-bool RefreshGroupManager(HWND window, GroupManagerState& state) {
-    auto groups = state.repository->ListServerGroups();
-    if (!groups) {
-        ShowStorageError(window, L"无法读取服务器分组。", groups.status());
+bool RefreshGroupManager(HWND hWindow, TGroupManagerState &tState)
+{
+    auto tGroups = tState.m_pRepository->ListServerGroups();
+    if (!tGroups)
+    {
+        ShowStorageError(hWindow, L"无法读取服务器分组。", tGroups.status());
         return false;
     }
-    state.groups = std::move(groups).value();
-    std::ranges::sort(state.groups, [](const auto& left, const auto& right) {
-        return left.sort_order != right.sort_order ? left.sort_order < right.sort_order
-                                                   : left.name < right.name;
-    });
-    ui::table::ClearSelection(state.list);
-    ui::table::SetRowCount(state.list, state.groups.size(), false);
-    ui::table::Refresh(state.list);
-    EnableWindow(state.rename_button, FALSE);
-    EnableWindow(state.delete_button, FALSE);
+    tState.m_arGroups = std::move(tGroups).value();
+    std::ranges::sort(tState.m_arGroups,
+                      [](const auto &tLeft, const auto &tRight)
+                      {
+                          return tLeft.sort_order != tRight.sort_order ? tLeft.sort_order < tRight.sort_order
+                                                                       : tLeft.name < tRight.name;
+                      });
+    ui::table::ClearSelection(tState.m_hList);
+    ui::table::SetRowCount(tState.m_hList, tState.m_arGroups.size(), false);
+    ui::table::Refresh(tState.m_hList);
+    EnableWindow(tState.m_hRenameButton, FALSE);
+    EnableWindow(tState.m_hDeleteButton, FALSE);
     return true;
 }
 
 std::optional<std::string>
-EnteredGroupName(HWND window, const GroupManagerState& state, const std::string& except_id = {}) {
-    std::wstring name = WindowText(state.name);
-    const auto first = name.find_first_not_of(L" \t\r\n");
-    if (first == std::wstring::npos) {
-        ::SLink::ui::ShowMessageDialog(
-            window, L"请输入分组名称。", L"SLink", MB_OK | MB_ICONWARNING);
-        SetFocus(state.name);
+EnteredGroupName(HWND hWindow, const TGroupManagerState &tState, const std::string &sExceptId = {})
+{
+    std::wstring sName = WindowText(tState.m_hName);
+    const auto first = sName.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos)
+    {
+        ::SLink::ui::ShowMessageDialog(hWindow, L"请输入分组名称。", L"SLink", MB_OK | MB_ICONWARNING);
+        SetFocus(tState.m_hName);
         return std::nullopt;
     }
-    name = name.substr(first, name.find_last_not_of(L" \t\r\n") - first + 1);
-    for (const auto& group : state.groups) {
-        if (group.id != except_id &&
-            CompareStringOrdinal(name.c_str(), -1, Utf8ToWide(group.name).c_str(), -1, TRUE) ==
-                CSTR_EQUAL) {
-            ::SLink::ui::ShowMessageDialog(
-                window, L"该分组名称已存在。", L"SLink", MB_OK | MB_ICONWARNING);
-            SetFocus(state.name);
+    sName = sName.substr(first, sName.find_last_not_of(L" \t\r\n") - first + 1);
+    for (const auto &tGroup : tState.m_arGroups)
+    {
+        if (tGroup.id != sExceptId &&
+            CompareStringOrdinal(sName.c_str(), -1, Utf8ToWide(tGroup.name).c_str(), -1, TRUE) == CSTR_EQUAL)
+        {
+            ::SLink::ui::ShowMessageDialog(hWindow, L"该分组名称已存在。", L"SLink", MB_OK | MB_ICONWARNING);
+            SetFocus(tState.m_hName);
             return std::nullopt;
         }
     }
-    auto encoded = WideToUtf8(name);
-    if (!encoded || encoded->empty()) {
-        ::SLink::ui::ShowMessageDialog(
-            window, L"分组名称包含无效字符。", L"SLink", MB_OK | MB_ICONWARNING);
+    auto tEncoded = WideToUtf8(sName);
+    if (!tEncoded || tEncoded->empty())
+    {
+        ::SLink::ui::ShowMessageDialog(hWindow, L"分组名称包含无效字符。", L"SLink", MB_OK | MB_ICONWARNING);
         return std::nullopt;
     }
-    return encoded;
+    return tEncoded;
 }
 
-LRESULT CALLBACK GroupManagerProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    auto* state = reinterpret_cast<GroupManagerState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    if (message == WM_NCCREATE) {
-        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
-        state = static_cast<GroupManagerState*>(create->lpCreateParams);
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+LRESULT CALLBACK GroupManagerProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+{
+    auto *pState = reinterpret_cast<TGroupManagerState *>(GetWindowLongPtrW(hWindow, GWLP_USERDATA));
+    if (nMessage == WM_NCCREATE)
+    {
+        const auto *pCreate = reinterpret_cast<const CREATESTRUCTW *>(nLparam);
+        pState = static_cast<TGroupManagerState *>(pCreate->lpCreateParams);
+        SetWindowLongPtrW(hWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pState));
     }
-    if (!state) {
-        return DefWindowProcW(window, message, wparam, lparam);
+    if (!pState)
+    {
+        return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     }
-    if (const auto chrome =
-            HandleManagerChrome(window, message, wparam, lparam, state->heading_font, state->dpi))
-        return *chrome;
-    switch (message) {
+    if (const auto tChrome =
+            HandleManagerChrome(hWindow, nMessage, nWparam, nLparam, pState->m_hHeadingFont, pState->m_nDpi))
+    {
+        return *tChrome;
+    }
+    switch (nMessage)
+    {
     case WM_SIZE:
-        LayoutGroupManager(window, *state);
+        LayoutGroupManager(hWindow, *pState);
         return 0;
-    case WM_DPICHANGED: {
-        state->dpi = HIWORD(wparam);
-        RefreshManagerFonts(window, state->font, state->heading_font, state->dpi);
-        const auto* next = reinterpret_cast<const RECT*>(lparam);
-        if (next)
-            SetWindowPos(window,
+    case WM_DPICHANGED:
+    {
+        pState->m_nDpi = HIWORD(nWparam);
+        RefreshManagerFonts(hWindow, pState->m_hFont, pState->m_hHeadingFont, pState->m_nDpi);
+        const auto *pNext = reinterpret_cast<const RECT *>(nLparam);
+        if (pNext)
+        {
+            SetWindowPos(hWindow,
                          nullptr,
-                         next->left,
-                         next->top,
-                         next->right - next->left,
-                         next->bottom - next->top,
+                         pNext->left,
+                         pNext->top,
+                         pNext->right - pNext->left,
+                         pNext->bottom - pNext->top,
                          SWP_NOACTIVATE | SWP_NOZORDER);
-        LayoutGroupManager(window, *state);
+        }
+        LayoutGroupManager(hWindow, *pState);
         return 0;
     }
     case WM_ACTIVATE:
-        if (LOWORD(wparam) != WA_INACTIVE) {
-            RaiseModalOwnerChain(window);
+        if (LOWORD(nWparam) != WA_INACTIVE)
+        {
+            RaiseModalOwnerChain(hWindow);
         }
         break;
-    case WM_CREATE: {
-        const UINT dpi = WindowDpi(window);
-        state->dpi = dpi;
-        EnableDarkWindow(window);
-        state->font = CreateDialogFont(dpi);
-        state->heading_font = CreateDialogFont(dpi, true, 18);
-        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
-        state->list = ui::table::Create(create->hInstance, window, kGroupListId, true, 0);
-        MoveWindow(
-            state->list, Scale(18, dpi), Scale(18, dpi), Scale(444, dpi), Scale(238, dpi), FALSE);
-        const std::array columns{ui::table::Column{L"分组名称", Scale(438, dpi), Scale(150, dpi)}};
-        ui::table::SetColumns(state->list, columns);
-        ui::table::SetFillLastColumn(state->list, true);
-        ui::table::SetTextProvider(state->list, [state](std::size_t row, std::size_t) {
-            return row < state->groups.size() ? Utf8ToWide(state->groups[row].name)
-                                              : std::wstring{};
-        });
-        HWND label = CreateWindowExW(0,
-                                     L"STATIC",
-                                     L"名称",
-                                     WS_CHILD | WS_VISIBLE,
-                                     Scale(18, dpi),
-                                     Scale(274, dpi),
-                                     Scale(56, dpi),
-                                     Scale(26, dpi),
-                                     window,
-                                     nullptr,
-                                     nullptr,
-                                     nullptr);
-        state->name = CreateWindowExW(0,
-                                      L"EDIT",
-                                      L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                      Scale(78, dpi),
-                                      Scale(269, dpi),
-                                      Scale(384, dpi),
-                                      Scale(28, dpi),
-                                      window,
-                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kGroupNameId)),
+    case WM_CREATE:
+    {
+        const UINT nDpi = WindowDpi(hWindow);
+        pState->m_nDpi = nDpi;
+        EnableDarkWindow(hWindow);
+        pState->m_hFont = CreateDialogFont(nDpi);
+        pState->m_hHeadingFont = CreateDialogFont(nDpi, true, 18);
+        const auto *pCreate = reinterpret_cast<const CREATESTRUCTW *>(nLparam);
+        pState->m_hList = ui::table::Create(pCreate->hInstance, hWindow, nKGroupListId, true, 0);
+        MoveWindow(pState->m_hList, Scale(18, nDpi), Scale(18, nDpi), Scale(444, nDpi), Scale(238, nDpi), FALSE);
+        const std::array arColumns{ui::table::Column{L"分组名称", Scale(438, nDpi), Scale(150, nDpi)}};
+        ui::table::SetColumns(pState->m_hList, arColumns);
+        ui::table::SetFillLastColumn(pState->m_hList, true);
+        ui::table::SetTextProvider(pState->m_hList,
+                                   [pState](std::size_t nRow, std::size_t)
+                                   {
+                                       return nRow < pState->m_arGroups.size()
+                                                  ? Utf8ToWide(pState->m_arGroups[nRow].name)
+                                                  : std::wstring{};
+                                   });
+        HWND hLabel = CreateWindowExW(0,
+                                      L"STATIC",
+                                      L"名称",
+                                      WS_CHILD | WS_VISIBLE,
+                                      Scale(18, nDpi),
+                                      Scale(274, nDpi),
+                                      Scale(56, nDpi),
+                                      Scale(26, nDpi),
+                                      hWindow,
+                                      nullptr,
                                       nullptr,
                                       nullptr);
-        const auto button = [&](int id, const wchar_t* text, int x, int width) {
-            HWND control = CreateWindowExW(0,
-                                           L"BUTTON",
-                                           text,
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                           Scale(x, dpi),
-                                           Scale(318, dpi),
-                                           Scale(width, dpi),
-                                           Scale(30, dpi),
-                                           window,
-                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                           nullptr,
-                                           nullptr);
-            SetFont(control, state->font);
-            ApplyDarkControl(control);
-            return control;
+        pState->m_hName = CreateWindowExW(0,
+                                          L"EDIT",
+                                          L"",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                          Scale(78, nDpi),
+                                          Scale(269, nDpi),
+                                          Scale(384, nDpi),
+                                          Scale(28, nDpi),
+                                          hWindow,
+                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKGroupNameId)),
+                                          nullptr,
+                                          nullptr);
+        const auto tButton = [&](int nId, const wchar_t *pText, int nX, int nWidth)
+        {
+            HWND hControl = CreateWindowExW(0,
+                                            L"BUTTON",
+                                            pText,
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                            Scale(nX, nDpi),
+                                            Scale(318, nDpi),
+                                            Scale(nWidth, nDpi),
+                                            Scale(30, nDpi),
+                                            hWindow,
+                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(nId)),
+                                            nullptr,
+                                            nullptr);
+            SetFont(hControl, pState->m_hFont);
+            ApplyDarkControl(hControl);
+            return hControl;
         };
-        button(kNewGroupId, L"新建", 18, 82);
-        state->rename_button = button(kRenameGroupId, L"重命名", 106, 88);
-        state->delete_button = button(kDeleteGroupId, L"删除", 200, 82);
-        button(IDCANCEL, L"关闭", 380, 82);
-        SetFont(label, state->font);
-        state->name_label = label;
-        SetFont(state->list, state->font);
-        SetFont(state->name, state->font);
-        ApplyDarkControl(state->name);
-        SendMessageW(state->name, EM_SETLIMITTEXT, 256, 0);
-        ui::table::ApplyTheme(state->list);
-        (void)RefreshGroupManager(window, *state);
-        LayoutGroupManager(window, *state);
-        SetFocus(state->name);
+        tButton(nKNewGroupId, L"新建", 18, 82);
+        pState->m_hRenameButton = tButton(nKRenameGroupId, L"重命名", 106, 88);
+        pState->m_hDeleteButton = tButton(nKDeleteGroupId, L"删除", 200, 82);
+        tButton(IDCANCEL, L"关闭", 380, 82);
+        SetFont(hLabel, pState->m_hFont);
+        pState->m_hNameLabel = hLabel;
+        SetFont(pState->m_hList, pState->m_hFont);
+        SetFont(pState->m_hName, pState->m_hFont);
+        ApplyDarkControl(pState->m_hName);
+        SendMessageW(pState->m_hName, EM_SETLIMITTEXT, 256, 0);
+        ui::table::ApplyTheme(pState->m_hList);
+        (void)RefreshGroupManager(hWindow, *pState);
+        LayoutGroupManager(hWindow, *pState);
+        SetFocus(pState->m_hName);
         return 0;
     }
-    case WM_COMMAND: {
-        const int id = LOWORD(wparam);
-        if (id == IDCANCEL) {
-            CloseModalWindow(window);
+    case WM_COMMAND:
+    {
+        const int nId = LOWORD(nWparam);
+        if (nId == IDCANCEL)
+        {
+            CloseModalWindow(hWindow);
             return 0;
         }
-        if (id == kNewGroupId || id == kRenameGroupId) {
-            const int selected = ui::table::SelectedRow(state->list);
-            if (id == kRenameGroupId &&
-                (selected < 0 || static_cast<std::size_t>(selected) >= state->groups.size())) {
+        if (nId == nKNewGroupId || nId == nKRenameGroupId)
+        {
+            const int nSelected = ui::table::SelectedRow(pState->m_hList);
+            if (nId == nKRenameGroupId &&
+                (nSelected < 0 || static_cast<std::size_t>(nSelected) >= pState->m_arGroups.size()))
+            {
                 return 0;
             }
-            const std::string old_id = id == kRenameGroupId
-                                           ? state->groups[static_cast<std::size_t>(selected)].id
-                                           : std::string{};
-            auto name = EnteredGroupName(window, *state, old_id);
-            if (!name) {
+            const std::string sOldId =
+                nId == nKRenameGroupId ? pState->m_arGroups[static_cast<std::size_t>(nSelected)].id : std::string{};
+            auto tName = EnteredGroupName(hWindow, *pState, sOldId);
+            if (!tName)
+            {
                 return 0;
             }
-            storage::ServerGroup group;
-            if (id == kRenameGroupId) {
-                group = state->groups[static_cast<std::size_t>(selected)];
-            } else {
-                group.id = NewServerId();
-                group.id.replace(0, 7, "group-");
-                std::int32_t highest = -1;
-                for (const auto& existing : state->groups) {
-                    highest = (std::max)(highest, existing.sort_order);
+            storage::ServerGroup tGroup;
+            if (nId == nKRenameGroupId)
+            {
+                tGroup = pState->m_arGroups[static_cast<std::size_t>(nSelected)];
+            }
+            else
+            {
+                tGroup.id = NewServerId();
+                tGroup.id.replace(0, 7, "group-");
+                std::int32_t nHighest = -1;
+                for (const auto &tExisting : pState->m_arGroups)
+                {
+                    nHighest = (std::max)(nHighest, tExisting.sort_order);
                 }
-                if (highest == (std::numeric_limits<std::int32_t>::max)()) {
+                if (nHighest == (std::numeric_limits<std::int32_t>::max)())
+                {
                     ::SLink::ui::ShowMessageDialog(
-                        window, L"分组数量已达到排序上限。", L"SLink", MB_OK | MB_ICONWARNING);
+                        hWindow, L"分组数量已达到排序上限。", L"SLink", MB_OK | MB_ICONWARNING);
                     return 0;
                 }
-                group.sort_order = highest + 1;
+                tGroup.sort_order = nHighest + 1;
             }
-            group.name = std::move(*name);
-            const auto saved = state->repository->UpsertServerGroup(group);
-            if (!saved) {
-                ShowStorageError(window, L"无法保存服务器分组。", saved);
+            tGroup.name = std::move(*tName);
+            const auto tSaved = pState->m_pRepository->UpsertServerGroup(tGroup);
+            if (!tSaved)
+            {
+                ShowStorageError(hWindow, L"无法保存服务器分组。", tSaved);
                 return 0;
             }
-            state->changed = true;
-            (void)RefreshGroupManager(window, *state);
-            SetWindowTextW(state->name, L"");
+            pState->m_bChanged = true;
+            (void)RefreshGroupManager(hWindow, *pState);
+            SetWindowTextW(pState->m_hName, L"");
             return 0;
         }
-        if (id == kDeleteGroupId) {
-            const int selected = ui::table::SelectedRow(state->list);
-            if (selected < 0 || static_cast<std::size_t>(selected) >= state->groups.size()) {
+        if (nId == nKDeleteGroupId)
+        {
+            const int nSelected = ui::table::SelectedRow(pState->m_hList);
+            if (nSelected < 0 || static_cast<std::size_t>(nSelected) >= pState->m_arGroups.size())
+            {
                 return 0;
             }
-            const auto& group = state->groups[static_cast<std::size_t>(selected)];
-            auto profiles = state->repository->ListServerProfiles();
-            if (!profiles) {
-                ShowStorageError(window, L"无法读取分组中的服务器。", profiles.status());
+            const auto &tGroup = pState->m_arGroups[static_cast<std::size_t>(nSelected)];
+            auto tProfiles = pState->m_pRepository->ListServerProfiles();
+            if (!tProfiles)
+            {
+                ShowStorageError(hWindow, L"无法读取分组中的服务器。", tProfiles.status());
                 return 0;
             }
-            const auto count = std::ranges::count_if(profiles.value(), [&](const auto& profile) {
-                return profile.group_id == group.id;
-            });
-            const auto prompt = L"删除分组“" + Utf8ToWide(group.name) + L"”？\r\n" +
-                                std::to_wstring(count) + L" 台服务器将移到“未分组”，不会被删除。";
-            if (::SLink::ui::ShowMessageDialog(window,
-                                               prompt.c_str(),
-                                               L"删除分组",
-                                               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) !=
-                IDYES) {
+            const auto tCount = std::ranges::count_if(tProfiles.value(),
+                                                      [&](const auto &tProfile)
+                                                      {
+                                                          return tProfile.group_id == tGroup.id;
+                                                      });
+            const auto tPrompt = L"删除分组“" + Utf8ToWide(tGroup.name) + L"”？\r\n" + std::to_wstring(tCount) +
+                                 L" 台服务器将移到“未分组”，不会被删除。";
+            if (::SLink::ui::ShowMessageDialog(
+                    hWindow, tPrompt.c_str(), L"删除分组", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            {
                 return 0;
             }
-            const auto removed = state->repository->RemoveServerGroupAndUngroup(group.id);
-            if (!removed) {
-                ShowStorageError(window, L"无法删除服务器分组。", removed);
+            const auto tRemoved = pState->m_pRepository->RemoveServerGroupAndUngroup(tGroup.id);
+            if (!tRemoved)
+            {
+                ShowStorageError(hWindow, L"无法删除服务器分组。", tRemoved);
                 return 0;
             }
-            state->changed = true;
-            (void)RefreshGroupManager(window, *state);
-            SetWindowTextW(state->name, L"");
-            return 0;
-        }
-        break;
-    }
-    case WM_NOTIFY: {
-        const auto* notification = reinterpret_cast<const NMHDR*>(lparam);
-        if (notification && notification->idFrom == kGroupListId &&
-            notification->code == LVN_ITEMCHANGED) {
-            const int selected = ui::table::SelectedRow(state->list);
-            const bool valid =
-                selected >= 0 && static_cast<std::size_t>(selected) < state->groups.size();
-            EnableWindow(state->rename_button, valid);
-            EnableWindow(state->delete_button, valid);
-            if (valid) {
-                SetWindowTextW(
-                    state->name,
-                    Utf8ToWide(state->groups[static_cast<std::size_t>(selected)].name).c_str());
-            }
+            pState->m_bChanged = true;
+            (void)RefreshGroupManager(hWindow, *pState);
+            SetWindowTextW(pState->m_hName, L"");
             return 0;
         }
         break;
     }
-    case WM_DRAWITEM: {
-        const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
-        if (draw && DrawDialogButton(*draw, state->font, draw->CtlID == kNewGroupId)) {
+    case WM_NOTIFY:
+    {
+        const auto *pNotification = reinterpret_cast<const NMHDR *>(nLparam);
+        if (pNotification && pNotification->idFrom == nKGroupListId && pNotification->code == LVN_ITEMCHANGED)
+        {
+            const int nSelected = ui::table::SelectedRow(pState->m_hList);
+            const bool bValid = nSelected >= 0 && static_cast<std::size_t>(nSelected) < pState->m_arGroups.size();
+            EnableWindow(pState->m_hRenameButton, bValid);
+            EnableWindow(pState->m_hDeleteButton, bValid);
+            if (bValid)
+            {
+                SetWindowTextW(pState->m_hName,
+                               Utf8ToWide(pState->m_arGroups[static_cast<std::size_t>(nSelected)].name).c_str());
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_DRAWITEM:
+    {
+        const auto *pDraw = reinterpret_cast<const DRAWITEMSTRUCT *>(nLparam);
+        if (pDraw && DrawDialogButton(*pDraw, pState->m_hFont, pDraw->CtlID == nKNewGroupId))
+        {
             return TRUE;
         }
         break;
@@ -1970,229 +2178,247 @@ LRESULT CALLBACK GroupManagerProc(HWND window, UINT message, WPARAM wparam, LPAR
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLORBTN:
-        return DialogControlColor(message, wparam);
-    case WM_ERASEBKGND: {
-        RECT rect{};
-        GetClientRect(window, &rect);
-        FillRect(reinterpret_cast<HDC>(wparam), &rect, WindowBrush());
+        return DialogControlColor(nMessage, nWparam);
+    case WM_ERASEBKGND:
+    {
+        RECT tRect{};
+        GetClientRect(hWindow, &tRect);
+        FillRect(reinterpret_cast<HDC>(nWparam), &tRect, WindowBrush());
         return 1;
     }
     case WM_CLOSE:
-        CloseModalWindow(window);
+        CloseModalWindow(hWindow);
         return 0;
     default:
         break;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
 }
 
-bool ShowGroupManagerDialog(HWND owner, storage::ApplicationRepository& repository) {
-    HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(owner, GWLP_HINSTANCE));
-    WNDCLASSEXW window_class{sizeof(window_class)};
-    window_class.lpfnWndProc = &GroupManagerProc;
-    window_class.hInstance = instance;
-    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    window_class.hbrBackground = WindowBrush();
-    window_class.lpszClassName = kGroupManagerClass;
-    if (!RegisterClassExW(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+bool ShowGroupManagerDialog(HWND hOwner, storage::ApplicationRepository &tRepository)
+{
+    HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hOwner, GWLP_HINSTANCE));
+    WNDCLASSEXW tWindowClass{sizeof(tWindowClass)};
+    tWindowClass.lpfnWndProc = &GroupManagerProc;
+    tWindowClass.hInstance = instance;
+    tWindowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    tWindowClass.hbrBackground = WindowBrush();
+    tWindowClass.lpszClassName = chKGroupManagerClass;
+    if (!RegisterClassExW(&tWindowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    {
         return false;
     }
-    GroupManagerState state;
-    state.repository = &repository;
-    const UINT dpi = WindowDpi(owner);
-    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME,
-                                  kGroupManagerClass,
-                                  L"管理服务器分组",
-                                  WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
-                                  0,
-                                  0,
-                                  Scale(520, dpi),
-                                  Scale(420, dpi),
-                                  owner,
-                                  nullptr,
-                                  instance,
-                                  &state);
-    if (!window) {
+    TGroupManagerState tState;
+    tState.m_pRepository = &tRepository;
+    const UINT nDpi = WindowDpi(hOwner);
+    HWND hWindow = CreateWindowExW(WS_EX_DLGMODALFRAME,
+                                   chKGroupManagerClass,
+                                   L"管理服务器分组",
+                                   WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
+                                   0,
+                                   0,
+                                   Scale(520, nDpi),
+                                   Scale(420, nDpi),
+                                   hOwner,
+                                   nullptr,
+                                   instance,
+                                   &tState);
+    if (!hWindow)
+    {
         return false;
     }
-    CenterWindow(window, owner);
-    RunModalWindow(window, owner);
-    return state.changed;
+    CenterWindow(hWindow, hOwner);
+    RunModalWindow(hWindow, hOwner);
+    return tState.m_bChanged;
 }
 
-LRESULT CALLBACK ServerManagerProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    auto* state = reinterpret_cast<ServerManagerState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    if (message == WM_NCCREATE) {
-        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
-        state = static_cast<ServerManagerState*>(create->lpCreateParams);
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+LRESULT CALLBACK ServerManagerProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+{
+    auto *pState = reinterpret_cast<TServerManagerState *>(GetWindowLongPtrW(hWindow, GWLP_USERDATA));
+    if (nMessage == WM_NCCREATE)
+    {
+        const auto *pCreate = reinterpret_cast<const CREATESTRUCTW *>(nLparam);
+        pState = static_cast<TServerManagerState *>(pCreate->lpCreateParams);
+        SetWindowLongPtrW(hWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pState));
     }
-    if (!state) {
-        return DefWindowProcW(window, message, wparam, lparam);
+    if (!pState)
+    {
+        return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     }
 
-    if (const auto chrome =
-            HandleManagerChrome(window, message, wparam, lparam, state->heading_font, state->dpi))
-        return *chrome;
-    switch (message) {
+    if (const auto tChrome =
+            HandleManagerChrome(hWindow, nMessage, nWparam, nLparam, pState->m_hHeadingFont, pState->m_nDpi))
+    {
+        return *tChrome;
+    }
+    switch (nMessage)
+    {
     case WM_SIZE:
-        LayoutServerManager(window, *state);
+        LayoutServerManager(hWindow, *pState);
         return 0;
-    case WM_DPICHANGED: {
-        state->dpi = HIWORD(wparam);
-        RefreshManagerFonts(window, state->font, state->heading_font, state->dpi);
-        state->columns_width = 0;
-        const auto* next = reinterpret_cast<const RECT*>(lparam);
-        if (next)
-            SetWindowPos(window,
+    case WM_DPICHANGED:
+    {
+        pState->m_nDpi = HIWORD(nWparam);
+        RefreshManagerFonts(hWindow, pState->m_hFont, pState->m_hHeadingFont, pState->m_nDpi);
+        pState->m_nColumnsWidth = 0;
+        const auto *pNext = reinterpret_cast<const RECT *>(nLparam);
+        if (pNext)
+        {
+            SetWindowPos(hWindow,
                          nullptr,
-                         next->left,
-                         next->top,
-                         next->right - next->left,
-                         next->bottom - next->top,
+                         pNext->left,
+                         pNext->top,
+                         pNext->right - pNext->left,
+                         pNext->bottom - pNext->top,
                          SWP_NOACTIVATE | SWP_NOZORDER);
-        LayoutServerManager(window, *state);
+        }
+        LayoutServerManager(hWindow, *pState);
         return 0;
     }
     case WM_ACTIVATE:
-        if (LOWORD(wparam) != WA_INACTIVE) {
-            RaiseModalOwnerChain(window);
+        if (LOWORD(nWparam) != WA_INACTIVE)
+        {
+            RaiseModalOwnerChain(hWindow);
         }
         break;
-    case WM_CREATE: {
-        const UINT dpi = WindowDpi(window);
-        state->dpi = dpi;
-        EnableDarkWindow(window);
-        state->font = CreateDialogFont(dpi);
-        state->heading_font = CreateDialogFont(dpi, true, 18);
-        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
-        state->list = ui::table::Create(create->hInstance, window, kServerListId, true, 0);
-        MoveWindow(
-            state->list, Scale(18, dpi), Scale(18, dpi), Scale(760, dpi), Scale(382, dpi), FALSE);
-        const std::array columns{
-            ui::table::Column{L"名称", Scale(135, dpi), Scale(95, dpi)},
-            ui::table::Column{L"分组", Scale(125, dpi), Scale(90, dpi)},
-            ui::table::Column{L"主机", Scale(165, dpi), Scale(110, dpi)},
-            ui::table::Column{L"端口", Scale(65, dpi), Scale(55, dpi), ui::table::Alignment::right},
-            ui::table::Column{L"用户名", Scale(105, dpi), Scale(75, dpi)},
-            ui::table::Column{L"认证", Scale(145, dpi), Scale(100, dpi)}};
-        ui::table::SetColumns(state->list, columns);
-        ui::table::SetFillLastColumn(state->list, true);
-        ui::table::SetTextProvider(
-            state->list, [state](const std::size_t row, const std::size_t column) {
-                if (row >= state->profiles.size()) {
-                    return std::wstring{};
-                }
-                const storage::ServerProfile& profile = state->profiles[row];
-                switch (column) {
-                case 0:
-                    return Utf8ToWide(profile.name);
-                case 1:
-                    if (profile.group_id) {
-                        const auto found = std::ranges::find(
-                            state->groups, *profile.group_id, &storage::ServerGroup::id);
-                        if (found != state->groups.end()) {
-                            return Utf8ToWide(found->name);
-                        }
-                    }
-                    return std::wstring(L"未分组");
-                case 2:
-                    return Utf8ToWide(profile.host);
-                case 3:
-                    return std::to_wstring(profile.port);
-                case 4:
-                    return Utf8ToWide(profile.username);
-                case 5:
-                    return AuthenticationName(profile.authentication);
-                default:
-                    return std::wstring{};
-                }
-            });
-        state->new_button =
-            CreateWindowExW(0,
-                            L"BUTTON",
-                            L"新建",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                            Scale(18, dpi),
-                            Scale(416, dpi),
-                            Scale(88, dpi),
-                            Scale(30, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kNewServerId)),
-                            nullptr,
-                            nullptr);
-        state->edit_button =
-            CreateWindowExW(0,
-                            L"BUTTON",
-                            L"编辑",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                            Scale(114, dpi),
-                            Scale(416, dpi),
-                            Scale(88, dpi),
-                            Scale(30, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditServerId)),
-                            nullptr,
-                            nullptr);
-        state->delete_button =
-            CreateWindowExW(0,
-                            L"BUTTON",
-                            L"删除",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                            Scale(210, dpi),
-                            Scale(416, dpi),
-                            Scale(88, dpi),
-                            Scale(30, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDeleteServerId)),
-                            nullptr,
-                            nullptr);
-        state->groups_button =
-            CreateWindowExW(0,
-                            L"BUTTON",
-                            L"管理分组",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                            Scale(306, dpi),
-                            Scale(416, dpi),
-                            Scale(112, dpi),
-                            Scale(30, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kManageGroupsId)),
-                            nullptr,
-                            nullptr);
-        state->close_button =
-            CreateWindowExW(0,
-                            L"BUTTON",
-                            L"关闭",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                            Scale(690, dpi),
-                            Scale(416, dpi),
-                            Scale(88, dpi),
-                            Scale(30, dpi),
-                            window,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCloseManagerId)),
-                            nullptr,
-                            nullptr);
-        for (HWND control : {state->list,
-                             state->new_button,
-                             state->edit_button,
-                             state->delete_button,
-                             state->groups_button,
-                             state->close_button}) {
-            SetFont(control, state->font);
-            if (control != state->list) {
-                ApplyDarkControl(control);
+    case WM_CREATE:
+    {
+        const UINT nDpi = WindowDpi(hWindow);
+        pState->m_nDpi = nDpi;
+        EnableDarkWindow(hWindow);
+        pState->m_hFont = CreateDialogFont(nDpi);
+        pState->m_hHeadingFont = CreateDialogFont(nDpi, true, 18);
+        const auto *pCreate = reinterpret_cast<const CREATESTRUCTW *>(nLparam);
+        pState->m_hList = ui::table::Create(pCreate->hInstance, hWindow, nKServerListId, true, 0);
+        MoveWindow(pState->m_hList, Scale(18, nDpi), Scale(18, nDpi), Scale(760, nDpi), Scale(382, nDpi), FALSE);
+        const std::array arColumns{
+            ui::table::Column{L"名称", Scale(135, nDpi), Scale(95, nDpi)},
+            ui::table::Column{L"分组", Scale(125, nDpi), Scale(90, nDpi)},
+            ui::table::Column{L"主机", Scale(165, nDpi), Scale(110, nDpi)},
+            ui::table::Column{L"端口", Scale(65, nDpi), Scale(55, nDpi), ui::table::Alignment::right},
+            ui::table::Column{L"用户名", Scale(105, nDpi), Scale(75, nDpi)},
+            ui::table::Column{L"认证", Scale(145, nDpi), Scale(100, nDpi)}};
+        ui::table::SetColumns(pState->m_hList, arColumns);
+        ui::table::SetFillLastColumn(pState->m_hList, true);
+        ui::table::SetTextProvider(pState->m_hList,
+                                   [pState](const std::size_t nRow, const std::size_t nColumn)
+                                   {
+                                       if (nRow >= pState->m_arProfiles.size())
+                                       {
+                                           return std::wstring{};
+                                       }
+                                       const storage::ServerProfile &tProfile = pState->m_arProfiles[nRow];
+                                       switch (nColumn)
+                                       {
+                                       case 0:
+                                           return Utf8ToWide(tProfile.name);
+                                       case 1:
+                                           if (tProfile.group_id)
+                                           {
+                                               const auto tFound = std::ranges::find(
+                                                   pState->m_arGroups, *tProfile.group_id, &storage::ServerGroup::id);
+                                               if (tFound != pState->m_arGroups.end())
+                                               {
+                                                   return Utf8ToWide(tFound->name);
+                                               }
+                                           }
+                                           return std::wstring(L"未分组");
+                                       case 2:
+                                           return Utf8ToWide(tProfile.host);
+                                       case 3:
+                                           return std::to_wstring(tProfile.port);
+                                       case 4:
+                                           return Utf8ToWide(tProfile.username);
+                                       case 5:
+                                           return AuthenticationName(tProfile.authentication);
+                                       default:
+                                           return std::wstring{};
+                                       }
+                                   });
+        pState->m_hNewButton = CreateWindowExW(0,
+                                               L"BUTTON",
+                                               L"新建",
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                               Scale(18, nDpi),
+                                               Scale(416, nDpi),
+                                               Scale(88, nDpi),
+                                               Scale(30, nDpi),
+                                               hWindow,
+                                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKNewServerId)),
+                                               nullptr,
+                                               nullptr);
+        pState->m_hEditButton = CreateWindowExW(0,
+                                                L"BUTTON",
+                                                L"编辑",
+                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                                Scale(114, nDpi),
+                                                Scale(416, nDpi),
+                                                Scale(88, nDpi),
+                                                Scale(30, nDpi),
+                                                hWindow,
+                                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKEditServerId)),
+                                                nullptr,
+                                                nullptr);
+        pState->m_hDeleteButton = CreateWindowExW(0,
+                                                  L"BUTTON",
+                                                  L"删除",
+                                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                                  Scale(210, nDpi),
+                                                  Scale(416, nDpi),
+                                                  Scale(88, nDpi),
+                                                  Scale(30, nDpi),
+                                                  hWindow,
+                                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKDeleteServerId)),
+                                                  nullptr,
+                                                  nullptr);
+        pState->m_hGroupsButton = CreateWindowExW(0,
+                                                  L"BUTTON",
+                                                  L"管理分组",
+                                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                                  Scale(306, nDpi),
+                                                  Scale(416, nDpi),
+                                                  Scale(112, nDpi),
+                                                  Scale(30, nDpi),
+                                                  hWindow,
+                                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKManageGroupsId)),
+                                                  nullptr,
+                                                  nullptr);
+        pState->m_hCloseButton = CreateWindowExW(0,
+                                                 L"BUTTON",
+                                                 L"关闭",
+                                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                                 Scale(690, nDpi),
+                                                 Scale(416, nDpi),
+                                                 Scale(88, nDpi),
+                                                 Scale(30, nDpi),
+                                                 hWindow,
+                                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKCloseManagerId)),
+                                                 nullptr,
+                                                 nullptr);
+        for (HWND hControl : {pState->m_hList,
+                              pState->m_hNewButton,
+                              pState->m_hEditButton,
+                              pState->m_hDeleteButton,
+                              pState->m_hGroupsButton,
+                              pState->m_hCloseButton})
+        {
+            SetFont(hControl, pState->m_hFont);
+            if (hControl != pState->m_hList)
+            {
+                ApplyDarkControl(hControl);
             }
         }
-        ui::table::ApplyTheme(state->list);
-        (void)RefreshProfiles(window, *state);
-        LayoutServerManager(window, *state);
-        SetFocus(state->list);
+        ui::table::ApplyTheme(pState->m_hList);
+        (void)RefreshProfiles(hWindow, *pState);
+        LayoutServerManager(hWindow, *pState);
+        SetFocus(pState->m_hList);
         return 0;
     }
-    case WM_DRAWITEM: {
-        const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
-        if (draw && DrawDialogButton(*draw, state->font, draw->CtlID == kNewServerId)) {
+    case WM_DRAWITEM:
+    {
+        const auto *pDraw = reinterpret_cast<const DRAWITEMSTRUCT *>(nLparam);
+        if (pDraw && DrawDialogButton(*pDraw, pState->m_hFont, pDraw->CtlID == nKNewServerId))
+        {
             return TRUE;
         }
         break;
@@ -2201,269 +2427,294 @@ LRESULT CALLBACK ServerManagerProc(HWND window, UINT message, WPARAM wparam, LPA
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLORBTN:
-        return DialogControlColor(message, wparam);
-    case WM_ERASEBKGND: {
-        RECT rect{};
-        GetClientRect(window, &rect);
-        FillRect(reinterpret_cast<HDC>(wparam), &rect, WindowBrush());
+        return DialogControlColor(nMessage, nWparam);
+    case WM_ERASEBKGND:
+    {
+        RECT tRect{};
+        GetClientRect(hWindow, &tRect);
+        FillRect(reinterpret_cast<HDC>(nWparam), &tRect, WindowBrush());
         return 1;
     }
     case WM_COMMAND:
-        switch (LOWORD(wparam)) {
-        case kNewServerId:
-            CreateServer(window, *state);
+        switch (LOWORD(nWparam))
+        {
+        case nKNewServerId:
+            CreateServer(hWindow, *pState);
             return 0;
-        case kEditServerId:
-            EditSelectedServer(window, *state);
+        case nKEditServerId:
+            EditSelectedServer(hWindow, *pState);
             return 0;
-        case kDeleteServerId:
-            DeleteSelectedServer(window, *state);
+        case nKDeleteServerId:
+            DeleteSelectedServer(hWindow, *pState);
             return 0;
-        case kManageGroupsId:
-            if (ShowGroupManagerDialog(window, *state->repository)) {
-                NotifyProfilesChanged(*state);
-                (void)RefreshProfiles(window, *state);
+        case nKManageGroupsId:
+            if (ShowGroupManagerDialog(hWindow, *pState->m_pRepository))
+            {
+                NotifyProfilesChanged(*pState);
+                (void)RefreshProfiles(hWindow, *pState);
             }
             return 0;
-        case kCloseManagerId:
-            CloseModalWindow(window);
+        case nKCloseManagerId:
+            CloseModalWindow(hWindow);
             return 0;
         default:
             break;
         }
         break;
-    case WM_NOTIFY: {
-        const auto* notification = reinterpret_cast<const NMHDR*>(lparam);
-        if (notification && notification->idFrom == kServerListId) {
-            if (notification->code == LVN_ITEMCHANGED) {
-                UpdateManagerButtons(*state);
+    case WM_NOTIFY:
+    {
+        const auto *pNotification = reinterpret_cast<const NMHDR *>(nLparam);
+        if (pNotification && pNotification->idFrom == nKServerListId)
+        {
+            if (pNotification->code == LVN_ITEMCHANGED)
+            {
+                UpdateManagerButtons(*pState);
                 return 0;
             }
-            if (notification->code == NM_DBLCLK) {
-                EditSelectedServer(window, *state);
+            if (pNotification->code == NM_DBLCLK)
+            {
+                EditSelectedServer(hWindow, *pState);
                 return 0;
             }
         }
         break;
     }
     case WM_CLOSE:
-        CloseModalWindow(window);
+        CloseModalWindow(hWindow);
         return 0;
-    case WM_DESTROY: {
+    case WM_DESTROY:
+    {
         return 0;
     }
     default:
         break;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
 }
 
-bool RegisterServerManagerClass(HINSTANCE instance) {
-    WNDCLASSEXW window_class{sizeof(window_class)};
-    window_class.lpfnWndProc = &ServerManagerProc;
-    window_class.hInstance = instance;
-    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    window_class.hbrBackground = WindowBrush();
-    window_class.lpszClassName = kServerManagerClass;
-    const ATOM atom = RegisterClassExW(&window_class);
-    return atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+bool RegisterServerManagerClass(HINSTANCE instance)
+{
+    WNDCLASSEXW tWindowClass{sizeof(tWindowClass)};
+    tWindowClass.lpfnWndProc = &ServerManagerProc;
+    tWindowClass.hInstance = instance;
+    tWindowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    tWindowClass.hbrBackground = WindowBrush();
+    tWindowClass.lpszClassName = chKServerManagerClass;
+    const ATOM tAtom = RegisterClassExW(&tWindowClass);
+    return tAtom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
 } // namespace
 
-storage::StorageResult<storage::SecureBuffer>
-EncodeStoredCredential(const StoredCredentialView& credential) {
-    struct Field {
-        CredentialField tag;
-        std::span<const std::byte> value;
+storage::StorageResult<storage::SecureBuffer> EncodeStoredCredential(const StoredCredentialView &tCredential)
+{
+    struct TField
+    {
+        CredentialField m_tTag;
+        std::span<const std::byte> m_arValue;
     };
-    std::array<Field, 2> fields{};
-    std::size_t field_count = 0;
-    if (credential.kind == StoredCredentialKind::Password) {
-        if (credential.password.empty() || credential.password.size() > kMaximumPasswordBytes ||
-            !credential.private_key.empty() || !credential.private_key_passphrase.empty()) {
-            return storage::StorageResult<storage::SecureBuffer>::Failure(
-                InvalidCredential(L"密码凭据字段无效。"));
+    std::array<TField, 2> arFields{};
+    std::size_t nFieldCount = 0;
+    if (tCredential.kind == StoredCredentialKind::Password)
+    {
+        if (tCredential.password.empty() || tCredential.password.size() > nKMaximumPasswordBytes ||
+            !tCredential.private_key.empty() || !tCredential.private_key_passphrase.empty())
+        {
+            return storage::StorageResult<storage::SecureBuffer>::Failure(InvalidCredential(L"密码凭据字段无效。"));
         }
-        fields[field_count++] = {CredentialField::Password, credential.password};
-    } else if (credential.kind == StoredCredentialKind::PrivateKey) {
-        if (credential.private_key.empty() ||
-            credential.private_key.size() > kMaximumPrivateKeyBytes ||
-            credential.private_key_passphrase.size() > kMaximumPasswordBytes ||
-            !credential.password.empty()) {
-            return storage::StorageResult<storage::SecureBuffer>::Failure(
-                InvalidCredential(L"私钥凭据字段无效。"));
+        arFields[nFieldCount++] = {CredentialField::Password, tCredential.password};
+    }
+    else if (tCredential.kind == StoredCredentialKind::PrivateKey)
+    {
+        if (tCredential.private_key.empty() || tCredential.private_key.size() > nKMaximumPrivateKeyBytes ||
+            tCredential.private_key_passphrase.size() > nKMaximumPasswordBytes || !tCredential.password.empty())
+        {
+            return storage::StorageResult<storage::SecureBuffer>::Failure(InvalidCredential(L"私钥凭据字段无效。"));
         }
-        fields[field_count++] = {CredentialField::PrivateKey, credential.private_key};
-        if (!credential.private_key_passphrase.empty()) {
-            fields[field_count++] = {CredentialField::PrivateKeyPassphrase,
-                                     credential.private_key_passphrase};
+        arFields[nFieldCount++] = {CredentialField::PrivateKey, tCredential.private_key};
+        if (!tCredential.private_key_passphrase.empty())
+        {
+            arFields[nFieldCount++] = {CredentialField::PrivateKeyPassphrase, tCredential.private_key_passphrase};
         }
-    } else {
-        return storage::StorageResult<storage::SecureBuffer>::Failure(
-            InvalidCredential(L"不支持的凭据类型。"));
+    }
+    else
+    {
+        return storage::StorageResult<storage::SecureBuffer>::Failure(InvalidCredential(L"不支持的凭据类型。"));
     }
 
-    std::size_t total = kCredentialMagic.size() + sizeof(std::uint16_t) + 2U;
-    for (std::size_t index = 0; index < field_count; ++index) {
-        total += 1U + sizeof(std::uint32_t) + fields[index].value.size();
+    std::size_t nTotal = arKCredentialMagic.size() + sizeof(std::uint16_t) + 2U;
+    for (std::size_t nIndex = 0; nIndex < nFieldCount; ++nIndex)
+    {
+        nTotal += 1U + sizeof(std::uint32_t) + arFields[nIndex].m_arValue.size();
     }
-    if (total > kMaximumCredentialBytes) {
-        return storage::StorageResult<storage::SecureBuffer>::Failure(
-            InvalidCredential(L"凭据数据过大。"));
+    if (nTotal > nKMaximumCredentialBytes)
+    {
+        return storage::StorageResult<storage::SecureBuffer>::Failure(InvalidCredential(L"凭据数据过大。"));
     }
-    try {
-        storage::SecureBuffer encoded(total);
-        auto destination = encoded.bytes();
-        std::memcpy(destination.data(), kCredentialMagic.data(), kCredentialMagic.size());
-        std::size_t cursor = kCredentialMagic.size();
-        WriteUnsigned(destination, cursor, kCredentialVersion);
-        WriteUnsigned(destination, cursor, static_cast<std::uint8_t>(credential.kind));
-        WriteUnsigned(destination, cursor, static_cast<std::uint8_t>(field_count));
-        for (std::size_t index = 0; index < field_count; ++index) {
-            WriteUnsigned(destination, cursor, static_cast<std::uint8_t>(fields[index].tag));
-            WriteUnsigned(
-                destination, cursor, static_cast<std::uint32_t>(fields[index].value.size()));
-            if (!fields[index].value.empty()) {
-                std::memcpy(destination.data() + cursor,
-                            fields[index].value.data(),
-                            fields[index].value.size());
-                cursor += fields[index].value.size();
+    try
+    {
+        storage::SecureBuffer tEncoded(nTotal);
+        auto tDestination = tEncoded.bytes();
+        std::memcpy(tDestination.data(), arKCredentialMagic.data(), arKCredentialMagic.size());
+        std::size_t nCursor = arKCredentialMagic.size();
+        WriteUnsigned(tDestination, nCursor, nKCredentialVersion);
+        WriteUnsigned(tDestination, nCursor, static_cast<std::uint8_t>(tCredential.kind));
+        WriteUnsigned(tDestination, nCursor, static_cast<std::uint8_t>(nFieldCount));
+        for (std::size_t nIndex = 0; nIndex < nFieldCount; ++nIndex)
+        {
+            WriteUnsigned(tDestination, nCursor, static_cast<std::uint8_t>(arFields[nIndex].m_tTag));
+            WriteUnsigned(tDestination, nCursor, static_cast<std::uint32_t>(arFields[nIndex].m_arValue.size()));
+            if (!arFields[nIndex].m_arValue.empty())
+            {
+                std::memcpy(tDestination.data() + nCursor,
+                            arFields[nIndex].m_arValue.data(),
+                            arFields[nIndex].m_arValue.size());
+                nCursor += arFields[nIndex].m_arValue.size();
             }
         }
-        return storage::StorageResult<storage::SecureBuffer>::Success(std::move(encoded));
-    } catch (...) {
-        return storage::StorageResult<storage::SecureBuffer>::Failure(storage::StorageStatus::Error(
-            storage::StorageErrc::backend_error, L"无法分配锁定内存来编码凭据。"));
+        return storage::StorageResult<storage::SecureBuffer>::Success(std::move(tEncoded));
+    }
+    catch (...)
+    {
+        return storage::StorageResult<storage::SecureBuffer>::Failure(
+            storage::StorageStatus::Error(storage::StorageErrc::backend_error, L"无法分配锁定内存来编码凭据。"));
     }
 }
 
-storage::StorageResult<DecodedStoredCredential>
-DecodeStoredCredential(std::span<const std::byte> encoded) {
-    if (encoded.size() < kCredentialMagic.size() + sizeof(std::uint16_t) + 2U ||
-        encoded.size() > kMaximumCredentialBytes ||
-        !std::equal(kCredentialMagic.begin(), kCredentialMagic.end(), encoded.begin())) {
-        return storage::StorageResult<DecodedStoredCredential>::Failure(
-            CorruptCredential(L"凭据容器标头无效。"));
+storage::StorageResult<DecodedStoredCredential> DecodeStoredCredential(std::span<const std::byte> arEncoded)
+{
+    if (arEncoded.size() < arKCredentialMagic.size() + sizeof(std::uint16_t) + 2U ||
+        arEncoded.size() > nKMaximumCredentialBytes ||
+        !std::equal(arKCredentialMagic.begin(), arKCredentialMagic.end(), arEncoded.begin()))
+    {
+        return storage::StorageResult<DecodedStoredCredential>::Failure(CorruptCredential(L"凭据容器标头无效。"));
     }
-    std::size_t cursor = kCredentialMagic.size();
-    std::uint16_t version = 0;
-    std::uint8_t kind_raw = 0;
-    std::uint8_t field_count = 0;
-    if (!ReadUnsigned(encoded, cursor, version) || version != kCredentialVersion ||
-        !ReadUnsigned(encoded, cursor, kind_raw) || !ReadUnsigned(encoded, cursor, field_count) ||
-        field_count == 0 || field_count > 2) {
+    std::size_t nCursor = arKCredentialMagic.size();
+    std::uint16_t nVersion = 0;
+    std::uint8_t nKindRaw = 0;
+    std::uint8_t nFieldCount = 0;
+    if (!ReadUnsigned(arEncoded, nCursor, nVersion) || nVersion != nKCredentialVersion ||
+        !ReadUnsigned(arEncoded, nCursor, nKindRaw) || !ReadUnsigned(arEncoded, nCursor, nFieldCount) ||
+        nFieldCount == 0 || nFieldCount > 2)
+    {
         return storage::StorageResult<DecodedStoredCredential>::Failure(
             CorruptCredential(L"凭据容器版本或字段数量无效。"));
     }
-    if (kind_raw != static_cast<std::uint8_t>(StoredCredentialKind::Password) &&
-        kind_raw != static_cast<std::uint8_t>(StoredCredentialKind::PrivateKey)) {
-        return storage::StorageResult<DecodedStoredCredential>::Failure(
-            CorruptCredential(L"凭据类型无效。"));
+    if (nKindRaw != static_cast<std::uint8_t>(StoredCredentialKind::Password) &&
+        nKindRaw != static_cast<std::uint8_t>(StoredCredentialKind::PrivateKey))
+    {
+        return storage::StorageResult<DecodedStoredCredential>::Failure(CorruptCredential(L"凭据类型无效。"));
     }
 
-    DecodedStoredCredential result;
-    result.kind = static_cast<StoredCredentialKind>(kind_raw);
-    bool has_password = false;
-    bool has_private_key = false;
-    bool has_passphrase = false;
-    for (std::uint8_t index = 0; index < field_count; ++index) {
-        std::uint8_t tag_raw = 0;
+    DecodedStoredCredential tResult;
+    tResult.kind = static_cast<StoredCredentialKind>(nKindRaw);
+    bool bHasPassword = false;
+    bool bHasPrivateKey = false;
+    bool bHasPassphrase = false;
+    for (std::uint8_t nIndex = 0; nIndex < nFieldCount; ++nIndex)
+    {
+        std::uint8_t nTagRaw = 0;
         std::uint32_t length = 0;
-        if (!ReadUnsigned(encoded, cursor, tag_raw) || !ReadUnsigned(encoded, cursor, length) ||
-            cursor > encoded.size() || encoded.size() - cursor < length) {
-            return storage::StorageResult<DecodedStoredCredential>::Failure(
-                CorruptCredential(L"凭据字段长度无效。"));
+        if (!ReadUnsigned(arEncoded, nCursor, nTagRaw) || !ReadUnsigned(arEncoded, nCursor, length) ||
+            nCursor > arEncoded.size() || arEncoded.size() - nCursor < length)
+        {
+            return storage::StorageResult<DecodedStoredCredential>::Failure(CorruptCredential(L"凭据字段长度无效。"));
         }
-        const auto field = encoded.subspan(cursor, length);
-        cursor += length;
-        storage::StorageResult<storage::SecureBuffer> copied = CopySecure(field);
-        if (!copied) {
-            return storage::StorageResult<DecodedStoredCredential>::Failure(copied.status());
+        const auto tField = arEncoded.subspan(nCursor, length);
+        nCursor += length;
+        storage::StorageResult<storage::SecureBuffer> tCopied = CopySecure(tField);
+        if (!tCopied)
+        {
+            return storage::StorageResult<DecodedStoredCredential>::Failure(tCopied.status());
         }
-        switch (static_cast<CredentialField>(tag_raw)) {
+        switch (static_cast<CredentialField>(nTagRaw))
+        {
         case CredentialField::Password:
-            if (has_password || field.empty() || field.size() > kMaximumPasswordBytes) {
+            if (bHasPassword || tField.empty() || tField.size() > nKMaximumPasswordBytes)
+            {
                 return storage::StorageResult<DecodedStoredCredential>::Failure(
                     CorruptCredential(L"密码字段无效或重复。"));
             }
-            has_password = true;
-            result.password = std::move(copied).value();
+            bHasPassword = true;
+            tResult.password = std::move(tCopied).value();
             break;
         case CredentialField::PrivateKey:
-            if (has_private_key || field.empty() || field.size() > kMaximumPrivateKeyBytes) {
+            if (bHasPrivateKey || tField.empty() || tField.size() > nKMaximumPrivateKeyBytes)
+            {
                 return storage::StorageResult<DecodedStoredCredential>::Failure(
                     CorruptCredential(L"私钥字段无效或重复。"));
             }
-            has_private_key = true;
-            result.private_key = std::move(copied).value();
+            bHasPrivateKey = true;
+            tResult.private_key = std::move(tCopied).value();
             break;
         case CredentialField::PrivateKeyPassphrase:
-            if (has_passphrase || field.size() > kMaximumPasswordBytes) {
+            if (bHasPassphrase || tField.size() > nKMaximumPasswordBytes)
+            {
                 return storage::StorageResult<DecodedStoredCredential>::Failure(
                     CorruptCredential(L"私钥口令字段无效或重复。"));
             }
-            has_passphrase = true;
-            result.private_key_passphrase = std::move(copied).value();
+            bHasPassphrase = true;
+            tResult.private_key_passphrase = std::move(tCopied).value();
             break;
         default:
-            return storage::StorageResult<DecodedStoredCredential>::Failure(
-                CorruptCredential(L"凭据包含未知字段。"));
+            return storage::StorageResult<DecodedStoredCredential>::Failure(CorruptCredential(L"凭据包含未知字段。"));
         }
     }
-    if (cursor != encoded.size()) {
-        return storage::StorageResult<DecodedStoredCredential>::Failure(
-            CorruptCredential(L"凭据容器包含尾随数据。"));
+    if (nCursor != arEncoded.size())
+    {
+        return storage::StorageResult<DecodedStoredCredential>::Failure(CorruptCredential(L"凭据容器包含尾随数据。"));
     }
-    const bool valid_password = result.kind == StoredCredentialKind::Password && has_password &&
-                                !has_private_key && !has_passphrase;
-    const bool valid_private_key =
-        result.kind == StoredCredentialKind::PrivateKey && !has_password && has_private_key;
-    if (!valid_password && !valid_private_key) {
+    const bool bValidPassword =
+        tResult.kind == StoredCredentialKind::Password && bHasPassword && !bHasPrivateKey && !bHasPassphrase;
+    const bool bValidPrivateKey = tResult.kind == StoredCredentialKind::PrivateKey && !bHasPassword && bHasPrivateKey;
+    if (!bValidPassword && !bValidPrivateKey)
+    {
         return storage::StorageResult<DecodedStoredCredential>::Failure(
             CorruptCredential(L"凭据字段与凭据类型不匹配。"));
     }
-    return storage::StorageResult<DecodedStoredCredential>::Success(std::move(result));
+    return storage::StorageResult<DecodedStoredCredential>::Success(std::move(tResult));
 }
 
-bool ShowServerManagerDialog(HWND owner,
-                             storage::ApplicationRepository& repository,
-                             storage::Vault* vault,
-                             ServerProfilesChangedCallback on_profiles_changed) {
-    if (!owner || !IsWindow(owner)) {
+bool ShowServerManagerDialog(HWND hOwner,
+                             storage::ApplicationRepository &tRepository,
+                             storage::Vault *pVault,
+                             ServerProfilesChangedCallback tOnProfilesChanged)
+{
+    if (!hOwner || !IsWindow(hOwner))
+    {
         return false;
     }
-    HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(owner, GWLP_HINSTANCE));
-    if (!RegisterServerManagerClass(instance)) {
-        ::SLink::ui::ShowMessageDialog(
-            owner, L"无法注册服务器管理窗口。", L"SLink", MB_OK | MB_ICONERROR);
+    HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hOwner, GWLP_HINSTANCE));
+    if (!RegisterServerManagerClass(instance))
+    {
+        ::SLink::ui::ShowMessageDialog(hOwner, L"无法注册服务器管理窗口。", L"SLink", MB_OK | MB_ICONERROR);
         return false;
     }
-    ServerManagerState state;
-    state.repository = &repository;
-    state.vault = vault;
-    state.changed_callback = std::move(on_profiles_changed);
-    const UINT dpi = WindowDpi(owner);
-    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME,
-                                  kServerManagerClass,
-                                  L"服务器管理",
-                                  WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                                  0,
-                                  0,
-                                  Scale(860, dpi),
-                                  Scale(540, dpi),
-                                  owner,
-                                  nullptr,
-                                  instance,
-                                  &state);
-    if (!window) {
-        ::SLink::ui::ShowMessageDialog(
-            owner, L"无法创建服务器管理窗口。", L"SLink", MB_OK | MB_ICONERROR);
+    TServerManagerState tState;
+    tState.m_pRepository = &tRepository;
+    tState.m_pVault = pVault;
+    tState.m_tChangedCallback = std::move(tOnProfilesChanged);
+    const UINT nDpi = WindowDpi(hOwner);
+    HWND hWindow = CreateWindowExW(WS_EX_DLGMODALFRAME,
+                                   chKServerManagerClass,
+                                   L"服务器管理",
+                                   WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+                                   0,
+                                   0,
+                                   Scale(860, nDpi),
+                                   Scale(540, nDpi),
+                                   hOwner,
+                                   nullptr,
+                                   instance,
+                                   &tState);
+    if (!hWindow)
+    {
+        ::SLink::ui::ShowMessageDialog(hOwner, L"无法创建服务器管理窗口。", L"SLink", MB_OK | MB_ICONERROR);
         return false;
     }
-    CenterWindow(window, owner);
-    RunModalWindow(window, owner);
-    return state.changed;
+    CenterWindow(hWindow, hOwner);
+    RunModalWindow(hWindow, hOwner);
+    return tState.m_bChanged;
 }
 
 } // namespace SLink::app

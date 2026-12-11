@@ -15,224 +15,250 @@
 #include <system_error>
 #include <vector>
 
-namespace SLink::storage {
-namespace {
+namespace SLink::storage
+{
+namespace
+{
 
-std::wstring Widen(const std::string& text) {
-    return std::wstring(text.begin(), text.end());
+std::wstring Widen(const std::string &sText)
+{
+    return std::wstring(sText.begin(), sText.end());
 }
 
-bool EqualPathComponent(const std::filesystem::path& left, const std::filesystem::path& right) {
-    const auto left_text = left.wstring();
-    const auto right_text = right.wstring();
-    return CompareStringOrdinal(left_text.data(),
-                                static_cast<int>(left_text.size()),
-                                right_text.data(),
-                                static_cast<int>(right_text.size()),
+bool EqualPathComponent(const std::filesystem::path &sLeft, const std::filesystem::path &sRight)
+{
+    const auto tLeftText = sLeft.wstring();
+    const auto tRightText = sRight.wstring();
+    return CompareStringOrdinal(tLeftText.data(),
+                                static_cast<int>(tLeftText.size()),
+                                tRightText.data(),
+                                static_cast<int>(tRightText.size()),
                                 TRUE) == CSTR_EQUAL;
 }
 
-bool PathWithin(const std::filesystem::path& parent, const std::filesystem::path& candidate) {
-    std::error_code parent_error;
-    std::error_code candidate_error;
-    const auto resolved_parent = std::filesystem::weakly_canonical(parent, parent_error);
-    const auto resolved_candidate = std::filesystem::weakly_canonical(candidate, candidate_error);
-    if (parent_error || candidate_error) {
+bool PathWithin(const std::filesystem::path &sParent, const std::filesystem::path &sCandidate)
+{
+    std::error_code tParentError;
+    std::error_code tCandidateError;
+    const auto tResolvedParent = std::filesystem::weakly_canonical(sParent, tParentError);
+    const auto tResolvedCandidate = std::filesystem::weakly_canonical(sCandidate, tCandidateError);
+    if (tParentError || tCandidateError)
+    {
         return false;
     }
-    auto parent_part = resolved_parent.begin();
-    auto candidate_part = resolved_candidate.begin();
-    for (; parent_part != resolved_parent.end(); ++parent_part, ++candidate_part) {
-        if (candidate_part == resolved_candidate.end() ||
-            !EqualPathComponent(*parent_part, *candidate_part)) {
+    auto tParentPart = tResolvedParent.begin();
+    auto tCandidatePart = tResolvedCandidate.begin();
+    for (; tParentPart != tResolvedParent.end(); ++tParentPart, ++tCandidatePart)
+    {
+        if (tCandidatePart == tResolvedCandidate.end() || !EqualPathComponent(*tParentPart, *tCandidatePart))
+        {
             return false;
         }
     }
     return true;
 }
 
-std::wstring WindowsErrorMessage(const wchar_t* operation, DWORD error) {
-    wchar_t* system_message = nullptr;
-    const DWORD length = FormatMessageW(
-        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-        nullptr,
-        error,
-        0,
-        reinterpret_cast<wchar_t*>(&system_message),
-        0,
-        nullptr);
-    std::wstring message(operation);
-    message.append(L": ");
-    if (length != 0 && system_message != nullptr) {
-        message.append(system_message, length);
-        LocalFree(system_message);
-    } else {
-        message.append(L"Windows error ");
-        message.append(std::to_wstring(error));
+std::wstring WindowsErrorMessage(const wchar_t *pOperation, DWORD nError)
+{
+    wchar_t *pSystemMessage = nullptr;
+    const DWORD length =
+        FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                       nullptr,
+                       nError,
+                       0,
+                       reinterpret_cast<wchar_t *>(&pSystemMessage),
+                       0,
+                       nullptr);
+    std::wstring sMessage(pOperation);
+    sMessage.append(L": ");
+    if (length != 0 && pSystemMessage != nullptr)
+    {
+        sMessage.append(pSystemMessage, length);
+        LocalFree(pSystemMessage);
     }
-    while (!message.empty() && (message.back() == L'\r' || message.back() == L'\n')) {
-        message.pop_back();
+    else
+    {
+        sMessage.append(L"Windows error ");
+        sMessage.append(std::to_wstring(nError));
     }
-    return message;
+    while (!sMessage.empty() && (sMessage.back() == L'\r' || sMessage.back() == L'\n'))
+    {
+        sMessage.pop_back();
+    }
+    return sMessage;
 }
 
-StorageStatus EnsureDirectory(const std::filesystem::path& path) {
-    std::error_code error;
-    if (std::filesystem::exists(path, error)) {
-        if (error) {
-            return StorageStatus::Error(StorageErrc::io_error, Widen(error.message()));
+StorageStatus EnsureDirectory(const std::filesystem::path &sPath)
+{
+    std::error_code tError;
+    if (std::filesystem::exists(sPath, tError))
+    {
+        if (tError)
+        {
+            return StorageStatus::Error(StorageErrc::io_error, Widen(tError.message()));
         }
-        if (!std::filesystem::is_directory(path, error) || error) {
+        if (!std::filesystem::is_directory(sPath, tError) || tError)
+        {
             return StorageStatus::Error(StorageErrc::io_error,
-                                        L"Required portable data path is not a directory: " +
-                                            path.wstring());
+                                        L"Required portable data path is not a directory: " + sPath.wstring());
         }
         return StorageStatus::Ok();
     }
 
-    std::filesystem::create_directories(path, error);
-    if (error) {
-        const auto detail = Widen(error.message());
+    std::filesystem::create_directories(sPath, tError);
+    if (tError)
+    {
+        const auto tDetail = Widen(tError.message());
         return StorageStatus::Error(StorageErrc::io_error,
-                                    L"Cannot create portable data directory " + path.wstring() +
-                                        L": " + detail);
+                                    L"Cannot create portable data directory " + sPath.wstring() + L": " + tDetail);
     }
     return StorageStatus::Ok();
 }
 
-StorageStatus ProbeWritable(const std::filesystem::path& directory) {
-    static std::atomic<unsigned long> sequence{0};
-    const auto probe_name = L".SLink-write-probe-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                            std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
-    const auto probe_path = directory / probe_name;
+StorageStatus ProbeWritable(const std::filesystem::path &sDirectory)
+{
+    static std::atomic<unsigned long> nSequence{0};
+    const auto tProbeName = L".SLink-write-probe-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                            std::to_wstring(nSequence.fetch_add(1, std::memory_order_relaxed));
+    const auto tProbePath = sDirectory / tProbeName;
 
-    HANDLE file = CreateFileW(probe_path.c_str(),
-                              GENERIC_WRITE,
-                              0,
-                              nullptr,
-                              CREATE_NEW,
-                              FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY,
-                              nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+    HANDLE hFile = CreateFileW(tProbePath.c_str(),
+                               GENERIC_WRITE,
+                               0,
+                               nullptr,
+                               CREATE_NEW,
+                               FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY,
+                               nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
         return StorageStatus::Error(
             StorageErrc::io_error,
-            WindowsErrorMessage(
-                (L"Portable directory is not writable: " + directory.wstring()).c_str(),
-                GetLastError()));
+            WindowsErrorMessage((L"Portable directory is not writable: " + sDirectory.wstring()).c_str(),
+                                GetLastError()));
     }
 
-    constexpr std::byte probe_byte{0x53};
-    DWORD written = 0;
-    const bool write_ok =
-        WriteFile(file, &probe_byte, sizeof(probe_byte), &written, nullptr) != FALSE &&
-        written == sizeof(probe_byte) && FlushFileBuffers(file) != FALSE;
-    const DWORD write_error = write_ok ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(file);
+    constexpr std::byte tProbeByte{0x53};
+    DWORD nWritten = 0;
+    const bool bWriteOk = WriteFile(hFile, &tProbeByte, sizeof(tProbeByte), &nWritten, nullptr) != FALSE &&
+                          nWritten == sizeof(tProbeByte) && FlushFileBuffers(hFile) != FALSE;
+    const DWORD nWriteError = bWriteOk ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(hFile);
 
-    if (!DeleteFileW(probe_path.c_str())) {
+    if (!DeleteFileW(tProbePath.c_str()))
+    {
         return StorageStatus::Error(
             StorageErrc::io_error,
             WindowsErrorMessage(L"Cannot remove portable directory write probe", GetLastError()));
     }
-    if (!write_ok) {
-        return StorageStatus::Error(
-            StorageErrc::io_error,
-            WindowsErrorMessage(L"Cannot write portable directory probe", write_error));
+    if (!bWriteOk)
+    {
+        return StorageStatus::Error(StorageErrc::io_error,
+                                    WindowsErrorMessage(L"Cannot write portable directory probe", nWriteError));
     }
     return StorageStatus::Ok();
 }
 
-StorageResult<std::filesystem::path> CurrentExecutablePath() {
-    std::vector<wchar_t> buffer(512);
-    for (;;) {
-        const DWORD copied =
-            GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-        if (copied == 0) {
+StorageResult<std::filesystem::path> CurrentExecutablePath()
+{
+    std::vector<wchar_t> arBuffer(512);
+    for (;;)
+    {
+        const DWORD nCopied = GetModuleFileNameW(nullptr, arBuffer.data(), static_cast<DWORD>(arBuffer.size()));
+        if (nCopied == 0)
+        {
             return StorageResult<std::filesystem::path>::Failure(StorageStatus::Error(
-                StorageErrc::io_error,
-                WindowsErrorMessage(L"GetModuleFileNameW failed", GetLastError())));
+                StorageErrc::io_error, WindowsErrorMessage(L"GetModuleFileNameW failed", GetLastError())));
         }
-        if (copied < buffer.size() - 1) {
+        if (nCopied < arBuffer.size() - 1)
+        {
             return StorageResult<std::filesystem::path>::Success(
-                std::filesystem::path(std::wstring_view(buffer.data(), copied)));
+                std::filesystem::path(std::wstring_view(arBuffer.data(), nCopied)));
         }
-        if (buffer.size() >= 32768) {
-            return StorageResult<std::filesystem::path>::Failure(StorageStatus::Error(
-                StorageErrc::io_error, L"Executable path exceeds the Windows path limit"));
+        if (arBuffer.size() >= 32768)
+        {
+            return StorageResult<std::filesystem::path>::Failure(
+                StorageStatus::Error(StorageErrc::io_error, L"Executable path exceeds the Windows path limit"));
         }
-        buffer.resize((std::min)(buffer.size() * 2, static_cast<std::size_t>(32768)));
+        arBuffer.resize((std::min)(arBuffer.size() * 2, static_cast<std::size_t>(32768)));
     }
 }
 
 } // namespace
 
-StorageResult<AppPaths> AppPaths::InitializeForCurrentExecutable() {
-    auto executable = CurrentExecutablePath();
-    if (!executable) {
-        return StorageResult<AppPaths>::Failure(executable.status());
+StorageResult<AppPaths> AppPaths::InitializeForCurrentExecutable()
+{
+    auto tExecutable = CurrentExecutablePath();
+    if (!tExecutable)
+    {
+        return StorageResult<AppPaths>::Failure(tExecutable.status());
     }
-    return InitializeFromExecutablePath(std::move(executable).value());
+    return InitializeFromExecutablePath(std::move(tExecutable).value());
 }
 
-StorageResult<AppPaths>
-AppPaths::InitializeFromExecutablePath(const std::filesystem::path& executable_path) {
-    if (executable_path.empty() || !executable_path.is_absolute() ||
-        executable_path.filename().empty()) {
+StorageResult<AppPaths> AppPaths::InitializeFromExecutablePath(const std::filesystem::path &sExecutablePath)
+{
+    if (sExecutablePath.empty() || !sExecutablePath.is_absolute() || sExecutablePath.filename().empty())
+    {
         return StorageResult<AppPaths>::Failure(StorageStatus::Error(
-            StorageErrc::invalid_argument,
-            L"Executable path must be an absolute path containing a filename"));
+            StorageErrc::invalid_argument, L"Executable path must be an absolute path containing a filename"));
     }
 
-    AppPaths paths;
-    paths.executable_path_ = executable_path.lexically_normal();
-    paths.application_dir_ = paths.executable_path_.parent_path();
-    paths.data_dir_ = paths.application_dir_ / L"data";
-    paths.cache_dir_ = paths.application_dir_ / L"cache";
-    paths.editor_cache_dir_ = paths.cache_dir_ / L"editor";
-    paths.logs_dir_ = paths.application_dir_ / L"logs";
-    paths.crash_dir_ = paths.logs_dir_ / L"crash";
+    AppPaths tPaths;
+    tPaths.m_sExecutablePath = sExecutablePath.lexically_normal();
+    tPaths.m_sApplicationDir = tPaths.m_sExecutablePath.parent_path();
+    tPaths.m_sDataDir = tPaths.m_sApplicationDir / L"data";
+    tPaths.m_sCacheDir = tPaths.m_sApplicationDir / L"cache";
+    tPaths.m_sEditorCacheDir = tPaths.m_sCacheDir / L"editor";
+    tPaths.m_sLogsDir = tPaths.m_sApplicationDir / L"logs";
+    tPaths.m_sCrashDir = tPaths.m_sLogsDir / L"crash";
 
-    const std::array directories{
-        paths.data_dir_,
-        paths.cache_dir_,
-        paths.editor_cache_dir_,
-        paths.logs_dir_,
-        paths.crash_dir_,
+    const std::array arDirectories{
+        tPaths.m_sDataDir,
+        tPaths.m_sCacheDir,
+        tPaths.m_sEditorCacheDir,
+        tPaths.m_sLogsDir,
+        tPaths.m_sCrashDir,
     };
-    for (const auto& directory : directories) {
+    for (const auto &tDirectory : arDirectories)
+    {
         // Validate the nearest existing parent before creating anything. This
         // prevents an existing junction such as cache\ -> another drive from
         // causing create_directories(cache\editor) to write outside the
         // portable application tree before we reject it.
-        if (!PathWithin(paths.application_dir_, directory)) {
+        if (!PathWithin(tPaths.m_sApplicationDir, tDirectory))
+        {
             return StorageResult<AppPaths>::Failure(StorageStatus::Error(
                 StorageErrc::io_error,
-                L"Portable data directory resolves outside the executable directory: " +
-                    directory.wstring()));
+                L"Portable data directory resolves outside the executable directory: " + tDirectory.wstring()));
         }
-        if (auto status = EnsureDirectory(directory); !status) {
-            return StorageResult<AppPaths>::Failure(std::move(status));
+        if (auto tStatus = EnsureDirectory(tDirectory); !tStatus)
+        {
+            return StorageResult<AppPaths>::Failure(std::move(tStatus));
         }
-        if (!PathWithin(paths.application_dir_, directory)) {
+        if (!PathWithin(tPaths.m_sApplicationDir, tDirectory))
+        {
             return StorageResult<AppPaths>::Failure(StorageStatus::Error(
                 StorageErrc::io_error,
-                L"Portable data directory resolves outside the executable directory: " +
-                    directory.wstring()));
+                L"Portable data directory resolves outside the executable directory: " + tDirectory.wstring()));
         }
     }
-    for (const auto& directory : directories) {
-        if (auto status = ProbeWritable(directory); !status) {
-            return StorageResult<AppPaths>::Failure(std::move(status));
+    for (const auto &tDirectory : arDirectories)
+    {
+        if (auto tStatus = ProbeWritable(tDirectory); !tStatus)
+        {
+            return StorageResult<AppPaths>::Failure(std::move(tStatus));
         }
     }
-    return StorageResult<AppPaths>::Success(std::move(paths));
+    return StorageResult<AppPaths>::Success(std::move(tPaths));
 }
 
-bool AppPaths::ContainsInternalPath(const std::filesystem::path& path) const {
-    if (path.empty() || !path.is_absolute()) {
+bool AppPaths::ContainsInternalPath(const std::filesystem::path &sPath) const
+{
+    if (sPath.empty() || !sPath.is_absolute())
+    {
         return false;
     }
-    return PathWithin(application_dir_, path);
+    return PathWithin(m_sApplicationDir, sPath);
 }
 
 } // namespace SLink::storage

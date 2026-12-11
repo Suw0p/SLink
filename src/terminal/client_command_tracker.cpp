@@ -4,747 +4,994 @@
 #include <deque>
 #include <utility>
 
-namespace SLink::terminal {
-namespace {
+namespace SLink::terminal
+{
+namespace
+{
 
-template <class Character> void Wipe(std::basic_string<Character>& value) noexcept {
-    volatile Character* data = value.empty() ? nullptr : value.data();
-    for (std::size_t i = 0; i < value.size(); ++i)
-        data[i] = 0;
-    value.clear();
+template <class Character> void Wipe(std::basic_string<Character> &sValue) noexcept
+{
+    volatile Character *pData = sValue.empty() ? nullptr : sValue.data();
+    for (std::size_t nI = 0; nI < sValue.size(); ++nI)
+    {
+        pData[nI] = 0;
+    }
+    sValue.clear();
 }
 
-struct U32WipeGuard {
-    std::u32string& text;
-    ~U32WipeGuard() {
-        Wipe(text);
+struct TU32WipeGuard
+{
+    std::u32string &m_tText;
+    ~TU32WipeGuard()
+    {
+        Wipe(m_tText);
     }
 };
 
-std::size_t CharacterWidth(char32_t ch) noexcept {
-    if (ch >= 0x20 && ch <= 0x7e)
+std::size_t CharacterWidth(char32_t chCh) noexcept
+{
+    if (chCh >= 0x20 && chCh <= 0x7e)
+    {
         return 1;
-    if ((ch >= 0x2e80 && ch <= 0x303e) || (ch >= 0x3040 && ch <= 0x30ff) ||
-        (ch >= 0x3400 && ch <= 0x4dbf) || (ch >= 0x4e00 && ch <= 0x9fff) ||
-        (ch >= 0xac00 && ch <= 0xd7a3) || (ch >= 0xf900 && ch <= 0xfaff) ||
-        (ch >= 0xff01 && ch <= 0xff60) || (ch >= 0xffe0 && ch <= 0xffe6) ||
-        (ch >= 0x20000 && ch <= 0x3fffd))
+    }
+    if ((chCh >= 0x2e80 && chCh <= 0x303e) || (chCh >= 0x3040 && chCh <= 0x30ff) ||
+        (chCh >= 0x3400 && chCh <= 0x4dbf) || (chCh >= 0x4e00 && chCh <= 0x9fff) ||
+        (chCh >= 0xac00 && chCh <= 0xd7a3) || (chCh >= 0xf900 && chCh <= 0xfaff) ||
+        (chCh >= 0xff01 && chCh <= 0xff60) || (chCh >= 0xffe0 && chCh <= 0xffe6) ||
+        (chCh >= 0x20000 && chCh <= 0x3fffd))
+    {
         return 2;
+    }
     return 0; // Combining marks, controls, emoji and ambiguous widths pause.
 }
 
-std::size_t Columns(std::u32string_view text) noexcept {
-    std::size_t columns = 0;
-    for (auto ch : text)
-        columns += CharacterWidth(ch);
-    return columns;
-}
-
-std::optional<std::u32string> DecodeInput(std::wstring_view text) {
-    std::u32string result;
-    result.reserve(text.size()); // The caller has already enforced the 8KiB upper bound.
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        auto ch = static_cast<char32_t>(text[i]);
-        if (ch >= 0xd800 && ch <= 0xdbff) {
-            if (++i == text.size()) {
-                Wipe(result);
-                return {};
-            }
-            const auto low = static_cast<char32_t>(text[i]);
-            if (low < 0xdc00 || low > 0xdfff) {
-                Wipe(result);
-                return {};
-            }
-            ch = 0x10000 + ((ch - 0xd800) << 10) + low - 0xdc00;
-        } else if (ch >= 0xdc00 && ch <= 0xdfff) {
-            Wipe(result);
-            return {};
-        }
-        if (!CharacterWidth(ch)) {
-            Wipe(result);
-            return {};
-        }
-        result.push_back(ch);
+std::size_t Columns(std::u32string_view tText) noexcept
+{
+    std::size_t nColumns = 0;
+    for (auto tCh : tText)
+    {
+        nColumns += CharacterWidth(tCh);
     }
-    return result;
+    return nColumns;
 }
 
-std::wstring ToWide(std::u32string_view text) {
-    std::wstring result;
-    auto units = text.size();
+std::optional<std::u32string> DecodeInput(std::wstring_view sText)
+{
+    std::u32string tResult;
+    tResult.reserve(sText.size()); // The caller has already enforced the 8KiB upper bound.
+    for (std::size_t nI = 0; nI < sText.size(); ++nI)
+    {
+        auto tCh = static_cast<char32_t>(sText[nI]);
+        if (tCh >= 0xd800 && tCh <= 0xdbff)
+        {
+            if (++nI == sText.size())
+            {
+                Wipe(tResult);
+                return {};
+            }
+            const auto tLow = static_cast<char32_t>(sText[nI]);
+            if (tLow < 0xdc00 || tLow > 0xdfff)
+            {
+                Wipe(tResult);
+                return {};
+            }
+            tCh = 0x10000 + ((tCh - 0xd800) << 10) + tLow - 0xdc00;
+        }
+        else if (tCh >= 0xdc00 && tCh <= 0xdfff)
+        {
+            Wipe(tResult);
+            return {};
+        }
+        if (!CharacterWidth(tCh))
+        {
+            Wipe(tResult);
+            return {};
+        }
+        tResult.push_back(tCh);
+    }
+    return tResult;
+}
+
+std::wstring ToWide(std::u32string_view tText)
+{
+    std::wstring sResult;
+    auto tUnits = tText.size();
     if constexpr (sizeof(wchar_t) == 2)
-        for (auto ch : text)
-            if (ch > 0xffff)
-                ++units;
-    result.reserve(units);
-    for (auto ch : text) {
-        if constexpr (sizeof(wchar_t) == 2) {
-            if (ch > 0xffff) {
-                ch -= 0x10000;
-                result.push_back(static_cast<wchar_t>(0xd800 + (ch >> 10)));
-                result.push_back(static_cast<wchar_t>(0xdc00 + (ch & 0x3ff)));
+    {
+        for (auto tCh : tText)
+        {
+            if (tCh > 0xffff)
+            {
+                ++tUnits;
+            }
+        }
+    }
+    sResult.reserve(tUnits);
+    for (auto tCh : tText)
+    {
+        if constexpr (sizeof(wchar_t) == 2)
+        {
+            if (tCh > 0xffff)
+            {
+                tCh -= 0x10000;
+                sResult.push_back(static_cast<wchar_t>(0xd800 + (tCh >> 10)));
+                sResult.push_back(static_cast<wchar_t>(0xdc00 + (tCh & 0x3ff)));
                 continue;
             }
         }
-        result.push_back(static_cast<wchar_t>(ch));
+        sResult.push_back(static_cast<wchar_t>(tCh));
     }
-    return result;
+    return sResult;
 }
 
-std::size_t Utf8Bytes(std::u32string_view text) noexcept;
+std::size_t Utf8Bytes(std::u32string_view tText) noexcept;
 
-std::string ToUtf8(std::u32string_view text) {
-    std::string result;
-    result.reserve(Utf8Bytes(text)); // Avoid plaintext growth buffers; preserve the SSO case.
-    for (auto ch : text) {
-        if (ch <= 0x7f) {
-            result.push_back(static_cast<char>(ch));
-        } else if (ch <= 0x7ff) {
-            result.push_back(static_cast<char>(0xc0 | (ch >> 6)));
-            result.push_back(static_cast<char>(0x80 | (ch & 0x3f)));
-        } else if (ch <= 0xffff) {
-            result.push_back(static_cast<char>(0xe0 | (ch >> 12)));
-            result.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3f)));
-            result.push_back(static_cast<char>(0x80 | (ch & 0x3f)));
-        } else {
-            result.push_back(static_cast<char>(0xf0 | (ch >> 18)));
-            result.push_back(static_cast<char>(0x80 | ((ch >> 12) & 0x3f)));
-            result.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3f)));
-            result.push_back(static_cast<char>(0x80 | (ch & 0x3f)));
+std::string ToUtf8(std::u32string_view tText)
+{
+    std::string sResult;
+    sResult.reserve(Utf8Bytes(tText)); // Avoid plaintext growth buffers; preserve the SSO case.
+    for (auto tCh : tText)
+    {
+        if (tCh <= 0x7f)
+        {
+            sResult.push_back(static_cast<char>(tCh));
+        }
+        else if (tCh <= 0x7ff)
+        {
+            sResult.push_back(static_cast<char>(0xc0 | (tCh >> 6)));
+            sResult.push_back(static_cast<char>(0x80 | (tCh & 0x3f)));
+        }
+        else if (tCh <= 0xffff)
+        {
+            sResult.push_back(static_cast<char>(0xe0 | (tCh >> 12)));
+            sResult.push_back(static_cast<char>(0x80 | ((tCh >> 6) & 0x3f)));
+            sResult.push_back(static_cast<char>(0x80 | (tCh & 0x3f)));
+        }
+        else
+        {
+            sResult.push_back(static_cast<char>(0xf0 | (tCh >> 18)));
+            sResult.push_back(static_cast<char>(0x80 | ((tCh >> 12) & 0x3f)));
+            sResult.push_back(static_cast<char>(0x80 | ((tCh >> 6) & 0x3f)));
+            sResult.push_back(static_cast<char>(0x80 | (tCh & 0x3f)));
         }
     }
-    return result;
+    return sResult;
 }
 
-std::size_t Utf8Bytes(std::u32string_view text) noexcept {
-    std::size_t bytes = 0;
-    for (auto ch : text)
-        bytes += ch <= 0x7f ? 1 : ch <= 0x7ff ? 2 : ch <= 0xffff ? 3 : 4;
-    return bytes;
+std::size_t Utf8Bytes(std::u32string_view tText) noexcept
+{
+    std::size_t nBytes = 0;
+    for (auto tCh : tText)
+    {
+        // 按编码范围累计长度；显式分支与实际 UTF-8 编码路径保持相同边界。
+        if (tCh <= 0x7f)
+        {
+            ++nBytes;
+            continue;
+        }
+        if (tCh <= 0x7ff)
+        {
+            nBytes += 2;
+            continue;
+        }
+        if (tCh <= 0xffff)
+        {
+            nBytes += 3;
+            continue;
+        }
+        nBytes += 4;
+    }
+    return nBytes;
 }
 
-bool Blank(const TerminalCell& cell) noexcept {
-    return cell.width == 1 && (cell.codepoint == U' ' || cell.codepoint == 0);
+bool Blank(const TerminalCell &tCell) noexcept
+{
+    return tCell.width == 1 && (tCell.codepoint == U' ' || tCell.codepoint == 0);
 }
 
-bool Matches(const TerminalLine& line, std::u32string_view text) noexcept {
-    if (line.wrapped || line.continuation)
+bool Matches(const TerminalLine &tLine, std::u32string_view tText) noexcept
+{
+    if (tLine.wrapped || tLine.continuation)
+    {
         return false;
-    std::size_t column = 0;
-    for (auto ch : text) {
-        const auto width = CharacterWidth(ch);
-        if (!width || column + width > line.cells.size() || line.cells[column].codepoint != ch ||
-            line.cells[column].width != width)
-            return false;
-        if (width == 2 && line.cells[column + 1].width != 0)
-            return false;
-        column += width;
     }
-    return std::all_of(line.cells.begin() + column, line.cells.end(), Blank);
+    std::size_t nColumn = 0;
+    for (auto tCh : tText)
+    {
+        const auto tWidth = CharacterWidth(tCh);
+        if (!tWidth || nColumn + tWidth > tLine.cells.size() || tLine.cells[nColumn].codepoint != tCh ||
+            tLine.cells[nColumn].width != tWidth)
+        {
+            return false;
+        }
+        if (tWidth == 2 && tLine.cells[nColumn + 1].width != 0)
+        {
+            return false;
+        }
+        nColumn += tWidth;
+    }
+    return std::all_of(tLine.cells.begin() + nColumn, tLine.cells.end(), Blank);
 }
 
-std::uint64_t LineFingerprint(const TerminalLine& line) noexcept {
-    std::uint64_t value = 1469598103934665603ULL;
-    for (const auto& cell : line.cells) {
-        value = (value ^ static_cast<std::uint64_t>(cell.codepoint)) * 1099511628211ULL;
-        value = (value ^ cell.width) * 1099511628211ULL;
+std::uint64_t LineFingerprint(const TerminalLine &tLine) noexcept
+{
+    std::uint64_t nValue = 1469598103934665603ULL;
+    for (const auto &tCell : tLine.cells)
+    {
+        nValue = (nValue ^ static_cast<std::uint64_t>(tCell.codepoint)) * 1099511628211ULL;
+        nValue = (nValue ^ tCell.width) * 1099511628211ULL;
     }
-    return value;
+    return nValue;
 }
 
-std::optional<std::u32string> ReadLine(const TerminalLine& line) {
-    if (line.wrapped || line.continuation)
+std::optional<std::u32string> ReadLine(const TerminalLine &tLine)
+{
+    if (tLine.wrapped || tLine.continuation)
+    {
         return {};
-    std::u32string text;
-    text.reserve(line.cells.size());
-    for (std::size_t column = 0; column < line.cells.size();) {
-        const auto& cell = line.cells[column];
-        const auto ch = cell.codepoint == 0 && cell.width == 1 ? U' ' : cell.codepoint;
-        const auto width = CharacterWidth(ch);
-        if (!width || cell.width != width || column + width > line.cells.size() ||
-            (width == 2 && line.cells[column + 1].width != 0)) {
-            Wipe(text);
+    }
+    std::u32string tText;
+    tText.reserve(tLine.cells.size());
+    for (std::size_t nColumn = 0; nColumn < tLine.cells.size();)
+    {
+        const auto &tCell = tLine.cells[nColumn];
+        const auto tCh = tCell.codepoint == 0 && tCell.width == 1 ? U' ' : tCell.codepoint;
+        const auto tWidth = CharacterWidth(tCh);
+        if (!tWidth || tCell.width != tWidth || nColumn + tWidth > tLine.cells.size() ||
+            (tWidth == 2 && tLine.cells[nColumn + 1].width != 0))
+        {
+            Wipe(tText);
             return {};
         }
-        text.push_back(ch);
-        column += width;
+        tText.push_back(tCh);
+        nColumn += tWidth;
     }
-    return text;
+    return tText;
 }
 
-bool Identity(std::u32string_view value) noexcept {
-    const auto at = value.find(U'@');
-    if (at == 0 || at == value.npos || at + 1 == value.size() ||
-        value.find(U'@', at + 1) != value.npos)
+bool Identity(std::u32string_view tValue) noexcept
+{
+    const auto tAt = tValue.find(U'@');
+    if (tAt == 0 || tAt == tValue.npos || tAt + 1 == tValue.size() || tValue.find(U'@', tAt + 1) != tValue.npos)
+    {
         return false;
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        const auto ch = value[i];
-        if (i != at && !((ch >= U'a' && ch <= U'z') || (ch >= U'A' && ch <= U'Z') ||
-                         (ch >= U'0' && ch <= U'9') || ch == U'_' || ch == U'-' || ch == U'.'))
+    }
+    for (std::size_t nI = 0; nI < tValue.size(); ++nI)
+    {
+        const auto tCh = tValue[nI];
+        if (nI != tAt && !((tCh >= U'a' && tCh <= U'z') || (tCh >= U'A' && tCh <= U'Z') ||
+                           (tCh >= U'0' && tCh <= U'9') || tCh == U'_' || tCh == U'-' || tCh == U'.'))
+        {
             return false;
+        }
     }
     return true;
 }
 
-bool ValidReportHost(std::string_view host) noexcept {
-    return !host.empty() && host.size() <= 253 &&
-           std::all_of(host.begin(), host.end(), [](unsigned char ch) {
-               return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                      (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_';
-           });
+bool ValidReportHost(std::string_view sHost) noexcept
+{
+    return !sHost.empty() && sHost.size() <= 253 &&
+           std::all_of(sHost.begin(),
+                       sHost.end(),
+                       [](unsigned char nCh)
+                       {
+                           return (nCh >= 'a' && nCh <= 'z') || (nCh >= 'A' && nCh <= 'Z') ||
+                                  (nCh >= '0' && nCh <= '9') || nCh == '.' || nCh == '-' || nCh == '_';
+                       });
 }
 
-bool MatchesReportHost(std::u32string_view identity, std::string_view host) noexcept {
-    const auto at = identity.find(U'@');
-    if (at == identity.npos)
+bool MatchesReportHost(std::u32string_view tIdentity, std::string_view sHost) noexcept
+{
+    const auto tAt = tIdentity.find(U'@');
+    if (tAt == tIdentity.npos)
+    {
         return false;
-    auto expected = identity.substr(at + 1);
-    if (expected.ends_with(U'.'))
-        expected.remove_suffix(1);
-    if (host.ends_with('.'))
-        host.remove_suffix(1);
-    if (expected.empty())
+    }
+    auto tExpected = tIdentity.substr(tAt + 1);
+    if (tExpected.ends_with(U'.'))
+    {
+        tExpected.remove_suffix(1);
+    }
+    if (sHost.ends_with('.'))
+    {
+        sHost.remove_suffix(1);
+    }
+    if (tExpected.empty())
+    {
         return false;
-    if (host.size() != expected.size()) {
+    }
+    if (sHost.size() != tExpected.size())
+    {
         // 常见 PS1 的 \h 只显示短名，OSC7 的 HOSTNAME 却是 FQDN。仅允许短名对应
         // 完整首label；这仍是输出启发式，不做DNS，也不改写认证身份。
-        if (expected.find(U'.') != expected.npos || host.size() <= expected.size() + 1 ||
-            host[expected.size()] != '.')
+        if (tExpected.find(U'.') != tExpected.npos || sHost.size() <= tExpected.size() + 1 ||
+            sHost[tExpected.size()] != '.')
+        {
             return false;
-        const auto suffix = host.substr(expected.size() + 1);
-        if (suffix.empty() || suffix.back() == '.')
+        }
+        const auto tSuffix = sHost.substr(tExpected.size() + 1);
+        if (tSuffix.empty() || tSuffix.back() == '.')
+        {
             return false;
-        for (std::size_t begin = 0; begin < suffix.size();) {
-            const auto dot = suffix.find('.', begin);
-            const auto label = suffix.substr(begin, dot == suffix.npos ? suffix.npos : dot - begin);
-            if (label.empty() || label.front() == '-' || label.back() == '-' ||
-                !std::all_of(label.begin(), label.end(), [](unsigned char ch) {
-                    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                           (ch >= '0' && ch <= '9') || ch == '-';
-                }))
+        }
+        for (std::size_t nBegin = 0; nBegin < tSuffix.size();)
+        {
+            const auto tDot = tSuffix.find('.', nBegin);
+            const auto tLabel = tSuffix.substr(nBegin, tDot == tSuffix.npos ? tSuffix.npos : tDot - nBegin);
+            if (tLabel.empty() || tLabel.front() == '-' || tLabel.back() == '-' ||
+                !std::all_of(tLabel.begin(),
+                             tLabel.end(),
+                             [](unsigned char nCh)
+                             {
+                                 return (nCh >= 'a' && nCh <= 'z') || (nCh >= 'A' && nCh <= 'Z') ||
+                                        (nCh >= '0' && nCh <= '9') || nCh == '-';
+                             }))
+            {
                 return false;
-            if (dot == suffix.npos)
+            }
+            if (tDot == tSuffix.npos)
+            {
                 break;
-            begin = dot + 1;
+            }
+            nBegin = tDot + 1;
         }
     }
-    for (std::size_t i = 0; i < expected.size(); ++i) {
-        auto left = expected[i];
-        auto right = static_cast<unsigned char>(host[i]);
-        if (left >= U'A' && left <= U'Z')
-            left += U'a' - U'A';
-        if (right >= 'A' && right <= 'Z')
-            right += 'a' - 'A';
-        if (left != right)
+    for (std::size_t nI = 0; nI < tExpected.size(); ++nI)
+    {
+        auto tLeft = tExpected[nI];
+        auto tRight = static_cast<unsigned char>(sHost[nI]);
+        if (tLeft >= U'A' && tLeft <= U'Z')
+        {
+            tLeft += U'a' - U'A';
+        }
+        if (tRight >= 'A' && tRight <= 'Z')
+        {
+            tRight += 'a' - 'A';
+        }
+        if (tLeft != tRight)
+        {
             return false;
+        }
     }
     return true;
 }
 
-struct Prompt {
-    std::u32string identity;
-    std::u32string text;
-    std::u32string directory;
+struct TPrompt
+{
+    std::u32string m_tIdentity;
+    std::u32string m_tText;
+    std::u32string m_tDirectory;
 };
 
-std::optional<Prompt> ParsePrompt(const TerminalLine& line) {
-    auto decoded = ReadLine(line);
-    if (!decoded || decoded->empty())
+std::optional<TPrompt> ParsePrompt(const TerminalLine &tLine)
+{
+    auto tDecoded = ReadLine(tLine);
+    if (!tDecoded || tDecoded->empty())
+    {
         return {};
-    U32WipeGuard wipe{*decoded};
-    const std::u32string_view text = *decoded;
-    std::size_t identity_begin = 0;
-    std::size_t identity_end{};
-    std::size_t path_begin{};
-    std::size_t end = text.npos;
-    if (text.front() == U'[') {
-        identity_begin = 1;
-        identity_end = text.find(U' ', identity_begin);
-        if (identity_end == text.npos)
+    }
+    TU32WipeGuard tWipe{*tDecoded};
+    const std::u32string_view tText = *tDecoded;
+    std::size_t nIdentityBegin = 0;
+    std::size_t nIdentityEnd{};
+    std::size_t nPathBegin{};
+    std::size_t nEnd = tText.npos;
+    if (tText.front() == U'[')
+    {
+        nIdentityBegin = 1;
+        nIdentityEnd = tText.find(U' ', nIdentityBegin);
+        if (nIdentityEnd == tText.npos)
+        {
             return {};
-        path_begin = identity_end + 1;
-        const auto close = text.find(U']', path_begin);
-        if (close == text.npos || close == path_begin || close + 2 >= text.size() ||
-            (text[close + 1] != U'$' && text[close + 1] != U'#') || text[close + 2] != U' ')
+        }
+        nPathBegin = nIdentityEnd + 1;
+        const auto tClose = tText.find(U']', nPathBegin);
+        if (tClose == tText.npos || tClose == nPathBegin || tClose + 2 >= tText.size() ||
+            (tText[tClose + 1] != U'$' && tText[tClose + 1] != U'#') || tText[tClose + 2] != U' ')
+        {
             return {};
-        end = close + 3;
-    } else {
-        identity_end = text.find_first_of(U": ");
-        if (identity_end == text.npos)
+        }
+        nEnd = tClose + 3;
+    }
+    else
+    {
+        nIdentityEnd = tText.find_first_of(U": ");
+        if (nIdentityEnd == tText.npos)
+        {
             return {};
-        path_begin = identity_end + 1;
-        const bool colon = text[identity_end] == U':';
-        for (std::size_t i = path_begin + 1; i + 1 < text.size(); ++i) {
-            if ((colon ? text[i] == U'$' || text[i] == U'#' : text[i] == U'%') &&
-                text[i + 1] == U' ') {
-                end = i + 2;
+        }
+        nPathBegin = nIdentityEnd + 1;
+        const bool bColon = tText[nIdentityEnd] == U':';
+        for (std::size_t nI = nPathBegin + 1; nI + 1 < tText.size(); ++nI)
+        {
+            if ((bColon ? tText[nI] == U'$' || tText[nI] == U'#' : tText[nI] == U'%') && tText[nI + 1] == U' ')
+            {
+                nEnd = nI + 2;
                 break;
             }
         }
     }
-    if (end == text.npos || !Identity(text.substr(identity_begin, identity_end - identity_begin)))
+    if (nEnd == tText.npos || !Identity(tText.substr(nIdentityBegin, nIdentityEnd - nIdentityBegin)))
+    {
         return {};
+    }
     // Nested delimiters and prompt-shaped prefixes are intentionally unsupported.
-    for (std::size_t i = path_begin; i < end - (text.front() == U'[' ? 3 : 2); ++i)
-        if (text[i] == U'[' || text[i] == U']' || text[i] == U'@' || text[i] == U'\t')
+    for (std::size_t nI = nPathBegin; nI < nEnd - (tText.front() == U'[' ? 3 : 2); ++nI)
+    {
+        if (tText[nI] == U'[' || tText[nI] == U']' || tText[nI] == U'@' || tText[nI] == U'\t')
+        {
             return {};
-    const auto path_end = end - (text.front() == U'[' ? 3 : 2);
-    return Prompt{std::u32string(text.substr(identity_begin, identity_end - identity_begin)),
-                  std::u32string(text.substr(0, end)),
-                  std::u32string(text.substr(path_begin, path_end - path_begin))};
+        }
+    }
+    const auto tPathEnd = nEnd - (tText.front() == U'[' ? 3 : 2);
+    return TPrompt{std::u32string(tText.substr(nIdentityBegin, nIdentityEnd - nIdentityBegin)),
+                   std::u32string(tText.substr(0, nEnd)),
+                   std::u32string(tText.substr(nPathBegin, tPathEnd - nPathBegin))};
 }
 
-bool IsSensitivePrompt(const TerminalLine& line) {
+bool IsSensitivePrompt(const TerminalLine &tLine)
+{
     // Called only when the row is NOT an ordinary recognized command prompt.
     // Inspect visible codepoints even when their display width is unsupported
     // for completion (for example a key filename in a passphrase prompt).
-    std::u32string text;
-    U32WipeGuard wipe{text};
-    text.reserve(line.cells.size());
-    for (const auto& cell : line.cells) {
-        if (cell.width == 0)
+    std::u32string tText;
+    TU32WipeGuard tWipe{tText};
+    tText.reserve(tLine.cells.size());
+    for (const auto &tCell : tLine.cells)
+    {
+        if (tCell.width == 0)
+        {
             continue;
-        auto ch = cell.codepoint == 0 ? U' ' : cell.codepoint;
-        if (ch >= U'A' && ch <= U'Z')
-            ch += U'a' - U'A';
-        text.push_back(ch);
+        }
+        auto tCh = tCell.codepoint == 0 ? U' ' : tCell.codepoint;
+        if (tCh >= U'A' && tCh <= U'Z')
+        {
+            tCh += U'a' - U'A';
+        }
+        tText.push_back(tCh);
     }
-    std::u32string_view trimmed = text;
-    while (!trimmed.empty() && (trimmed.back() == U' ' || trimmed.back() == U'\u3000'))
-        trimmed.remove_suffix(1);
-    if (trimmed.empty() || (trimmed.back() != U':' && trimmed.back() != U'：'))
+    std::u32string_view tTrimmed = tText;
+    while (!tTrimmed.empty() && (tTrimmed.back() == U' ' || tTrimmed.back() == U'\u3000'))
+    {
+        tTrimmed.remove_suffix(1);
+    }
+    if (tTrimmed.empty() || (tTrimmed.back() != U':' && tTrimmed.back() != U'：'))
+    {
         return false;
-    for (const auto keyword : {U"password",
-                               U"passphrase",
-                               U"verification code",
-                               U"one-time",
-                               U"otp",
-                               U"密码",
-                               U"口令",
-                               U"验证码"})
-        if (trimmed.find(keyword) != trimmed.npos)
+    }
+    for (const auto tKeyword :
+         {U"password", U"passphrase", U"verification code", U"one-time", U"otp", U"密码", U"口令", U"验证码"})
+    {
+        if (tTrimmed.find(tKeyword) != tTrimmed.npos)
+        {
             return true;
-    const auto word = [](char32_t ch) {
-        return (ch >= U'a' && ch <= U'z') || (ch >= U'0' && ch <= U'9') || ch == U'_';
+        }
+    }
+    const auto tWord = [](char32_t chCh)
+    {
+        return (chCh >= U'a' && chCh <= U'z') || (chCh >= U'0' && chCh <= U'9') || chCh == U'_';
     };
-    for (auto at = trimmed.find(U"pin"); at != trimmed.npos; at = trimmed.find(U"pin", at + 1))
-        if ((at == 0 || !word(trimmed[at - 1])) &&
-            (at + 3 == trimmed.size() || !word(trimmed[at + 3])))
+    for (auto tAt = tTrimmed.find(U"pin"); tAt != tTrimmed.npos; tAt = tTrimmed.find(U"pin", tAt + 1))
+    {
+        if ((tAt == 0 || !tWord(tTrimmed[tAt - 1])) && (tAt + 3 == tTrimmed.size() || !tWord(tTrimmed[tAt + 3])))
+        {
             return true;
+        }
+    }
     return false;
 }
 
 } // namespace
 
-struct ClientCommandTracker::Impl {
-    enum class State {
+struct ClientCommandTracker::Impl
+{
+    enum class State
+    {
         Unknown,
         Editing,
         Submitted,
         Suspended
     };
-    State state{State::Unknown};
-    ClientCompletionReason suspended_reason{ClientCompletionReason::UnknownPrompt};
-    std::uint64_t revision{};
-    std::u32string identity;
-    std::u32string prompt;
-    std::u32string text;
-    std::size_t row{};
-    std::size_t cursor{}; // Unicode scalar index, never a UTF-16 code-unit offset.
-    bool confirmed{};
-    bool identity_changed{};
-    bool wait_for_blank_transition{};
-    bool boundary_seen{};
-    bool submitted_echo{};
-    std::uint64_t preceding_line{};
-    std::deque<SubmittedClientCommand> records;
-    WorkingDirectoryTracker directory;
-    WorkingDirectorySnapshot submitted_directory;
-    std::string pending_report_host, pending_report_directory;
+    State m_tState{State::Unknown};
+    ClientCompletionReason m_tSuspendedReason{ClientCompletionReason::UnknownPrompt};
+    std::uint64_t m_nRevision{};
+    std::u32string m_tIdentity;
+    std::u32string m_tPrompt;
+    std::u32string m_tText;
+    std::size_t m_nRow{};
+    std::size_t m_nCursor{}; // Unicode scalar index, never a UTF-16 code-unit offset.
+    bool m_bConfirmed{};
+    bool m_bIdentityChanged{};
+    bool m_bWaitForBlankTransition{};
+    bool m_bBoundarySeen{};
+    bool m_bSubmittedEcho{};
+    std::uint64_t m_nPrecedingLine{};
+    std::deque<SubmittedClientCommand> m_arRecords;
+    WorkingDirectoryTracker m_tDirectory;
+    WorkingDirectorySnapshot m_tSubmittedDirectory;
+    std::string m_sPendingReportHost, m_tPendingReportDirectory;
 
-    ~Impl() {
+    ~Impl()
+    {
         Clear();
     }
 
-    void SetConfirmed(bool value) noexcept {
-        if (confirmed != value) {
-            confirmed = value;
-            ++revision;
+    void SetConfirmed(bool bValue) noexcept
+    {
+        if (m_bConfirmed != bValue)
+        {
+            m_bConfirmed = bValue;
+            ++m_nRevision;
         }
     }
 
-    void Clear() noexcept {
-        Wipe(identity);
-        Wipe(prompt);
-        Wipe(text);
+    void Clear() noexcept
+    {
+        Wipe(m_tIdentity);
+        Wipe(m_tPrompt);
+        Wipe(m_tText);
         ClearRecords();
-        directory.Reset();
-        Wipe(submitted_directory.path);
-        Wipe(pending_report_host);
-        Wipe(pending_report_directory);
+        m_tDirectory.Reset();
+        Wipe(m_tSubmittedDirectory.path);
+        Wipe(m_sPendingReportHost);
+        Wipe(m_tPendingReportDirectory);
     }
 
-    void ClearRecords() noexcept {
-        for (auto& record : records)
-            Wipe(record.command);
-        records.clear();
-    }
-
-    void Suspend(ClientCompletionReason reason = ClientCompletionReason::Suspended) noexcept {
-        if (state != State::Suspended) {
-            wait_for_blank_transition = !prompt.empty();
-            boundary_seen = false;
+    void ClearRecords() noexcept
+    {
+        for (auto &tRecord : m_arRecords)
+        {
+            Wipe(tRecord.command);
         }
-        state = State::Suspended;
-        suspended_reason = reason;
+        m_arRecords.clear();
+    }
+
+    void Suspend(ClientCompletionReason tReason = ClientCompletionReason::Suspended) noexcept
+    {
+        if (m_tState != State::Suspended)
+        {
+            m_bWaitForBlankTransition = !m_tPrompt.empty();
+            m_bBoundarySeen = false;
+        }
+        m_tState = State::Suspended;
+        m_tSuspendedReason = tReason;
         SetConfirmed(false);
-        Wipe(text);
+        Wipe(m_tText);
         ClearRecords();
-        cursor = 0;
-        submitted_echo = false;
-        Wipe(submitted_directory.path);
-        if (reason == ClientCompletionReason::IdentityChanged ||
-            reason == ClientCompletionReason::UnsupportedEditing ||
-            reason == ClientCompletionReason::ResourceFailure) {
-            directory.Invalidate();
-            Wipe(pending_report_host);
-            Wipe(pending_report_directory);
+        m_nCursor = 0;
+        m_bSubmittedEcho = false;
+        Wipe(m_tSubmittedDirectory.path);
+        if (tReason == ClientCompletionReason::IdentityChanged ||
+            tReason == ClientCompletionReason::UnsupportedEditing || tReason == ClientCompletionReason::ResourceFailure)
+        {
+            m_tDirectory.Invalidate();
+            Wipe(m_sPendingReportHost);
+            Wipe(m_tPendingReportDirectory);
         }
-        ++revision;
+        ++m_nRevision;
     }
 
-    void EraseText(std::size_t first, std::size_t count) noexcept {
-        if (!count)
+    void EraseText(std::size_t nFirst, std::size_t nCount) noexcept
+    {
+        if (!nCount)
+        {
             return;
-        const auto previous_size = text.size();
-        std::move(text.begin() + first + count, text.end(), text.begin() + first);
-        // 缩短 string 不会擦除尾部容量，先覆盖已删除/移动后遗留的命令片段。
-        volatile char32_t* tail = text.data() + previous_size - count;
-        for (std::size_t i = 0; i < count; ++i)
-            tail[i] = 0;
-        text.resize(previous_size - count);
-    }
-
-    void Begin(Prompt candidate,
-               std::size_t new_row,
-               std::span<const TerminalLine> screen,
-               std::optional<std::string_view> submitted_command = {}) {
-        if (identity.empty())
-            identity = std::move(candidate.identity);
-        if (!pending_report_directory.empty()) {
-            if (pending_report_host.empty() || MatchesReportHost(identity, pending_report_host))
-                (void)directory.ObserveReportedDirectory(pending_report_directory);
-            Wipe(pending_report_host);
-            Wipe(pending_report_directory);
         }
-        auto path = ToUtf8(candidate.directory);
-        directory.ObservePrompt(path, submitted_command);
-        Wipe(path);
-        Wipe(candidate.directory);
-        Wipe(prompt);
-        prompt = std::move(candidate.text);
-        Wipe(text);
-        row = new_row;
-        preceding_line = row ? LineFingerprint(screen[row - 1]) : 0;
-        cursor = 0;
-        state = State::Editing;
-        confirmed = true;
-        wait_for_blank_transition = false;
-        boundary_seen = false;
-        submitted_echo = false;
-        ++revision;
+        const auto tPreviousSize = m_tText.size();
+        std::move(m_tText.begin() + nFirst + nCount, m_tText.end(), m_tText.begin() + nFirst);
+        // 缩短 string 不会擦除尾部容量，先覆盖已删除/移动后遗留的命令片段。
+        volatile char32_t *pTail = m_tText.data() + tPreviousSize - nCount;
+        for (std::size_t nI = 0; nI < nCount; ++nI)
+        {
+            pTail[nI] = 0;
+        }
+        m_tText.resize(tPreviousSize - nCount);
     }
 
-    std::u32string FullText() const {
-        std::u32string full;
-        full.reserve(prompt.size() + text.size());
-        full += prompt;
-        full += text;
-        return full;
+    void Begin(TPrompt tCandidate,
+               std::size_t nNewRow,
+               std::span<const TerminalLine> arScreen,
+               std::optional<std::string_view> sSubmittedCommand = {})
+    {
+        if (m_tIdentity.empty())
+        {
+            m_tIdentity = std::move(tCandidate.m_tIdentity);
+        }
+        if (!m_tPendingReportDirectory.empty())
+        {
+            if (m_sPendingReportHost.empty() || MatchesReportHost(m_tIdentity, m_sPendingReportHost))
+            {
+                (void)m_tDirectory.ObserveReportedDirectory(m_tPendingReportDirectory);
+            }
+            Wipe(m_sPendingReportHost);
+            Wipe(m_tPendingReportDirectory);
+        }
+        auto tPath = ToUtf8(tCandidate.m_tDirectory);
+        m_tDirectory.ObservePrompt(tPath, sSubmittedCommand);
+        Wipe(tPath);
+        Wipe(tCandidate.m_tDirectory);
+        Wipe(m_tPrompt);
+        m_tPrompt = std::move(tCandidate.m_tText);
+        Wipe(m_tText);
+        m_nRow = nNewRow;
+        m_nPrecedingLine = m_nRow ? LineFingerprint(arScreen[m_nRow - 1]) : 0;
+        m_nCursor = 0;
+        m_tState = State::Editing;
+        m_bConfirmed = true;
+        m_bWaitForBlankTransition = false;
+        m_bBoundarySeen = false;
+        m_bSubmittedEcho = false;
+        ++m_nRevision;
+    }
+
+    std::u32string FullText() const
+    {
+        std::u32string tFull;
+        tFull.reserve(m_tPrompt.size() + m_tText.size());
+        tFull += m_tPrompt;
+        tFull += m_tText;
+        return tFull;
     }
 };
 
-ClientCommandTracker::ClientCommandTracker() : impl_(std::make_unique<Impl>()) {}
+ClientCommandTracker::ClientCommandTracker() : m_pImpl(std::make_unique<Impl>())
+{
+}
 ClientCommandTracker::~ClientCommandTracker() = default;
-ClientCommandTracker::ClientCommandTracker(ClientCommandTracker&&) noexcept = default;
-ClientCommandTracker& ClientCommandTracker::operator=(ClientCommandTracker&&) noexcept = default;
+ClientCommandTracker::ClientCommandTracker(ClientCommandTracker &&) noexcept = default;
+ClientCommandTracker &ClientCommandTracker::operator=(ClientCommandTracker &&) noexcept = default;
 
-void ClientCommandTracker::OnInput(ClientCommandInputKind kind, std::wstring_view input) {
-    auto& current = *impl_;
-    if (kind == ClientCommandInputKind::Unsupported) {
-        current.Suspend(ClientCompletionReason::UnsupportedEditing);
+void ClientCommandTracker::OnInput(ClientCommandInputKind tKind, std::wstring_view sInput)
+{
+    auto &tCurrent = *m_pImpl;
+    if (tKind == ClientCommandInputKind::Unsupported)
+    {
+        tCurrent.Suspend(ClientCompletionReason::UnsupportedEditing);
         return;
     }
-    ++current.revision;
+    ++tCurrent.m_nRevision;
     // This deliberately does not buffer keystrokes sent to running programs,
     // password/OTP prompts, continuation prompts, or an unknown shell state.
-    if (current.state != Impl::State::Editing || current.identity_changed)
-        return;
-    if (kind == ClientCommandInputKind::Submit) {
-        try {
-            current.submitted_directory = current.directory.snapshot();
-        } catch (...) {
-            // 回车已经成功入队，目录快照分配失败不能让旧输入重新变得可补全。
-            current.Suspend(ClientCompletionReason::ResourceFailure);
-            throw;
-        }
-        current.directory.NotifySubmission();
-        current.submitted_echo = current.confirmed;
-        current.state = Impl::State::Submitted;
-        current.boundary_seen = false;
-        current.SetConfirmed(false);
+    if (tCurrent.m_tState != Impl::State::Editing || tCurrent.m_bIdentityChanged)
+    {
         return;
     }
-    current.SetConfirmed(false);
-    switch (kind) {
-    case ClientCommandInputKind::Text: {
-        if (input.size() > kMaximumCommandBytes) {
-            current.Suspend(ClientCompletionReason::InputTooLarge);
+    if (tKind == ClientCommandInputKind::Submit)
+    {
+        try
+        {
+            tCurrent.m_tSubmittedDirectory = tCurrent.m_tDirectory.snapshot();
+        }
+        catch (...)
+        {
+            // 回车已经成功入队，目录快照分配失败不能让旧输入重新变得可补全。
+            tCurrent.Suspend(ClientCompletionReason::ResourceFailure);
+            throw;
+        }
+        tCurrent.m_tDirectory.NotifySubmission();
+        tCurrent.m_bSubmittedEcho = tCurrent.m_bConfirmed;
+        tCurrent.m_tState = Impl::State::Submitted;
+        tCurrent.m_bBoundarySeen = false;
+        tCurrent.SetConfirmed(false);
+        return;
+    }
+    tCurrent.SetConfirmed(false);
+    switch (tKind)
+    {
+    case ClientCommandInputKind::Text:
+    {
+        if (sInput.size() > kMaximumCommandBytes)
+        {
+            tCurrent.Suspend(ClientCompletionReason::InputTooLarge);
             return;
         }
-        try {
-            auto decoded = DecodeInput(input);
-            if (!decoded) {
-                current.Suspend(ClientCompletionReason::InvalidText);
+        try
+        {
+            auto tDecoded = DecodeInput(sInput);
+            if (!tDecoded)
+            {
+                tCurrent.Suspend(ClientCompletionReason::InvalidText);
                 return;
             }
-            U32WipeGuard wipe{*decoded};
-            if (Utf8Bytes(*decoded) + Utf8Bytes(current.text) > kMaximumCommandBytes) {
-                current.Suspend(ClientCompletionReason::InputTooLarge);
+            TU32WipeGuard tWipe{*tDecoded};
+            if (Utf8Bytes(*tDecoded) + Utf8Bytes(tCurrent.m_tText) > kMaximumCommandBytes)
+            {
+                tCurrent.Suspend(ClientCompletionReason::InputTooLarge);
                 return;
             }
-            const auto required = current.text.size() + decoded->size();
-            if (required > current.text.capacity()) {
+            const auto tRequired = tCurrent.m_tText.size() + tDecoded->size();
+            if (tRequired > tCurrent.m_tText.capacity())
+            {
                 // std::string's implicit reallocation would free the old plaintext
                 // prediction without wiping it. Build first, then erase and swap.
-                std::u32string replacement;
-                U32WipeGuard replacement_wipe{replacement};
-                replacement.reserve((std::min)(kMaximumCommandBytes,
-                                               (std::max)(required, current.text.capacity() * 2)));
-                replacement.append(current.text, 0, current.cursor);
-                replacement += *decoded;
-                replacement.append(current.text, current.cursor, std::u32string::npos);
-                Wipe(current.text);
-                current.text.swap(replacement);
-            } else {
-                current.text.insert(current.cursor, *decoded);
+                std::u32string tReplacement;
+                TU32WipeGuard tReplacementWipe{tReplacement};
+                tReplacement.reserve(
+                    (std::min)(kMaximumCommandBytes, (std::max)(tRequired, tCurrent.m_tText.capacity() * 2)));
+                tReplacement.append(tCurrent.m_tText, 0, tCurrent.m_nCursor);
+                tReplacement += *tDecoded;
+                tReplacement.append(tCurrent.m_tText, tCurrent.m_nCursor, std::u32string::npos);
+                Wipe(tCurrent.m_tText);
+                tCurrent.m_tText.swap(tReplacement);
             }
-            current.cursor += decoded->size();
-        } catch (...) {
+            else
+            {
+                tCurrent.m_tText.insert(tCurrent.m_nCursor, *tDecoded);
+            }
+            tCurrent.m_nCursor += tDecoded->size();
+        }
+        catch (...)
+        {
             // OnInput describes bytes already accepted by the transport FIFO.
             // A failed prediction must never re-confirm the old, shorter line.
-            current.Suspend(ClientCompletionReason::ResourceFailure);
+            tCurrent.Suspend(ClientCompletionReason::ResourceFailure);
             throw;
         }
         break;
     }
     case ClientCommandInputKind::Backspace:
-        if (current.cursor)
-            current.EraseText(--current.cursor, 1);
+        if (tCurrent.m_nCursor)
+        {
+            tCurrent.EraseText(--tCurrent.m_nCursor, 1);
+        }
         break;
     case ClientCommandInputKind::Delete:
-        if (current.cursor < current.text.size())
-            current.EraseText(current.cursor, 1);
+        if (tCurrent.m_nCursor < tCurrent.m_tText.size())
+        {
+            tCurrent.EraseText(tCurrent.m_nCursor, 1);
+        }
         break;
     case ClientCommandInputKind::Left:
-        if (current.cursor)
-            --current.cursor;
+        if (tCurrent.m_nCursor)
+        {
+            --tCurrent.m_nCursor;
+        }
         break;
     case ClientCommandInputKind::Right:
-        if (current.cursor < current.text.size())
-            ++current.cursor;
+        if (tCurrent.m_nCursor < tCurrent.m_tText.size())
+        {
+            ++tCurrent.m_nCursor;
+        }
         break;
     case ClientCommandInputKind::Home:
-        current.cursor = 0;
+        tCurrent.m_nCursor = 0;
         break;
     case ClientCommandInputKind::End:
-        current.cursor = current.text.size();
+        tCurrent.m_nCursor = tCurrent.m_tText.size();
         break;
     case ClientCommandInputKind::KillToStart:
-        current.EraseText(0, current.cursor);
-        current.cursor = 0;
+        tCurrent.EraseText(0, tCurrent.m_nCursor);
+        tCurrent.m_nCursor = 0;
         break;
-    case ClientCommandInputKind::BackwardKillWord: {
-        const auto end = current.cursor;
+    case ClientCommandInputKind::BackwardKillWord:
+    {
+        const auto tEnd = tCurrent.m_nCursor;
         // Readline 的 unix-word-rubout 按空白分词，不解析引号、斜杠或 Shell 参数。
         // 本观察器只预测普通空格分隔；不同 locale/keymap 的行为仍须通过实际回显核对。
-        while (current.cursor && current.text[current.cursor - 1] == U' ')
-            --current.cursor;
-        while (current.cursor && current.text[current.cursor - 1] != U' ')
-            --current.cursor;
-        current.EraseText(current.cursor, end - current.cursor);
+        while (tCurrent.m_nCursor && tCurrent.m_tText[tCurrent.m_nCursor - 1] == U' ')
+        {
+            --tCurrent.m_nCursor;
+        }
+        while (tCurrent.m_nCursor && tCurrent.m_tText[tCurrent.m_nCursor - 1] != U' ')
+        {
+            --tCurrent.m_nCursor;
+        }
+        tCurrent.EraseText(tCurrent.m_nCursor, tEnd - tCurrent.m_nCursor);
         break;
     }
     default:
-        current.Suspend(ClientCompletionReason::UnsupportedEditing);
+        tCurrent.Suspend(ClientCompletionReason::UnsupportedEditing);
         break;
     }
 }
 
-void ClientCommandTracker::Observe(std::span<const TerminalLine> screen,
-                                   CursorPosition cursor,
-                                   bool alternate_screen,
-                                   bool mouse_tracking) try {
-    auto& current = *impl_;
-    if (alternate_screen || mouse_tracking || cursor.row >= screen.size() ||
-        cursor.column >= screen[cursor.row].cells.size()) {
-        current.Suspend(alternate_screen ? ClientCompletionReason::AlternateScreen
-                        : mouse_tracking ? ClientCompletionReason::MouseTracking
-                                         : ClientCompletionReason::OutputChanged);
-        current.boundary_seen = true;
+void ClientCommandTracker::Observe(std::span<const TerminalLine> arScreen,
+                                   CursorPosition tCursor,
+                                   bool bAlternateScreen,
+                                   bool bMouseTracking)
+try
+{
+    auto &tCurrent = *m_pImpl;
+    if (bAlternateScreen || bMouseTracking || tCursor.row >= arScreen.size() ||
+        tCursor.column >= arScreen[tCursor.row].cells.size())
+    {
+        tCurrent.Suspend(bAlternateScreen ? ClientCompletionReason::AlternateScreen
+                         : bMouseTracking ? ClientCompletionReason::MouseTracking
+                                          : ClientCompletionReason::OutputChanged);
+        tCurrent.m_bBoundarySeen = true;
         return;
     }
-    const auto& line = screen[cursor.row];
-    if (line.wrapped || line.continuation) {
-        current.Suspend(ClientCompletionReason::WrappedLine);
-        current.boundary_seen = true;
+    const auto &tLine = arScreen[tCursor.row];
+    if (tLine.wrapped || tLine.continuation)
+    {
+        tCurrent.Suspend(ClientCompletionReason::WrappedLine);
+        tCurrent.m_bBoundarySeen = true;
         return;
     }
-    auto prompt = ParsePrompt(line);
-    if (!prompt && IsSensitivePrompt(line)) {
-        current.Suspend(ClientCompletionReason::SensitivePrompt);
-        current.boundary_seen = true;
+    auto tPrompt = ParsePrompt(tLine);
+    if (!tPrompt && IsSensitivePrompt(tLine))
+    {
+        tCurrent.Suspend(ClientCompletionReason::SensitivePrompt);
+        tCurrent.m_bBoundarySeen = true;
         return;
     }
-    if (prompt && !current.identity.empty() && prompt->identity != current.identity) {
-        current.Suspend(ClientCompletionReason::IdentityChanged);
-        current.identity_changed = true;
+    if (tPrompt && !tCurrent.m_tIdentity.empty() && tPrompt->m_tIdentity != tCurrent.m_tIdentity)
+    {
+        tCurrent.Suspend(ClientCompletionReason::IdentityChanged);
+        tCurrent.m_bIdentityChanged = true;
         return;
     }
-    const bool blank_prompt = prompt && cursor.visible && cursor.column == Columns(prompt->text) &&
-                              Matches(line, prompt->text);
+    const bool bBlankPrompt =
+        tPrompt && tCursor.visible && tCursor.column == Columns(tPrompt->m_tText) && Matches(tLine, tPrompt->m_tText);
 
-    if (current.identity_changed) {
+    if (tCurrent.m_bIdentityChanged)
+    {
         // 只在原用户/主机的空提示符重新出现时恢复；设置/编码变化不能接纳新身份。
-        if (blank_prompt && prompt->identity == current.identity) {
-            current.identity_changed = false;
-            current.Begin(std::move(*prompt), cursor.row, screen);
+        if (bBlankPrompt && tPrompt->m_tIdentity == tCurrent.m_tIdentity)
+        {
+            tCurrent.m_bIdentityChanged = false;
+            tCurrent.Begin(std::move(*tPrompt), tCursor.row, arScreen);
         }
         return;
     }
 
-    if (current.state == Impl::State::Submitted) {
-        if (auto visible = ReadLine(line)) {
-            const bool continuation =
-                visible->starts_with(U"> ") || visible->starts_with(U"quote> ") ||
-                visible->starts_with(U"dquote> ") || visible->starts_with(U"heredoc> ");
-            Wipe(*visible);
-            if (continuation) {
-                current.Suspend(ClientCompletionReason::UnsupportedEditing);
-                current.boundary_seen = true;
+    if (tCurrent.m_tState == Impl::State::Submitted)
+    {
+        if (auto tVisible = ReadLine(tLine))
+        {
+            const bool bContinuation = tVisible->starts_with(U"> ") || tVisible->starts_with(U"quote> ") ||
+                                       tVisible->starts_with(U"dquote> ") || tVisible->starts_with(U"heredoc> ");
+            Wipe(*tVisible);
+            if (bContinuation)
+            {
+                tCurrent.Suspend(ClientCompletionReason::UnsupportedEditing);
+                tCurrent.m_bBoundarySeen = true;
                 return;
             }
         }
-        auto full = current.FullText();
+        auto tFull = tCurrent.FullText();
         // A bottom-row LF shifts the submitted physical line up by one. Do not
         // search arbitrary scrollback for an older identical command as evidence.
-        if ((current.row < screen.size() && Matches(screen[current.row], full)) ||
-            (current.row && current.row + 1 == screen.size() &&
-             LineFingerprint(screen[current.row - 1]) != current.preceding_line &&
-             Matches(screen[current.row - 1], full)))
-            current.submitted_echo = true;
-        Wipe(full);
-        if (!blank_prompt || cursor.row != current.row || prompt->text != current.prompt ||
-            (current.submitted_echo && !current.text.empty()))
-            current.boundary_seen = true;
-        if (blank_prompt && current.boundary_seen) {
-            if (current.submitted_echo && !current.text.empty()) {
-                constexpr std::size_t kMaximumPendingRecords = 8;
-                if (current.records.size() == kMaximumPendingRecords) {
-                    Wipe(current.records.front().command);
-                    current.records.pop_front();
+        if ((tCurrent.m_nRow < arScreen.size() && Matches(arScreen[tCurrent.m_nRow], tFull)) ||
+            (tCurrent.m_nRow && tCurrent.m_nRow + 1 == arScreen.size() &&
+             LineFingerprint(arScreen[tCurrent.m_nRow - 1]) != tCurrent.m_nPrecedingLine &&
+             Matches(arScreen[tCurrent.m_nRow - 1], tFull)))
+        {
+            tCurrent.m_bSubmittedEcho = true;
+        }
+        Wipe(tFull);
+        if (!bBlankPrompt || tCursor.row != tCurrent.m_nRow || tPrompt->m_tText != tCurrent.m_tPrompt ||
+            (tCurrent.m_bSubmittedEcho && !tCurrent.m_tText.empty()))
+        {
+            tCurrent.m_bBoundarySeen = true;
+        }
+        if (bBlankPrompt && tCurrent.m_bBoundarySeen)
+        {
+            if (tCurrent.m_bSubmittedEcho && !tCurrent.m_tText.empty())
+            {
+                constexpr std::size_t nKMaximumPendingRecords = 8;
+                if (tCurrent.m_arRecords.size() == nKMaximumPendingRecords)
+                {
+                    Wipe(tCurrent.m_arRecords.front().command);
+                    tCurrent.m_arRecords.pop_front();
                 }
-                current.records.push_back(
-                    SubmittedClientCommand{ToUtf8(current.text), current.submitted_directory});
-                current.Begin(
-                    std::move(*prompt), cursor.row, screen, current.records.back().command);
-            } else {
-                if (!current.text.empty())
-                    current.directory.Invalidate();
-                current.Begin(std::move(*prompt), cursor.row, screen);
+                tCurrent.m_arRecords.push_back(
+                    SubmittedClientCommand{ToUtf8(tCurrent.m_tText), tCurrent.m_tSubmittedDirectory});
+                tCurrent.Begin(std::move(*tPrompt), tCursor.row, arScreen, tCurrent.m_arRecords.back().command);
             }
-            Wipe(current.submitted_directory.path);
+            else
+            {
+                if (!tCurrent.m_tText.empty())
+                {
+                    tCurrent.m_tDirectory.Invalidate();
+                }
+                tCurrent.Begin(std::move(*tPrompt), tCursor.row, arScreen);
+            }
+            Wipe(tCurrent.m_tSubmittedDirectory.path);
         }
         return;
     }
-    if (current.state == Impl::State::Unknown || current.state == Impl::State::Suspended) {
-        if (!blank_prompt) {
-            current.boundary_seen = true;
+    if (tCurrent.m_tState == Impl::State::Unknown || tCurrent.m_tState == Impl::State::Suspended)
+    {
+        if (!bBlankPrompt)
+        {
+            tCurrent.m_bBoundarySeen = true;
             return;
         }
         // A fragmented CR/erase/redraw of the SAME input row is not a new shell
         // prompt. At the bottom, a real LF can keep the cursor row unchanged;
         // require its changed predecessor instead of accepting a mere repaint.
-        if (current.wait_for_blank_transition && current.row == cursor.row &&
-            current.prompt == prompt->text &&
-            (current.row == 0 ||
-             LineFingerprint(screen[current.row - 1]) == current.preceding_line))
+        if (tCurrent.m_bWaitForBlankTransition && tCurrent.m_nRow == tCursor.row &&
+            tCurrent.m_tPrompt == tPrompt->m_tText &&
+            (tCurrent.m_nRow == 0 || LineFingerprint(arScreen[tCurrent.m_nRow - 1]) == tCurrent.m_nPrecedingLine))
+        {
             return;
-        current.Begin(std::move(*prompt), cursor.row, screen);
+        }
+        tCurrent.Begin(std::move(*tPrompt), tCursor.row, arScreen);
         return;
     }
-    if (cursor.row != current.row) {
-        current.Suspend(ClientCompletionReason::OutputChanged);
-        current.boundary_seen = true;
-        if (blank_prompt)
-            current.Begin(std::move(*prompt), cursor.row, screen);
+    if (tCursor.row != tCurrent.m_nRow)
+    {
+        tCurrent.Suspend(ClientCompletionReason::OutputChanged);
+        tCurrent.m_bBoundarySeen = true;
+        if (bBlankPrompt)
+        {
+            tCurrent.Begin(std::move(*tPrompt), tCursor.row, arScreen);
+        }
         return;
     }
-    auto full = current.FullText();
-    current.preceding_line = current.row ? LineFingerprint(screen[current.row - 1]) : 0;
-    const auto expected_column =
-        Columns(current.prompt) +
-        Columns(std::u32string_view(current.text).substr(0, current.cursor));
-    current.SetConfirmed(cursor.visible && cursor.column == expected_column && Matches(line, full));
-    Wipe(full);
-} catch (...) {
+    auto tFull = tCurrent.FullText();
+    tCurrent.m_nPrecedingLine = tCurrent.m_nRow ? LineFingerprint(arScreen[tCurrent.m_nRow - 1]) : 0;
+    const auto tExpectedColumn =
+        Columns(tCurrent.m_tPrompt) + Columns(std::u32string_view(tCurrent.m_tText).substr(0, tCurrent.m_nCursor));
+    tCurrent.SetConfirmed(tCursor.visible && tCursor.column == tExpectedColumn && Matches(tLine, tFull));
+    Wipe(tFull);
+}
+catch (...)
+{
     // An unvalidated new screen must not leave an old prediction queryable.
-    impl_->Suspend(ClientCompletionReason::ResourceFailure);
+    m_pImpl->Suspend(ClientCompletionReason::ResourceFailure);
     throw;
 }
 
-bool ClientCommandTracker::queryable() const noexcept {
-    const auto& current = *impl_;
-    return current.state == Impl::State::Editing && current.confirmed &&
-           !current.identity_changed && !current.text.empty() &&
-           current.cursor == current.text.size();
+bool ClientCommandTracker::queryable() const noexcept
+{
+    const auto &tCurrent = *m_pImpl;
+    return tCurrent.m_tState == Impl::State::Editing && tCurrent.m_bConfirmed && !tCurrent.m_bIdentityChanged &&
+           !tCurrent.m_tText.empty() && tCurrent.m_nCursor == tCurrent.m_tText.size();
 }
 
-std::optional<std::wstring> ClientCommandTracker::QueryPrefix() const {
+std::optional<std::wstring> ClientCommandTracker::QueryPrefix() const
+{
     if (!queryable())
+    {
         return {};
-    return ToWide(impl_->text);
+    }
+    return ToWide(m_pImpl->m_tText);
 }
 
-std::uint64_t ClientCommandTracker::revision() const noexcept {
-    return impl_->revision;
+std::uint64_t ClientCommandTracker::revision() const noexcept
+{
+    return m_pImpl->m_nRevision;
 }
 
-ClientCompletionReason ClientCommandTracker::reason() const noexcept {
-    const auto& current = *impl_;
-    if (current.identity_changed)
+ClientCompletionReason ClientCommandTracker::reason() const noexcept
+{
+    const auto &tCurrent = *m_pImpl;
+    if (tCurrent.m_bIdentityChanged)
+    {
         return ClientCompletionReason::IdentityChanged;
-    switch (current.state) {
+    }
+    switch (tCurrent.m_tState)
+    {
     case Impl::State::Unknown:
         return ClientCompletionReason::UnknownPrompt;
     case Impl::State::Submitted:
         return ClientCompletionReason::Submitted;
     case Impl::State::Suspended:
-        return current.suspended_reason;
+        return tCurrent.m_tSuspendedReason;
     case Impl::State::Editing:
-        if (!current.confirmed)
+        if (!tCurrent.m_bConfirmed)
+        {
             return ClientCompletionReason::WaitingForEcho;
-        if (current.text.empty())
+        }
+        if (tCurrent.m_tText.empty())
+        {
             return ClientCompletionReason::EmptyLine;
-        if (current.cursor != current.text.size())
+        }
+        if (tCurrent.m_nCursor != tCurrent.m_tText.size())
+        {
             return ClientCompletionReason::CursorNotAtEnd;
+        }
         return ClientCompletionReason::Ready;
     }
     return ClientCompletionReason::Suspended;
 }
 
-std::string_view ClientCompletionReasonName(ClientCompletionReason reason) noexcept {
-    switch (reason) {
+std::string_view ClientCompletionReasonName(ClientCompletionReason tReason) noexcept
+{
+    switch (tReason)
+    {
     case ClientCompletionReason::Ready:
         return "ready";
     case ClientCompletionReason::EmptyLine:
@@ -789,111 +1036,137 @@ std::string_view ClientCompletionReasonName(ClientCompletionReason reason) noexc
     return "unknown";
 }
 
-std::optional<std::string> ClientCommandTracker::TakeSubmittedLine() {
-    auto submitted = TakeSubmittedCommand();
-    if (!submitted)
+std::optional<std::string> ClientCommandTracker::TakeSubmittedLine()
+{
+    auto tSubmitted = TakeSubmittedCommand();
+    if (!tSubmitted)
+    {
         return {};
-    return submitted->command;
+    }
+    return tSubmitted->command;
 }
 
-std::optional<SubmittedClientCommand> ClientCommandTracker::TakeSubmittedCommand() {
-    if (impl_->records.empty())
+std::optional<SubmittedClientCommand> ClientCommandTracker::TakeSubmittedCommand()
+{
+    if (m_pImpl->m_arRecords.empty())
+    {
         return {};
+    }
     // Moving an SSO string leaves plaintext in its zero-length deque slot.
     // Copy first (with the strong exception guarantee), then wipe the source.
-    auto result = impl_->records.front();
-    Wipe(impl_->records.front().command);
-    Wipe(impl_->records.front().directory.path);
-    impl_->records.pop_front();
-    return result;
+    auto tResult = m_pImpl->m_arRecords.front();
+    Wipe(m_pImpl->m_arRecords.front().command);
+    Wipe(m_pImpl->m_arRecords.front().directory.path);
+    m_pImpl->m_arRecords.pop_front();
+    return tResult;
 }
 
-const WorkingDirectorySnapshot& ClientCommandTracker::working_directory() const noexcept {
-    return impl_->directory.snapshot();
+const WorkingDirectorySnapshot &ClientCommandTracker::working_directory() const noexcept
+{
+    return m_pImpl->m_tDirectory.snapshot();
 }
 
-void ClientCommandTracker::SetVerifiedHomeDirectory(std::string_view home) {
-    if (!impl_->identity_changed)
-        impl_->directory.SetVerifiedHomeDirectory(home);
+void ClientCommandTracker::SetVerifiedHomeDirectory(std::string_view sHome)
+{
+    if (!m_pImpl->m_bIdentityChanged)
+    {
+        m_pImpl->m_tDirectory.SetVerifiedHomeDirectory(sHome);
+    }
 }
 
-bool ClientCommandTracker::ObserveWorkingDirectoryReport(std::string_view host,
-                                                         std::string_view path) {
-    auto& current = *impl_;
-    if (current.identity_changed || (!host.empty() && !ValidReportHost(host)) ||
+bool ClientCommandTracker::ObserveWorkingDirectoryReport(std::string_view host, std::string_view path)
+{
+    auto &tCurrent = *m_pImpl;
+    if (tCurrent.m_bIdentityChanged || (!host.empty() && !ValidReportHost(host)) ||
         !IsValidReportedWorkingDirectory(path))
+    {
         return false;
+    }
     // 无hostname的OSC633/1337只能依附已确认身份；输出中途收到时等下一次空prompt，
     // 不能利用报告建立新身份、恢复sudo后的home资格或解除身份切换锁。
-    if (host.empty()) {
-        if (current.identity.empty())
+    if (host.empty())
+    {
+        if (tCurrent.m_tIdentity.empty())
+        {
             return false;
-        if (current.state == Impl::State::Editing &&
-            (!current.confirmed || !current.text.empty())) {
+        }
+        if (tCurrent.m_tState == Impl::State::Editing && (!tCurrent.m_bConfirmed || !tCurrent.m_tText.empty()))
+        {
             // 输入期的上报描述提交前的目录，不得在命令结束后重放，否则迟到的
             // “/work”会覆盖随后cd sub推演出的“/work/sub”。矛盾时只撤销旧目录，
             // 保留普通输入/回显跟踪；等待执行后的报告或新prompt重新建立目录。
-            auto normalized = path;
-            while (normalized.size() > 1 && normalized.back() == '/')
-                normalized.remove_suffix(1);
-            if (current.directory.snapshot().path != normalized)
-                current.directory.Invalidate();
-            Wipe(current.pending_report_host);
-            Wipe(current.pending_report_directory);
-            ++current.revision;
+            auto tNormalized = path;
+            while (tNormalized.size() > 1 && tNormalized.back() == '/')
+            {
+                tNormalized.remove_suffix(1);
+            }
+            if (tCurrent.m_tDirectory.snapshot().path != tNormalized)
+            {
+                tCurrent.m_tDirectory.Invalidate();
+            }
+            Wipe(tCurrent.m_sPendingReportHost);
+            Wipe(tCurrent.m_tPendingReportDirectory);
+            ++tCurrent.m_nRevision;
             return true;
         }
-        if (current.state != Impl::State::Editing || !current.confirmed || !current.text.empty()) {
-            std::string next(path);
-            Wipe(current.pending_report_host);
-            Wipe(current.pending_report_directory);
-            current.pending_report_directory.swap(next);
-            ++current.revision;
+        if (tCurrent.m_tState != Impl::State::Editing || !tCurrent.m_bConfirmed || !tCurrent.m_tText.empty())
+        {
+            std::string sNext(path);
+            Wipe(tCurrent.m_sPendingReportHost);
+            Wipe(tCurrent.m_tPendingReportDirectory);
+            tCurrent.m_tPendingReportDirectory.swap(sNext);
+            ++tCurrent.m_nRevision;
             return true;
         }
     }
-    if (current.identity.empty()) {
+    if (tCurrent.m_tIdentity.empty())
+    {
         std::string new_host(host), new_directory(path);
-        Wipe(current.pending_report_host);
-        Wipe(current.pending_report_directory);
-        current.pending_report_host.swap(new_host);
-        current.pending_report_directory.swap(new_directory);
-        ++current.revision;
+        Wipe(tCurrent.m_sPendingReportHost);
+        Wipe(tCurrent.m_tPendingReportDirectory);
+        tCurrent.m_sPendingReportHost.swap(new_host);
+        tCurrent.m_tPendingReportDirectory.swap(new_directory);
+        ++tCurrent.m_nRevision;
         return true;
     }
-    if ((!host.empty() && !MatchesReportHost(current.identity, host)) ||
-        !current.directory.ObserveReportedDirectory(path))
+    if ((!host.empty() && !MatchesReportHost(tCurrent.m_tIdentity, host)) ||
+        !tCurrent.m_tDirectory.ObserveReportedDirectory(path))
+    {
         return false;
+    }
     // 新的即时报告已经生效，不能让更早暂存的报告在下一prompt反向覆盖它。
-    Wipe(current.pending_report_host);
-    Wipe(current.pending_report_directory);
-    ++current.revision;
+    Wipe(tCurrent.m_sPendingReportHost);
+    Wipe(tCurrent.m_tPendingReportDirectory);
+    ++tCurrent.m_nRevision;
     return true;
 }
 
-void ClientCommandTracker::InvalidateWorkingDirectory() noexcept {
-    impl_->directory.ClearDirectoryContext();
-    Wipe(impl_->submitted_directory.path);
-    Wipe(impl_->pending_report_host);
-    Wipe(impl_->pending_report_directory);
+void ClientCommandTracker::InvalidateWorkingDirectory() noexcept
+{
+    m_pImpl->m_tDirectory.ClearDirectoryContext();
+    Wipe(m_pImpl->m_tSubmittedDirectory.path);
+    Wipe(m_pImpl->m_sPendingReportHost);
+    Wipe(m_pImpl->m_tPendingReportDirectory);
 }
 
-void ClientCommandTracker::Suspend(ClientCompletionReason reason) noexcept {
-    impl_->Suspend(reason);
+void ClientCommandTracker::Suspend(ClientCompletionReason tReason) noexcept
+{
+    m_pImpl->Suspend(tReason);
 }
 
-void ClientCommandTracker::Reset() noexcept {
-    impl_->Clear();
-    impl_->state = Impl::State::Unknown;
-    impl_->suspended_reason = ClientCompletionReason::UnknownPrompt;
-    impl_->cursor = 0;
-    impl_->row = 0;
-    impl_->confirmed = false;
-    impl_->identity_changed = false;
-    impl_->wait_for_blank_transition = false;
-    impl_->boundary_seen = false;
-    impl_->submitted_echo = false;
-    ++impl_->revision;
+void ClientCommandTracker::Reset() noexcept
+{
+    m_pImpl->Clear();
+    m_pImpl->m_tState = Impl::State::Unknown;
+    m_pImpl->m_tSuspendedReason = ClientCompletionReason::UnknownPrompt;
+    m_pImpl->m_nCursor = 0;
+    m_pImpl->m_nRow = 0;
+    m_pImpl->m_bConfirmed = false;
+    m_pImpl->m_bIdentityChanged = false;
+    m_pImpl->m_bWaitForBlankTransition = false;
+    m_pImpl->m_bBoundarySeen = false;
+    m_pImpl->m_bSubmittedEcho = false;
+    ++m_pImpl->m_nRevision;
 }
 
 } // namespace SLink::terminal

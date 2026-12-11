@@ -4,63 +4,75 @@
 #include <algorithm>
 #include <cctype>
 
-namespace SLink::app {
-namespace {
+namespace SLink::app
+{
+namespace
+{
 
-std::string Slashes(std::string_view value) {
-    std::string result(value);
-    std::replace(result.begin(), result.end(), '\\', '/');
-    return result;
+std::string Slashes(std::string_view sValue)
+{
+    std::string sResult(sValue);
+    std::replace(sResult.begin(), sResult.end(), '\\', '/');
+    return sResult;
 }
 
-std::string Join(std::string_view base, std::string_view child) {
-    std::string result = Slashes(base);
-    std::string suffix = Slashes(child);
-    while (!suffix.empty() && suffix.front() == '/') {
-        suffix.erase(suffix.begin());
+std::string Join(std::string_view sBase, std::string_view sChild)
+{
+    std::string sResult = Slashes(sBase);
+    std::string sSuffix = Slashes(sChild);
+    while (!sSuffix.empty() && sSuffix.front() == '/')
+    {
+        sSuffix.erase(sSuffix.begin());
     }
-    if (!result.empty() && result.back() != '/') {
-        result.push_back('/');
+    if (!sResult.empty() && sResult.back() != '/')
+    {
+        sResult.push_back('/');
     }
-    result += suffix;
-    return result;
+    sResult += sSuffix;
+    return sResult;
 }
 
-bool HasDrivePrefix(std::string_view path) noexcept {
-    if (!path.empty() && path.front() == '/') {
-        path.remove_prefix(1);
+bool HasDrivePrefix(std::string_view sPath) noexcept
+{
+    if (!sPath.empty() && sPath.front() == '/')
+    {
+        sPath.remove_prefix(1);
     }
-    return path.size() >= 2 && std::isalpha(static_cast<unsigned char>(path[0])) != 0 &&
-           path[1] == ':';
+    return sPath.size() >= 2 && std::isalpha(static_cast<unsigned char>(sPath[0])) != 0 && sPath[1] == ':';
 }
 
 } // namespace
 
-bool IsWindowsSftpPath(const std::string_view path) noexcept {
-    return HasDrivePrefix(path);
+bool IsWindowsSftpPath(const std::string_view sPath) noexcept
+{
+    return HasDrivePrefix(sPath);
 }
 
-std::string ResolveConfiguredInitialPath(const std::string_view home,
-                                         const std::string_view configured) {
-    std::string path = Slashes(configured);
-    if (path.empty() || path == "~") {
-        return Slashes(home);
+std::string ResolveConfiguredInitialPath(const std::string_view sHome, const std::string_view sConfigured)
+{
+    std::string sPath = Slashes(sConfigured);
+    if (sPath.empty() || sPath == "~")
+    {
+        return Slashes(sHome);
     }
-    if (path.starts_with("~/")) {
-        return Join(home, std::string_view(path).substr(2));
+    if (sPath.starts_with("~/"))
+    {
+        return Join(sHome, std::string_view(sPath).substr(2));
     }
-    if (path.front() == '/' || HasDrivePrefix(path)) {
-        return path;
+    if (sPath.front() == '/' || HasDrivePrefix(sPath))
+    {
+        return sPath;
     }
-    return Join(home, path);
+    return Join(sHome, sPath);
 }
 
-std::vector<std::string> WindowsDesktopCandidates(const std::string_view home) {
+std::vector<std::string> WindowsDesktopCandidates(const std::string_view sHome)
+{
     return {
-        Join(home, "Desktop"),
-        Join(home, "OneDrive/Desktop"),
-        Join(home, "\xE6\xA1\x8C\xE9\x9D\xA2"),
-        Join(home, "OneDrive/\xE6\xA1\x8C\xE9\x9D\xA2"),
+        Join(sHome, "Desktop"),
+        Join(sHome, "OneDrive/Desktop"),
+        Join(sHome, "\xE6\xA1\x8C\xE9\x9D\xA2"),
+        Join(sHome, "OneDrive/\xE6\xA1\x8C\xE9\x9D\xA2"),
     };
 }
 

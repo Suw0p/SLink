@@ -10,9 +10,11 @@
 #include <string>
 #include <string_view>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 
-enum class ClientCommandInputKind {
+enum class ClientCommandInputKind
+{
     Text,
     Backspace,
     Delete,
@@ -27,7 +29,8 @@ enum class ClientCommandInputKind {
 };
 
 // 仅描述本机观察状态，不携带前缀、路径或密码。诊断可记录固定标识，不记录输入正文。
-enum class ClientCompletionReason : std::uint8_t {
+enum class ClientCompletionReason : std::uint8_t
+{
     Ready,
     EmptyLine,
     WaitingForEcho,
@@ -55,16 +58,17 @@ enum class ClientCompletionReason : std::uint8_t {
 // 保守的纯客户端 Unix 命令行观察器，提示符/回显只是启发式判断，不是远端权威状态。
 // 仅在用户输入已成功入队后调用 OnInput，协议响应不参与命令跟踪。
 // Observe 直接核对终端屏幕，不另建 ANSI 解析器；预测必须等真实回显后才能补全。
-class ClientCommandTracker final {
+class ClientCommandTracker final
+{
 public:
     static constexpr std::size_t kMaximumCommandBytes = 8 * 1024;
 
     ClientCommandTracker();
     ~ClientCommandTracker();
-    ClientCommandTracker(const ClientCommandTracker&) = delete;
-    ClientCommandTracker& operator=(const ClientCommandTracker&) = delete;
-    ClientCommandTracker(ClientCommandTracker&&) noexcept;
-    ClientCommandTracker& operator=(ClientCommandTracker&&) noexcept;
+    ClientCommandTracker(const ClientCommandTracker &) = delete;
+    ClientCommandTracker &operator=(const ClientCommandTracker &) = delete;
+    ClientCommandTracker(ClientCommandTracker &&) noexcept;
+    ClientCommandTracker &operator=(ClientCommandTracker &&) noexcept;
 
     void OnInput(ClientCommandInputKind kind, std::wstring_view text = {});
     // Observe after decoded output is applied, including at LF boundaries when a
@@ -85,7 +89,7 @@ public:
     [[nodiscard]] std::optional<std::string> TakeSubmittedLine();
     // 命令与提交前目录一起交付，不能在新提示符出现后用执行后的目录回填。
     [[nodiscard]] std::optional<SubmittedClientCommand> TakeSubmittedCommand();
-    [[nodiscard]] const WorkingDirectorySnapshot& working_directory() const noexcept;
+    [[nodiscard]] const WorkingDirectorySnapshot &working_directory() const noexcept;
     void SetVerifiedHomeDirectory(std::string_view home);
     // 仅处理当前远端输出中已经存在的目录声明，不注入命令。OSC7未知身份先暂存；
     // 633/1337无host时要求已有身份；输入期矛盾报告撤销旧目录，不跨提交重放；
@@ -103,7 +107,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::terminal

@@ -10,26 +10,32 @@
 #include <new>
 #include <utility>
 
-namespace SLink::storage {
+namespace SLink::storage
+{
 
-void SecureZero(std::span<std::byte> bytes) noexcept {
-    if (!bytes.empty()) {
-        SecureZeroMemory(bytes.data(), bytes.size());
+void SecureZero(std::span<std::byte> arBytes) noexcept
+{
+    if (!arBytes.empty())
+    {
+        SecureZeroMemory(arBytes.data(), arBytes.size());
     }
 }
 
-SecureBuffer::SecureBuffer(std::size_t size) : size_(size) {
-    if (size == 0) {
+SecureBuffer::SecureBuffer(std::size_t nSize) : size_(nSize)
+{
+    if (nSize == 0)
+    {
         return;
     }
-    data_ = static_cast<std::byte*>(
-        VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    if (data_ == nullptr) {
+    data_ = static_cast<std::byte *>(VirtualAlloc(nullptr, nSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (data_ == nullptr)
+    {
         size_ = 0;
         throw std::bad_alloc();
     }
-    locked_ = VirtualLock(data_, size_) != FALSE;
-    if (!locked_) {
+    m_bLocked = VirtualLock(data_, size_) != FALSE;
+    if (!m_bLocked)
+    {
         SecureZeroMemory(data_, size_);
         VirtualFree(data_, 0, MEM_RELEASE);
         data_ = nullptr;
@@ -38,40 +44,49 @@ SecureBuffer::SecureBuffer(std::size_t size) : size_(size) {
     }
 }
 
-SecureBuffer::~SecureBuffer() {
+SecureBuffer::~SecureBuffer()
+{
     release();
 }
 
-SecureBuffer::SecureBuffer(SecureBuffer&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)),
-      locked_(std::exchange(other.locked_, false)) {}
+SecureBuffer::SecureBuffer(SecureBuffer &&tOther) noexcept
+    : data_(std::exchange(tOther.data_, nullptr)), size_(std::exchange(tOther.size_, 0)),
+      m_bLocked(std::exchange(tOther.m_bLocked, false))
+{
+}
 
-SecureBuffer& SecureBuffer::operator=(SecureBuffer&& other) noexcept {
-    if (this != &other) {
+SecureBuffer &SecureBuffer::operator=(SecureBuffer &&tOther) noexcept
+{
+    if (this != &tOther)
+    {
         release();
-        data_ = std::exchange(other.data_, nullptr);
-        size_ = std::exchange(other.size_, 0);
-        locked_ = std::exchange(other.locked_, false);
+        data_ = std::exchange(tOther.data_, nullptr);
+        size_ = std::exchange(tOther.size_, 0);
+        m_bLocked = std::exchange(tOther.m_bLocked, false);
     }
     return *this;
 }
 
-void SecureBuffer::clear() noexcept {
+void SecureBuffer::clear() noexcept
+{
     SecureZero(bytes());
 }
 
-void SecureBuffer::release() noexcept {
-    if (data_ == nullptr) {
+void SecureBuffer::release() noexcept
+{
+    if (data_ == nullptr)
+    {
         return;
     }
     clear();
-    if (locked_) {
+    if (m_bLocked)
+    {
         VirtualUnlock(data_, size_);
     }
     VirtualFree(data_, 0, MEM_RELEASE);
     data_ = nullptr;
     size_ = 0;
-    locked_ = false;
+    m_bLocked = false;
 }
 
 } // namespace SLink::storage

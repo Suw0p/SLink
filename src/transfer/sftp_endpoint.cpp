@@ -3,86 +3,104 @@
 
 #include <stdexcept>
 
-namespace SLink::transfer {
+namespace SLink::transfer
+{
 
-SftpEndpoint::SftpEndpoint(std::shared_ptr<ISftpAdapter> adapter) : adapter_(std::move(adapter)) {
-    if (!adapter_) {
+SftpEndpoint::SftpEndpoint(std::shared_ptr<ISftpAdapter> pAdapter) : m_pAdapter(std::move(pAdapter))
+{
+    if (!m_pAdapter)
+    {
         throw std::invalid_argument("SftpEndpoint requires an injected adapter");
     }
-    if (adapter_->server_id().empty()) {
+    if (m_pAdapter->server_id().empty())
+    {
         throw std::invalid_argument("SFTP adapter requires a server id");
     }
 }
 
-bool SftpEndpoint::accepts(const FileUri& uri) const noexcept {
-    return uri.is_sftp() && uri.authority() == adapter_->server_id();
+bool SftpEndpoint::accepts(const FileUri &tUri) const noexcept
+{
+    return tUri.is_sftp() && tUri.authority() == m_pAdapter->server_id();
 }
 
-bool SftpEndpoint::available() const noexcept {
-    return adapter_->connected();
+bool SftpEndpoint::available() const noexcept
+{
+    return m_pAdapter->connected();
 }
 
-void SftpEndpoint::require_available(const FileUri& uri) const {
-    if (!accepts(uri)) {
+void SftpEndpoint::require_available(const FileUri &tUri) const
+{
+    if (!accepts(tUri))
+    {
         throw std::invalid_argument("SftpEndpoint received a URI for another server");
     }
-    if (!available()) {
+    if (!available())
+    {
         throw std::runtime_error("SFTP session is not connected");
     }
 }
 
-std::vector<DirectoryEntry> SftpEndpoint::list(const FileUri& directory) {
-    require_available(directory);
-    auto result = adapter_->list(directory.path());
+std::vector<DirectoryEntry> SftpEndpoint::list(const FileUri &tDirectory)
+{
+    require_available(tDirectory);
+    auto tResult = m_pAdapter->list(tDirectory.path());
     // Adapters may leave URI construction to this endpoint.
-    for (auto& entry : result) {
-        ValidateFileName(entry.name);
-        entry.uri = directory.joined(entry.name);
+    for (auto &tEntry : tResult)
+    {
+        ValidateFileName(tEntry.name);
+        tEntry.uri = tDirectory.joined(tEntry.name);
     }
-    return result;
+    return tResult;
 }
 
-FileStat SftpEndpoint::stat(const FileUri& uri) {
-    require_available(uri);
-    return adapter_->stat(uri.path());
+FileStat SftpEndpoint::stat(const FileUri &tUri)
+{
+    require_available(tUri);
+    return m_pAdapter->stat(tUri.path());
 }
 
-bool SftpEndpoint::exists(const FileUri& uri) {
-    require_available(uri);
-    return adapter_->exists(uri.path());
+bool SftpEndpoint::exists(const FileUri &tUri)
+{
+    require_available(tUri);
+    return m_pAdapter->exists(tUri.path());
 }
 
-std::unique_ptr<IReadStream> SftpEndpoint::open_read(const FileUri& uri,
-                                                     const std::uint64_t offset) {
-    require_available(uri);
-    return adapter_->open_read(uri.path(), offset);
+std::unique_ptr<IReadStream> SftpEndpoint::open_read(const FileUri &tUri, const std::uint64_t nOffset)
+{
+    require_available(tUri);
+    return m_pAdapter->open_read(tUri.path(), nOffset);
 }
 
 std::unique_ptr<IWriteStream>
-SftpEndpoint::open_write(const FileUri& uri, const std::uint64_t offset, const bool truncate) {
-    require_available(uri);
-    return adapter_->open_write(uri.path(), offset, truncate);
+SftpEndpoint::open_write(const FileUri &tUri, const std::uint64_t nOffset, const bool bTruncate)
+{
+    require_available(tUri);
+    return m_pAdapter->open_write(tUri.path(), nOffset, bTruncate);
 }
 
-void SftpEndpoint::rename(const FileUri& from, const FileUri& to, const bool replace) {
-    require_available(from);
-    require_available(to);
-    adapter_->rename(from.path(), to.path(), replace);
+void SftpEndpoint::rename(const FileUri &tFrom, const FileUri &tTo, const bool bReplace)
+{
+    require_available(tFrom);
+    require_available(tTo);
+    m_pAdapter->rename(tFrom.path(), tTo.path(), bReplace);
 }
 
-void SftpEndpoint::remove(const FileUri& uri, const bool recursive) {
-    require_available(uri);
-    adapter_->remove(uri.path(), recursive);
+void SftpEndpoint::remove(const FileUri &tUri, const bool bRecursive)
+{
+    require_available(tUri);
+    m_pAdapter->remove(tUri.path(), bRecursive);
 }
 
-void SftpEndpoint::mkdir(const FileUri& uri, const bool recursive) {
-    require_available(uri);
-    adapter_->mkdir(uri.path(), recursive);
+void SftpEndpoint::mkdir(const FileUri &tUri, const bool bRecursive)
+{
+    require_available(tUri);
+    m_pAdapter->mkdir(tUri.path(), bRecursive);
 }
 
-void SftpEndpoint::set_permissions(const FileUri& uri, const std::uint32_t permissions) {
-    require_available(uri);
-    adapter_->set_permissions(uri.path(), permissions);
+void SftpEndpoint::set_permissions(const FileUri &tUri, const std::uint32_t nPermissions)
+{
+    require_available(tUri);
+    m_pAdapter->set_permissions(tUri.path(), nPermissions);
 }
 
 } // namespace SLink::transfer

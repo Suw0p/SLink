@@ -5,16 +5,19 @@
 #include <string>
 #include <string_view>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 
 // 传输字符集只描述终端会话与远端之间的字节编码。终端模型和画布始终使用
 // UTF-8/Unicode，不随这里的选择改变。
-enum class TerminalEncoding {
+enum class TerminalEncoding
+{
     Utf8,
     Gb18030,
 };
 
-class TerminalSessionCodec final {
+class TerminalSessionCodec final
+{
 public:
     void SetEncoding(TerminalEncoding encoding) noexcept;
     [[nodiscard]] TerminalEncoding encoding() const noexcept;
@@ -28,13 +31,14 @@ public:
     [[nodiscard]] Result<std::string> EncodeText(std::wstring_view text) const;
 
     void Reset() noexcept;
-    [[nodiscard]] bool has_pending_input() const noexcept {
-        return !pending_gb18030_.empty();
+    [[nodiscard]] bool has_pending_input() const noexcept
+    {
+        return !m_sPendingGb18030.empty();
     }
 
 private:
-    TerminalEncoding encoding_{TerminalEncoding::Utf8};
-    std::string pending_gb18030_;
+    TerminalEncoding m_tEncoding{TerminalEncoding::Utf8};
+    std::string m_sPendingGb18030;
 };
 
 } // namespace SLink::terminal

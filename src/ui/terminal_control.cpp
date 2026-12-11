@@ -1,9 +1,10 @@
+#include "core/logging.hpp"
 // 终端自绘控件实现：接收网络字节、维护终端模型、DirectWrite 单元格绘制、选择/回滚、
 // IME、剪贴板、鼠标协议及尺寸变更通知。
-#include "ui/terminal_control.hpp"
 #include "core/perf_trace.hpp"
 #include "find_bar.hpp"
 #include "storage/crash_reporter.h"
+#include "ui/terminal_control.hpp"
 
 #include "terminal/client_command_tracker.hpp"
 #include "terminal/libvterm_adapter.hpp"
@@ -39,103 +40,114 @@
 #define WM_DPICHANGED_AFTERPARENT 0x02E3
 #endif
 
-namespace SLink::ui {
-namespace {
+namespace SLink::ui
+{
+namespace
+{
 
-constexpr wchar_t kTerminalControlClass[] = L"SLink.TerminalControl";
-constexpr UINT kFeedMessage = WM_APP + 0x351;
-constexpr UINT kOsc52ConfirmationMessage = WM_APP + 0x353;
-constexpr UINT kScheduledFeedMessage = WM_APP + 0x354;
-constexpr UINT_PTR kResizeCommitTimerId = 1;
-constexpr UINT_PTR kCompletionTimerId = 2;
-constexpr UINT_PTR kCompletionExpiryTimerId = 3;
-constexpr UINT_PTR kHiddenBufferTimerId = 4;
-constexpr UINT_PTR kFeedContinueTimerId = 5;
-constexpr UINT kFeedContinueMs = USER_TIMER_MINIMUM;
-constexpr UINT kHiddenBufferReuseMs = 2000;
-constexpr UINT kCompletionDelayMs = 150;
-constexpr UINT kResizeCommitDelayMs = 120;
-constexpr std::size_t kFeedSliceBytes = 16U * 1024U;
-constexpr auto kFeedSliceTime = std::chrono::milliseconds(4);
-constexpr std::size_t kMaximumPendingOsc52Requests = 4;
-constexpr std::size_t kMaximumPendingOsc52Bytes = 256U * 1024U;
+constexpr wchar_t chKTerminalControlClass[] = L"SLink.TerminalControl";
+constexpr UINT nKFeedMessage = WM_APP + 0x351;
+constexpr UINT nKOsc52ConfirmationMessage = WM_APP + 0x353;
+constexpr UINT nKScheduledFeedMessage = WM_APP + 0x354;
+constexpr UINT_PTR tKResizeCommitTimerId = 1;
+constexpr UINT_PTR tKCompletionTimerId = 2;
+constexpr UINT_PTR tKCompletionExpiryTimerId = 3;
+constexpr UINT_PTR tKHiddenBufferTimerId = 4;
+constexpr UINT_PTR tKFeedContinueTimerId = 5;
+constexpr UINT nKFeedContinueMs = USER_TIMER_MINIMUM;
+constexpr UINT nKHiddenBufferReuseMs = 2000;
+constexpr UINT nKCompletionDelayMs = 150;
+constexpr UINT nKResizeCommitDelayMs = 120;
+constexpr std::size_t nKFeedSliceBytes = 16U * 1024U;
+constexpr auto tKFeedSliceTime = std::chrono::milliseconds(4);
+constexpr std::size_t nKMaximumPendingOsc52Requests = 4;
+constexpr std::size_t nKMaximumPendingOsc52Bytes = 256U * 1024U;
 // 与SSH/ConPTY普通输入FIFO相同；读取剪贴板和转码前先约束临时存储。
-constexpr std::size_t kMaximumPasteBytes = 1024U * 1024U;
-template <class Character> struct TemporaryTextWiper {
-    std::basic_string<Character>& text;
-    ~TemporaryTextWiper() {
-        if (!text.empty())
-            SecureZeroMemory(text.data(), text.size() * sizeof(Character));
+constexpr std::size_t nKMaximumPasteBytes = 1024U * 1024U;
+// 非拥有的作用域擦除器：引用的临时文本由调用方持有，必须晚于擦除器销毁。
+// 析构只清零字符内容，不释放内存，也不改变字符串长度或容量。
+template <class Character> struct TTemporaryTextWiper
+{
+    std::basic_string<Character> &m_sText;
+    ~TTemporaryTextWiper()
+    {
+        if (!m_sText.empty())
+        {
+            SecureZeroMemory(m_sText.data(), m_sText.size() * sizeof(Character));
+        }
     }
 };
-COLORREF TerminalForeground() noexcept {
+COLORREF TerminalForeground() noexcept
+{
     return theme::TerminalForegroundColor();
 }
 
-COLORREF TerminalBackground() noexcept {
+COLORREF TerminalBackground() noexcept
+{
     return theme::TerminalBackgroundColor();
 }
 
-COLORREF TerminalSelectionForeground() noexcept {
+COLORREF TerminalSelectionForeground() noexcept
+{
     return theme::IsDark() ? RGB(245, 248, 250) : RGB(20, 20, 20);
 }
 
-COLORREF TerminalSelectionBackground() noexcept {
+COLORREF TerminalSelectionBackground() noexcept
+{
     return theme::kSelectedRowColor;
 }
 
-std::string WideToUtf8(std::wstring_view value) {
-    if (value.empty()) {
+std::string WideToUtf8(std::wstring_view sValue)
+{
+    if (sValue.empty())
+    {
         return {};
     }
-    const int size = WideCharToMultiByte(CP_UTF8,
-                                         WC_ERR_INVALID_CHARS,
-                                         value.data(),
-                                         static_cast<int>(value.size()),
-                                         nullptr,
-                                         0,
-                                         nullptr,
-                                         nullptr);
-    if (size <= 0) {
+    const int nSize = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, sValue.data(), static_cast<int>(sValue.size()), nullptr, 0, nullptr, nullptr);
+    if (nSize <= 0)
+    {
         return {};
     }
-    std::string result(static_cast<std::size_t>(size), '\0');
+    std::string sResult(static_cast<std::size_t>(nSize), '\0');
     WideCharToMultiByte(CP_UTF8,
                         WC_ERR_INVALID_CHARS,
-                        value.data(),
-                        static_cast<int>(value.size()),
-                        result.data(),
-                        size,
+                        sValue.data(),
+                        static_cast<int>(sValue.size()),
+                        sResult.data(),
+                        nSize,
                         nullptr,
                         nullptr);
-    return result;
+    return sResult;
 }
 
-std::wstring CodepointText(char32_t codepoint) {
-    if (codepoint == 0 || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+std::wstring CodepointText(char32_t chCodepoint)
+{
+    if (chCodepoint == 0 || chCodepoint > 0x10FFFF || (chCodepoint >= 0xD800 && chCodepoint <= 0xDFFF))
+    {
         return {};
     }
-    if (codepoint <= 0xFFFF) {
-        return std::wstring(1, static_cast<wchar_t>(codepoint));
+    if (chCodepoint <= 0xFFFF)
+    {
+        return std::wstring(1, static_cast<wchar_t>(chCodepoint));
     }
-    codepoint -= 0x10000;
-    std::wstring result;
-    result.push_back(static_cast<wchar_t>(0xD800 + ((codepoint >> 10) & 0x3FF)));
-    result.push_back(static_cast<wchar_t>(0xDC00 + (codepoint & 0x3FF)));
-    return result;
+    chCodepoint -= 0x10000;
+    std::wstring sResult;
+    sResult.push_back(static_cast<wchar_t>(0xD800 + ((chCodepoint >> 10) & 0x3FF)));
+    sResult.push_back(static_cast<wchar_t>(0xDC00 + (chCodepoint & 0x3FF)));
+    return sResult;
 }
 
-bool NeedsCjkFont(char32_t codepoint) noexcept {
-    return (codepoint >= 0x2E80 && codepoint <= 0x4DBF) ||
-           (codepoint >= 0x4E00 && codepoint <= 0x9FFF) ||
-           (codepoint >= 0x3040 && codepoint <= 0x30FF) ||
-           (codepoint >= 0xAC00 && codepoint <= 0xD7AF) ||
-           (codepoint >= 0xF900 && codepoint <= 0xFAFF) ||
-           (codepoint >= 0xFF00 && codepoint <= 0xFFEF);
+bool NeedsCjkFont(char32_t chCodepoint) noexcept
+{
+    return (chCodepoint >= 0x2E80 && chCodepoint <= 0x4DBF) || (chCodepoint >= 0x4E00 && chCodepoint <= 0x9FFF) ||
+           (chCodepoint >= 0x3040 && chCodepoint <= 0x30FF) || (chCodepoint >= 0xAC00 && chCodepoint <= 0xD7AF) ||
+           (chCodepoint >= 0xF900 && chCodepoint <= 0xFAFF) || (chCodepoint >= 0xFF00 && chCodepoint <= 0xFFEF);
 }
 
-COLORREF IndexedColor(std::uint8_t index) {
-    static constexpr std::array<COLORREF, 16> colors = {
+COLORREF IndexedColor(std::uint8_t nIndex)
+{
+    static constexpr std::array<COLORREF, 16> arColors = {
         RGB(0, 0, 0),
         RGB(205, 49, 49),
         RGB(13, 188, 121),
@@ -153,107 +165,122 @@ COLORREF IndexedColor(std::uint8_t index) {
         RGB(41, 184, 219),
         RGB(255, 255, 255),
     };
-    if (index < colors.size()) {
-        return colors[index];
+    if (nIndex < arColors.size())
+    {
+        return arColors[nIndex];
     }
-    if (index < 232) {
-        const int value = index - 16;
-        const int red = value / 36;
-        const int green = (value / 6) % 6;
-        const int blue = value % 6;
-        const auto channel = [](int component) {
-            return component == 0 ? 0 : 55 + component * 40;
+    if (nIndex < 232)
+    {
+        const int nValue = nIndex - 16;
+        const int nRed = nValue / 36;
+        const int nGreen = (nValue / 6) % 6;
+        const int nBlue = nValue % 6;
+        const auto tChannel = [](int nComponent)
+        {
+            return nComponent == 0 ? 0 : 55 + nComponent * 40;
         };
-        return RGB(channel(red), channel(green), channel(blue));
+        return RGB(tChannel(nRed), tChannel(nGreen), tChannel(nBlue));
     }
-    const int gray = 8 + (index - 232) * 10;
-    return RGB(gray, gray, gray);
+    const int nGray = 8 + (nIndex - 232) * 10;
+    return RGB(nGray, nGray, nGray);
 }
 
-COLORREF ResolveColor(const terminal::TerminalColor& color, COLORREF default_color) {
-    switch (color.kind) {
+COLORREF ResolveColor(const terminal::TerminalColor &tColor, COLORREF tDefaultColor)
+{
+    switch (tColor.kind)
+    {
     case terminal::TerminalColor::Kind::Indexed:
-        return IndexedColor(color.index);
+        return IndexedColor(tColor.index);
     case terminal::TerminalColor::Kind::Rgb:
-        return RGB(color.red, color.green, color.blue);
+        return RGB(tColor.red, tColor.green, tColor.blue);
     case terminal::TerminalColor::Kind::Default:
     default:
-        return default_color;
+        return tDefaultColor;
     }
 }
 
-std::optional<std::string> DecodeBase64(std::string_view encoded) {
-    if (encoded.empty() || encoded.size() > 64 * 1024) {
+std::optional<std::string> DecodeBase64(std::string_view sEncoded)
+{
+    if (sEncoded.empty() || sEncoded.size() > 64 * 1024)
+    {
         return std::nullopt;
     }
-    static constexpr std::string_view alphabet =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string result;
-    result.reserve(encoded.size() * 3 / 4);
-    std::uint32_t accumulator = 0;
-    int bits = 0;
-    bool padding = false;
-    for (const unsigned char character : encoded) {
-        if (character == '=') {
-            padding = true;
+    static constexpr std::string_view sAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string sResult;
+    sResult.reserve(sEncoded.size() * 3 / 4);
+    std::uint32_t nAccumulator = 0;
+    int nBits = 0;
+    bool bPadding = false;
+    for (const unsigned char nCharacter : sEncoded)
+    {
+        if (nCharacter == '=')
+        {
+            bPadding = true;
             continue;
         }
-        if (character == '\r' || character == '\n' || character == ' ' || character == '\t') {
+        if (nCharacter == '\r' || nCharacter == '\n' || nCharacter == ' ' || nCharacter == '\t')
+        {
             continue;
         }
-        if (padding) {
+        if (bPadding)
+        {
             return std::nullopt;
         }
-        const std::size_t position = alphabet.find(character);
-        if (position == std::string_view::npos) {
+        const std::size_t nPosition = sAlphabet.find(nCharacter);
+        if (nPosition == std::string_view::npos)
+        {
             return std::nullopt;
         }
-        accumulator = (accumulator << 6) | static_cast<std::uint32_t>(position);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            result.push_back(static_cast<char>((accumulator >> bits) & 0xFF));
+        nAccumulator = (nAccumulator << 6) | static_cast<std::uint32_t>(nPosition);
+        nBits += 6;
+        if (nBits >= 8)
+        {
+            nBits -= 8;
+            sResult.push_back(static_cast<char>((nAccumulator >> nBits) & 0xFF));
         }
     }
-    return result;
+    return sResult;
 }
 
-bool WriteUtf8Clipboard(HWND owner, std::string_view utf8) {
-    if (utf8.empty()) {
+bool WriteUtf8Clipboard(HWND hOwner, std::string_view sUtf8)
+{
+    if (sUtf8.empty())
+    {
         return false;
     }
-    const int length = MultiByteToWideChar(
-        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (length <= 0) {
+    const int length =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, sUtf8.data(), static_cast<int>(sUtf8.size()), nullptr, 0);
+    if (length <= 0)
+    {
         return false;
     }
-    std::wstring wide(static_cast<std::size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8,
-                        MB_ERR_INVALID_CHARS,
-                        utf8.data(),
-                        static_cast<int>(utf8.size()),
-                        wide.data(),
-                        length);
-    if (!OpenClipboard(owner)) {
+    std::wstring sWide(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, sUtf8.data(), static_cast<int>(sUtf8.size()), sWide.data(), length);
+    if (!OpenClipboard(hOwner))
+    {
         return false;
     }
     EmptyClipboard();
-    const SIZE_T bytes = (wide.size() + 1) * sizeof(wchar_t);
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!memory) {
+    const SIZE_T tBytes = (sWide.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMemory = GlobalAlloc(GMEM_MOVEABLE, tBytes);
+    if (!hMemory)
+    {
         CloseClipboard();
         return false;
     }
-    void* destination = GlobalLock(memory);
-    if (!destination) {
-        GlobalFree(memory);
+    void *pDestination = GlobalLock(hMemory);
+    if (!pDestination)
+    {
+        GlobalFree(hMemory);
         CloseClipboard();
         return false;
     }
-    memcpy(destination, wide.c_str(), bytes);
-    GlobalUnlock(memory);
-    if (!SetClipboardData(CF_UNICODETEXT, memory)) {
-        GlobalFree(memory);
+    memcpy(pDestination, sWide.c_str(), tBytes);
+    GlobalUnlock(hMemory);
+    if (!SetClipboardData(CF_UNICODETEXT, hMemory))
+    {
+        GlobalFree(hMemory);
         CloseClipboard();
         return false;
     }
@@ -263,142 +290,186 @@ bool WriteUtf8Clipboard(HWND owner, std::string_view utf8) {
 
 // 每个UI线程共享一个低优先级timer。所有窗口（含拖出的独立窗口）轮转消费，
 // 一轮有16KiB硬字节预算与约4ms软时间片，末片/回调不可抢占。窗口只以弱标记注册。
-class TerminalFeedScheduler final {
+class CTerminalFeedScheduler final
+{
 public:
-    static TerminalFeedScheduler& Current() {
-        static thread_local TerminalFeedScheduler scheduler;
-        return scheduler;
+    static CTerminalFeedScheduler &Current()
+    {
+        static thread_local CTerminalFeedScheduler tScheduler;
+        return tScheduler;
     }
-    bool Register(HWND window, std::weak_ptr<int> lifetime) noexcept {
-        try {
-            entries_.push_back({window, std::move(lifetime), false});
+    bool Register(HWND hWindow, std::weak_ptr<int> lifetime) noexcept
+    {
+        try
+        {
+            m_arEntries.push_back({hWindow, std::move(lifetime), false});
             return true;
-        } catch (...) {
+        }
+        catch (...)
+        {
             return false;
         }
     }
-    bool Request(HWND window) noexcept {
-        const auto found = std::ranges::find(entries_, window, &Entry::window);
-        if (found == entries_.end())
+    bool Request(HWND hWindow) noexcept
+    {
+        const auto tFound = std::ranges::find(m_arEntries, hWindow, &TEntry::m_hWindow);
+        if (tFound == m_arEntries.end())
+        {
             return false;
-        found->pending = true;
+        }
+        tFound->m_bPending = true;
         return Arm();
     }
-    void Complete(HWND window) noexcept {
-        const auto found = std::ranges::find(entries_, window, &Entry::window);
-        if (found != entries_.end())
-            found->pending = false;
+    void Complete(HWND hWindow) noexcept
+    {
+        const auto tFound = std::ranges::find(m_arEntries, hWindow, &TEntry::m_hWindow);
+        if (tFound != m_arEntries.end())
+        {
+            tFound->m_bPending = false;
+        }
         StopIfIdle();
     }
-    void Remove(HWND window) noexcept {
-        const auto found = std::ranges::find(entries_, window, &Entry::window);
-        if (found != entries_.end()) {
-            const auto at = static_cast<std::size_t>(found - entries_.begin());
-            if (at < cursor_ && cursor_)
-                --cursor_;
-            entries_.erase(found);
+    void Remove(HWND hWindow) noexcept
+    {
+        const auto tFound = std::ranges::find(m_arEntries, hWindow, &TEntry::m_hWindow);
+        if (tFound != m_arEntries.end())
+        {
+            const auto tAt = static_cast<std::size_t>(tFound - m_arEntries.begin());
+            if (tAt < m_nCursor && m_nCursor)
+            {
+                --m_nCursor;
+            }
+            m_arEntries.erase(tFound);
         }
-        if (entries_.empty()) {
+        if (m_arEntries.empty())
+        {
             // 不为后来打开的终端保留旧窗口注册表容量。
-            std::vector<Entry>{}.swap(entries_);
-            cursor_ = 0;
+            std::vector<TEntry>{}.swap(m_arEntries);
+            m_nCursor = 0;
         }
         StopIfIdle();
     }
-    TerminalFeedSchedulingStatistics Statistics() const noexcept {
-        return {dispatches_, chunks_, maximum_bytes_, entries_.size(), timer_ != 0};
+    TerminalFeedSchedulingStatistics Statistics() const noexcept
+    {
+        return {m_nDispatches, m_nChunks, m_nMaximumBytes, m_arEntries.size(), m_tTimer != 0};
     }
 
 private:
-    struct Entry {
-        HWND window{};
-        std::weak_ptr<int> lifetime;
-        bool pending{};
+    struct TEntry
+    {
+        // 注册只借用 HWND 与存活标记，不拥有窗口；派发前必须检查 m_pLifetime。
+        HWND m_hWindow{};
+        std::weak_ptr<int> m_pLifetime;
+        bool m_bPending{};
     };
-    std::vector<Entry> entries_;
-    std::size_t cursor_{};
-    UINT_PTR timer_{};
-    ULONGLONG due_{};
-    bool running_{};
-    std::uint64_t dispatches_{}, chunks_{};
-    std::size_t maximum_bytes_{};
+    std::vector<TEntry> m_arEntries;
+    std::size_t m_nCursor{};
+    UINT_PTR m_tTimer{};
+    ULONGLONG m_tDue{};
+    bool m_bRunning{};
+    std::uint64_t m_nDispatches{};
+    std::uint64_t m_nChunks{};
+    std::size_t m_nMaximumBytes{};
 
-    bool Arm() noexcept {
-        if (!timer_) {
-            timer_ = SetTimer(nullptr, 0, kFeedContinueMs, Tick);
-            due_ = GetTickCount64() + kFeedContinueMs;
+    bool Arm() noexcept
+    {
+        if (!m_tTimer)
+        {
+            m_tTimer = SetTimer(nullptr, 0, nKFeedContinueMs, Tick);
+            m_tDue = GetTickCount64() + nKFeedContinueMs;
         }
-        return timer_ != 0;
+        return m_tTimer != 0;
     }
-    void StopIfIdle() noexcept {
-        if (std::ranges::none_of(entries_,
-                                 [](const auto& e) {
-                                     return e.pending;
+    void StopIfIdle() noexcept
+    {
+        if (std::ranges::none_of(m_arEntries,
+                                 [](const auto &tE)
+                                 {
+                                     return tE.m_bPending;
                                  }) &&
-            timer_) {
-            KillTimer(nullptr, timer_);
-            timer_ = 0;
+            m_tTimer)
+        {
+            KillTimer(nullptr, m_tTimer);
+            m_tTimer = 0;
         }
     }
-    static void CALLBACK Tick(HWND, UINT, UINT_PTR id, DWORD) {
-        Current().Run(id);
+    static void CALLBACK Tick(HWND, UINT, UINT_PTR tId, DWORD)
+    {
+        Current().Run(tId);
     }
-    void Run(UINT_PTR id) noexcept {
+    void Run(UINT_PTR tId) noexcept
+    {
         // KillTimer不撤销已生成消息；即使系统复用ID，也不能提前运行新一轮。
-        if (!timer_ || timer_ != id || running_ || GetTickCount64() < due_)
+        if (!m_tTimer || m_tTimer != tId || m_bRunning || GetTickCount64() < m_tDue)
+        {
             return;
-        running_ = true;
-        const auto deadline = std::chrono::steady_clock::now() + kFeedSliceTime;
-        const auto limit = entries_.size() * 2;
+        }
+        m_bRunning = true;
+        const auto tDeadline = std::chrono::steady_clock::now() + tKFeedSliceTime;
+        const auto tLimit = m_arEntries.size() * 2;
         std::size_t bytes{}, visited{};
-        ++dispatches_;
-        while (!entries_.empty() && visited++ < limit &&
-               bytes + terminal::TerminalOutputQueue::kParseBytes <= kFeedSliceBytes &&
-               std::chrono::steady_clock::now() < deadline) {
-            cursor_ %= entries_.size();
-            const auto entry = entries_[cursor_++];
-            if (!entry.pending)
+        ++m_nDispatches;
+        while (!m_arEntries.empty() && visited++ < tLimit &&
+               bytes + terminal::TerminalOutputQueue::kParseBytes <= nKFeedSliceBytes &&
+               std::chrono::steady_clock::now() < tDeadline)
+        {
+            m_nCursor %= m_arEntries.size();
+            const auto tEntry = m_arEntries[m_nCursor++];
+            if (!tEntry.m_bPending)
+            {
                 continue;
-            if (entry.lifetime.expired()) {
-                Complete(entry.window);
+            }
+            if (tEntry.m_pLifetime.expired())
+            {
+                Complete(tEntry.m_hWindow);
                 continue;
             }
             // 消费前摘掉ready；FinishProcessingFeeds按剩余输出重新挂入，不递归派发。
-            const auto current = std::ranges::find(entries_, entry.window, &Entry::window);
-            if (current != entries_.end())
-                current->pending = false;
-            const auto take = [&] {
-                if (entry.lifetime.expired())
+            const auto tCurrent = std::ranges::find(m_arEntries, tEntry.m_hWindow, &TEntry::m_hWindow);
+            if (tCurrent != m_arEntries.end())
+            {
+                tCurrent->m_bPending = false;
+            }
+            const auto tTake = [&]
+            {
+                if (tEntry.m_pLifetime.expired())
+                {
                     return;
-                bytes += static_cast<std::size_t>(
-                    SendMessageW(entry.window, kScheduledFeedMessage, 0, 0));
-                ++chunks_;
+                }
+                bytes += static_cast<std::size_t>(SendMessageW(tEntry.m_hWindow, nKScheduledFeedMessage, 0, 0));
+                ++m_nChunks;
             };
-            take();
+            tTake();
             // 可见窗格可多取一小片，但每次仍回到轮转表，后台ANSI/协议解析不被省略。
-            if (!entry.lifetime.expired() && IsWindowVisible(entry.window) &&
-                bytes + terminal::TerminalOutputQueue::kParseBytes <= kFeedSliceBytes &&
-                std::chrono::steady_clock::now() < deadline)
-                take();
+            if (!tEntry.m_pLifetime.expired() && IsWindowVisible(tEntry.m_hWindow) &&
+                bytes + terminal::TerminalOutputQueue::kParseBytes <= nKFeedSliceBytes &&
+                std::chrono::steady_clock::now() < tDeadline)
+            {
+                tTake();
+            }
         }
-        maximum_bytes_ = (std::max)(maximum_bytes_, bytes);
-        running_ = false;
-        if (timer_ == id)
-            due_ = 0; // 只过滤新timer的迟到旧消息，不把固定timer无意降为隔次运行。
+        m_nMaximumBytes = (std::max)(m_nMaximumBytes, bytes);
+        m_bRunning = false;
+        if (m_tTimer == tId)
+        {
+            m_tDue = 0; // 只过滤新timer的迟到旧消息，不把固定timer无意降为隔次运行。
+        }
         StopIfIdle();
     }
 };
 
 } // namespace
 
-// 控件模型和 GDI/DirectWrite 资源只由 ui_thread 修改。Feed 可跨线程调用，但只把字节
-// 复制进 pending_feeds 并投递一次消息；UI 批量消费后再解析和重绘，避免高吞吐输出
-// 造成每个网络包一次 WM_PAINT。回滚位置非零时新键盘输入会主动回到底部。
-struct TerminalControl::Impl {
-    struct TextPoint {
-        std::size_t line{};
-        std::size_t column{};
-        friend bool operator==(const TextPoint&, const TextPoint&) = default;
+// 控件模型和 GDI/DirectWrite 资源只由 m_nUiThread 对应的 UI 线程修改。
+// Feed 可跨线程调用，但只把字节复制进有界 m_tOutput 队列并合并唤醒；UI 批量消费后
+// 再解析和重绘，避免每个网络包触发一次 WM_PAINT。回滚中输入会主动回到底部。
+struct TerminalControl::Impl
+{
+    struct TextPoint
+    {
+        std::size_t m_nLine{};
+        std::size_t m_nColumn{};
+        friend bool operator==(const TextPoint &, const TextPoint &) = default;
     };
 
     // 终端队列同时承载内部 UTF-8 提示和远端传输字节。远端数据在入队时记录
@@ -406,849 +477,1082 @@ struct TerminalControl::Impl {
     using FeedKind = terminal::TerminalOutputQueue::Kind;
     using PendingFeed = terminal::TerminalOutputQueue::Item;
 
-    struct Osc52WaitingControl {
-        Impl* owner{};
-        std::weak_ptr<int> lifetime;
+    struct TOsc52WaitingControl
+    {
+        // 仅借用控件，不能延长其生命周期；解引用 m_pOwner 前必须确认 m_pLifetime 尚未失效。
+        Impl *m_pOwner;
+        std::weak_ptr<int> m_pLifetime;
+
+        TOsc52WaitingControl() noexcept : m_pOwner(nullptr)
+        {
+        }
+
+        TOsc52WaitingControl(Impl *pOwner, std::weak_ptr<int> tLifetime) noexcept
+            : m_pOwner(pOwner), m_pLifetime(std::move(tLifetime))
+        {
+        }
     };
     // 一个 UI 线程只运行一个剪贴板确认；不同终端也不能借模态循环嵌套确认框。
     // 候补宿主同样有界且不持有控件所有权，关闭终端后弱标记会使其自动失效。
-    inline static thread_local bool any_osc52_confirmation_active{};
-    inline static thread_local std::array<Osc52WaitingControl, kMaximumPendingOsc52Requests>
-        osc52_waiting_controls;
+    inline static thread_local bool bAnyOsc52ConfirmationActive{};
+    inline static thread_local std::array<TOsc52WaitingControl, nKMaximumPendingOsc52Requests> arOsc52WaitingControls;
 
-    HINSTANCE instance{};
-    HWND hwnd{};
-    DWORD ui_thread{};
-    HFONT font{};
-    HFONT cjk_font{};
-    HDC buffer_dc{};
-    HBITMAP buffer_bitmap{};
-    HBITMAP buffer_previous_bitmap{};
-    int buffer_width{};
-    int buffer_height{};
-    bool feed_timer_armed{};
-    bool feed_overflow_reported{};
-    std::chrono::steady_clock::time_point hidden_buffer_deadline{};
-    HBRUSH background_brush{CreateSolidBrush(TerminalBackground())};
-    HBRUSH caret_brush{CreateSolidBrush(RGB(92, 207, 130))};
-    IDWriteTextFormat* mono_formats[2]{};
-    IDWriteTextFormat* cjk_formats[2]{};
-    int cell_width{8};
-    int cell_height{16};
-    terminal::DefaultTerminalModel model{24, 80};
-    terminal::ClientCommandTracker command_tracker;
-    bool client_completion_enabled{};
-    bool processing_transport_output{};
-    bool directory_report_source_tainted{};
-    bool client_requires_remote_line{};
-    std::function<void(std::string)> submitted_command;
-    std::function<void(terminal::SubmittedClientCommand)> submitted_command_context;
-    std::uint64_t model_generation{};
-    unsigned completion_utf8_remaining{};
-    InputEnqueueCallback input_callback;
-    ResizeCallback resize_callback;
-    std::function<void()> transport_encoding_callback;
-    std::function<void(std::uint64_t)> completion_query;
-    std::uint64_t completion_revision{};
-    std::uint64_t suggestion_revision{};
-    std::optional<storage::SensitiveOperationScope> completion_sensitive;
-    std::wstring completion_suffix;
-    CompletionAcceptCallback completion_accept;
-    CompletionRejectCallback completion_reject;
-    std::vector<CompletionSuggestion> completion_candidates;
-    std::size_t completion_selected{};
-    bool completion_list_open{};
-    terminal::ClientCompletionReason completion_last_reason{
-        terminal::ClientCompletionReason::Suspended};
-    terminal::CursorPosition suggestion_cursor;
-    bool ime_composing{};
-    std::optional<std::pair<std::size_t, std::size_t>> pending_pty_resize;
-    unsigned host_move_depth{};
-    bool host_move_restore_focus{};
-    bool host_move_dpi_pending{};
-    UINT font_dpi{};
-    std::uint64_t host_move_revision{};
-    Osc52PromptCallback osc52_callback;
+    HINSTANCE m_hInstance{};
+    HWND m_hHwnd{};
+    DWORD m_nUiThread{};
+    HFONT m_hFont{};
+    HFONT m_hCjkFont{};
+    HDC m_hBufferDc{};
+    HBITMAP m_hBufferBitmap{};
+    HBITMAP m_hBufferPreviousBitmap{};
+    int m_nBufferWidth{};
+    int m_nBufferHeight{};
+    bool m_bFeedTimerArmed{};
+    bool m_bFeedOverflowReported{};
+    std::chrono::steady_clock::time_point m_tHiddenBufferDeadline{};
+    HBRUSH m_hBackgroundBrush{CreateSolidBrush(TerminalBackground())};
+    HBRUSH m_hCaretBrush{CreateSolidBrush(RGB(92, 207, 130))};
+    IDWriteTextFormat *m_pMonoFormats[2]{};
+    IDWriteTextFormat *m_pCjkFormats[2]{};
+    int m_nCellWidth{8};
+    int m_nCellHeight{16};
+    terminal::DefaultTerminalModel m_tModel{24, 80};
+    terminal::ClientCommandTracker m_tCommandTracker;
+    bool m_bClientCompletionEnabled{};
+    bool m_bProcessingTransportOutput{};
+    bool m_bDirectoryReportSourceTainted{};
+    bool m_bClientRequiresRemoteLine{};
+    std::function<void(std::string)> m_sSubmittedCommand;
+    std::function<void(terminal::SubmittedClientCommand)> m_tSubmittedCommandContext;
+    std::uint64_t m_nModelGeneration{};
+    unsigned m_nCompletionUtf8Remaining{};
+    InputEnqueueCallback m_tInputCallback;
+    ResizeCallback m_tResizeCallback;
+    std::function<void()> m_tTransportEncodingCallback;
+    std::function<void(std::uint64_t)> m_nCompletionQuery;
+    std::uint64_t m_nCompletionRevision{};
+    std::uint64_t m_nSuggestionRevision{};
+    std::optional<storage::SensitiveOperationScope> m_tCompletionSensitive;
+    std::wstring m_sCompletionSuffix;
+    CompletionAcceptCallback m_tCompletionAccept;
+    CompletionRejectCallback m_tCompletionReject;
+    std::vector<CompletionSuggestion> m_arCompletionCandidates;
+    std::size_t m_nCompletionSelected{};
+    bool m_bCompletionListOpen{};
+    terminal::ClientCompletionReason m_tCompletionLastReason{terminal::ClientCompletionReason::Suspended};
+    terminal::CursorPosition m_tSuggestionCursor;
+    bool m_bImeComposing{};
+    std::optional<std::pair<std::size_t, std::size_t>> m_nPendingPtyResize;
+    unsigned m_nHostMoveDepth{};
+    bool m_bHostMoveRestoreFocus{};
+    bool m_bHostMoveDpiPending{};
+    UINT m_nFontDpi{};
+    std::uint64_t m_nHostMoveRevision{};
+    Osc52PromptCallback m_tOsc52Callback;
     // OSC 事件来自模型的同步回调；确认框必须等整批 feed 返回后才能打开，不能在
     // fallback/libvterm 尚未依序消费完字节时泵消息。远端洪泛只丢请求，不丢终端流。
     // 极少使用且最多四项；vector 空态不预分配 deque 的块/映射，耗尽后立即归还容量。
-    std::vector<terminal::TerminalEvent> pending_osc52;
-    std::size_t pending_osc52_bytes{};
-    bool osc52_confirmation_posted{};
-    bool osc52_confirmation_active{};
-    bool osc52_waiting_for_confirmation{};
-    bool processing_feeds{};
-    std::shared_ptr<int> window_lifetime{std::make_shared<int>(0)};
-    std::size_t view_offset{};
-    bool selecting{};
+    std::vector<terminal::TerminalEvent> m_arPendingOsc52;
+    std::size_t m_nPendingOsc52Bytes{};
+    bool m_bOsc52ConfirmationPosted{};
+    bool m_bOsc52ConfirmationActive{};
+    bool m_bOsc52WaitingForConfirmation{};
+    bool m_bProcessingFeeds{};
+    std::shared_ptr<int> m_pWindowLifetime{std::make_shared<int>(0)};
+    std::size_t m_nViewOffset{};
+    bool m_bSelecting{};
     // 选区端点采用“包含首尾单元格”的模型。单字符选区的两个端点相同，因此需要单独
     // 记录鼠标是否真的发生过拖动，避免把普通单击误画成一个字符的选区。
-    bool selection_has_extent{};
-    std::uint64_t selection_history_revision{};
-    POINT selection_anchor_pixel{};
-    std::optional<TextPoint> selection_start;
-    std::optional<TextPoint> selection_end;
-    detail::FindBar find_bar;
-    std::wstring last_find_query;
-    bool last_find_case{};
-    bool suppress_find_escape{};
-    bool suppress_find_character{};
+    bool m_bSelectionHasExtent{};
+    std::uint64_t m_nSelectionHistoryRevision{};
+    POINT m_tSelectionAnchorPixel{};
+    std::optional<TextPoint> m_tSelectionStart;
+    std::optional<TextPoint> m_tSelectionEnd;
+    detail::CFindBar m_tFindBar;
+    std::wstring m_sLastFindQuery;
+    bool m_bLastFindCase{};
+    bool m_bSuppressFindEscape{};
+    bool m_bSuppressFindCharacter{};
     // TranslateMessage可在多次KEYDOWN之后才派发CHAR；不能用一个被覆盖的字符闩锁。
-    std::uint32_t pending_copy_characters{}, pending_paste_characters{};
-    bool remote_left_down{};
-    std::optional<std::pair<std::size_t, std::size_t>> last_remote_mouse_cell;
-    wchar_t pending_high_surrogate{};
-    terminal::TerminalSessionCodec output_codec;
-    terminal::TerminalSessionCodec input_codec;
-    terminal::TerminalOutputQueue output;
+    std::uint32_t m_nPendingCopyCharacters{};
+    std::uint32_t m_nPendingPasteCharacters{};
+    bool m_bRemoteLeftDown{};
+    std::optional<std::pair<std::size_t, std::size_t>> m_nLastRemoteMouseCell;
+    wchar_t m_chPendingHighSurrogate{};
+    terminal::TerminalSessionCodec m_tOutputCodec;
+    terminal::TerminalSessionCodec m_tInputCodec;
+    terminal::TerminalOutputQueue m_tOutput;
 
-    Impl() {
-        model.set_event_callback([this](const terminal::TerminalEvent& event) {
-            OnTerminalEvent(event);
-        });
+    Impl()
+    {
+        m_tModel.set_event_callback(
+            [this](const terminal::TerminalEvent &tEvent)
+            {
+                OnTerminalEvent(tEvent);
+            });
     }
 
-    ~Impl() {
-        if (!completion_suffix.empty())
-            SecureZeroMemory(completion_suffix.data(), completion_suffix.size() * sizeof(wchar_t));
+    ~Impl()
+    {
+        if (!m_sCompletionSuffix.empty())
+        {
+            SecureZeroMemory(m_sCompletionSuffix.data(), m_sCompletionSuffix.size() * sizeof(wchar_t));
+        }
         ReleaseBackBuffer();
-        for (IDWriteTextFormat*& format : mono_formats) {
-            if (format) {
-                format->Release();
-                format = nullptr;
+        for (IDWriteTextFormat *&tFormat : m_pMonoFormats)
+        {
+            if (tFormat)
+            {
+                tFormat->Release();
+                tFormat = nullptr;
             }
         }
-        for (IDWriteTextFormat*& format : cjk_formats) {
-            if (format) {
-                format->Release();
-                format = nullptr;
+        for (IDWriteTextFormat *&tFormat : m_pCjkFormats)
+        {
+            if (tFormat)
+            {
+                tFormat->Release();
+                tFormat = nullptr;
             }
         }
-        DeleteObject(background_brush);
-        DeleteObject(caret_brush);
-        DeleteObject(font);
-        DeleteObject(cjk_font);
+        DeleteObject(m_hBackgroundBrush);
+        DeleteObject(m_hCaretBrush);
+        DeleteObject(m_hFont);
+        DeleteObject(m_hCjkFont);
     }
 
-    bool HasPendingFeeds() const noexcept {
-        return output.pending();
+    bool HasPendingFeeds() const noexcept
+    {
+        return m_tOutput.pending();
     }
 
-    bool CompletionAllowed() const noexcept {
-        return hwnd && !host_move_depth && IsWindowVisible(hwnd) && GetFocus() == hwnd &&
-               !ime_composing && !pending_high_surrogate && !selecting && !selection_has_extent &&
-               view_offset == 0 && !find_bar.visible() && !State().alternate_screen_active() &&
-               State().mouse_mode() == terminal::MouseMode::None && !pending_pty_resize &&
-               !State().control_sequence_incomplete() && !completion_utf8_remaining &&
-               !output_codec.has_pending_input() && !HasPendingFeeds() &&
-               (!client_completion_enabled || !client_requires_remote_line);
+    bool CompletionAllowed() const noexcept
+    {
+        return m_hHwnd && !m_nHostMoveDepth && IsWindowVisible(m_hHwnd) && GetFocus() == m_hHwnd && !m_bImeComposing &&
+               !m_chPendingHighSurrogate && !m_bSelecting && !m_bSelectionHasExtent && m_nViewOffset == 0 &&
+               !m_tFindBar.Visible() && !State().alternate_screen_active() &&
+               State().mouse_mode() == terminal::MouseMode::None && !m_nPendingPtyResize &&
+               !State().control_sequence_incomplete() && !m_nCompletionUtf8Remaining &&
+               !m_tOutputCodec.has_pending_input() && !HasPendingFeeds() &&
+               (!m_bClientCompletionEnabled || !m_bClientRequiresRemoteLine);
     }
 
     // 只擦除覆盖层所在行，不重建画布。输入/视图状态的代次变化会使迟到查询失效；
     // 普通输出只清除显示层，不产生新的输入查询，避免 Readline 重绘导致查询循环。
-    void ClearCompletion(bool advance = true) {
-        const auto popup = CompletionPopupBounds();
-        if (hwnd)
-            KillTimer(hwnd, kCompletionExpiryTimerId);
-        if (hwnd && advance)
-            KillTimer(hwnd, kCompletionTimerId);
-        if (advance)
-            ++completion_revision;
-        completion_accept = {};
-        completion_reject = {};
-        completion_candidates.clear();
-        completion_selected = 0;
-        completion_list_open = false;
-        if (hwnd && popup.bottom > popup.top)
-            InvalidateRect(hwnd, &popup, FALSE);
-        if (completion_suffix.empty())
+    void ClearCompletion(bool bAdvance = true)
+    {
+        const auto tPopup = CompletionPopupBounds();
+        if (m_hHwnd)
+        {
+            KillTimer(m_hHwnd, tKCompletionExpiryTimerId);
+        }
+        if (m_hHwnd && bAdvance)
+        {
+            KillTimer(m_hHwnd, tKCompletionTimerId);
+        }
+        if (bAdvance)
+        {
+            ++m_nCompletionRevision;
+        }
+        m_tCompletionAccept = {};
+        m_tCompletionReject = {};
+        m_arCompletionCandidates.clear();
+        m_nCompletionSelected = 0;
+        m_bCompletionListOpen = false;
+        if (m_hHwnd && tPopup.bottom > tPopup.top)
+        {
+            InvalidateRect(m_hHwnd, &tPopup, FALSE);
+        }
+        if (m_sCompletionSuffix.empty())
+        {
             return;
-        SecureZeroMemory(completion_suffix.data(), completion_suffix.size() * sizeof(wchar_t));
-        completion_suffix.clear();
-        completion_sensitive.reset();
-        RECT row{0,
-                 static_cast<LONG>(suggestion_cursor.row * cell_height),
-                 static_cast<LONG>(ColumnCount() * cell_width),
-                 static_cast<LONG>((suggestion_cursor.row + 1) * cell_height)};
-        if (hwnd)
-            InvalidateRect(hwnd, &row, FALSE);
+        }
+        SecureZeroMemory(m_sCompletionSuffix.data(), m_sCompletionSuffix.size() * sizeof(wchar_t));
+        m_sCompletionSuffix.clear();
+        m_tCompletionSensitive.reset();
+        RECT tRow{0,
+                  static_cast<LONG>(m_tSuggestionCursor.row * m_nCellHeight),
+                  static_cast<LONG>(ColumnCount() * m_nCellWidth),
+                  static_cast<LONG>((m_tSuggestionCursor.row + 1) * m_nCellHeight)};
+        if (m_hHwnd)
+        {
+            InvalidateRect(m_hHwnd, &tRow, FALSE);
+        }
     }
 
-    void ScheduleCompletion() {
-        if (hwnd)
-            KillTimer(hwnd, kCompletionTimerId);
-        if (completion_query && CompletionAllowed())
-            SetTimer(hwnd, kCompletionTimerId, kCompletionDelayMs, nullptr);
+    void ScheduleCompletion()
+    {
+        if (m_hHwnd)
+        {
+            KillTimer(m_hHwnd, tKCompletionTimerId);
+        }
+        if (m_nCompletionQuery && CompletionAllowed())
+        {
+            SetTimer(m_hHwnd, tKCompletionTimerId, nKCompletionDelayMs, nullptr);
+        }
     }
 
-    void ArmCompletionExpiry() {
-        KillTimer(hwnd, kCompletionExpiryTimerId);
-        std::chrono::steady_clock::time_point expiry{};
-        for (const auto& candidate : completion_candidates)
-            if (candidate.expires_at != std::chrono::steady_clock::time_point{} &&
-                (expiry == std::chrono::steady_clock::time_point{} ||
-                 candidate.expires_at < expiry))
-                expiry = candidate.expires_at;
-        if (expiry != std::chrono::steady_clock::time_point{}) {
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-                expiry - std::chrono::steady_clock::now());
-            SetTimer(hwnd,
-                     kCompletionExpiryTimerId,
-                     static_cast<UINT>((std::clamp)(remaining.count(), 1LL, 60000LL)),
+    void ArmCompletionExpiry()
+    {
+        KillTimer(m_hHwnd, tKCompletionExpiryTimerId);
+        std::chrono::steady_clock::time_point tExpiry{};
+        for (const auto &tCandidate : m_arCompletionCandidates)
+        {
+            if (tCandidate.expires_at != std::chrono::steady_clock::time_point{} &&
+                (tExpiry == std::chrono::steady_clock::time_point{} || tCandidate.expires_at < tExpiry))
+            {
+                tExpiry = tCandidate.expires_at;
+            }
+        }
+        if (tExpiry != std::chrono::steady_clock::time_point{})
+        {
+            const auto tRemaining =
+                std::chrono::ceil<std::chrono::milliseconds>(tExpiry - std::chrono::steady_clock::now());
+            SetTimer(m_hHwnd,
+                     tKCompletionExpiryTimerId,
+                     static_cast<UINT>((std::clamp)(tRemaining.count(), 1LL, 60000LL)),
                      nullptr);
         }
     }
 
-    void ExpireCompletionCandidates() {
-        const auto now = std::chrono::steady_clock::now();
-        const auto expired = [now](const auto& candidate) {
-            return candidate.expires_at != std::chrono::steady_clock::time_point{} &&
-                   now >= candidate.expires_at;
+    void ExpireCompletionCandidates()
+    {
+        const auto tNow = std::chrono::steady_clock::now();
+        const auto tExpired = [tNow](const auto &tCandidate)
+        {
+            return tCandidate.expires_at != std::chrono::steady_clock::time_point{} && tNow >= tCandidate.expires_at;
         };
         // KillTimer 不移除排队消息：旧消息不能清理新批次，也不能改变它的选择。
-        if (!std::ranges::any_of(completion_candidates, expired))
+        if (!std::ranges::any_of(m_arCompletionCandidates, tExpired))
+        {
             return;
-        const auto old_popup = CompletionPopupBounds();
-        auto selected_suffix = completion_suffix;
-        TemporaryTextWiper wipe{selected_suffix};
-        std::erase_if(completion_candidates, expired);
-        if (completion_candidates.empty()) {
+        }
+        const auto tOldPopup = CompletionPopupBounds();
+        auto tSelectedSuffix = m_sCompletionSuffix;
+        TTemporaryTextWiper tWipe{tSelectedSuffix};
+        std::erase_if(m_arCompletionCandidates, tExpired);
+        if (m_arCompletionCandidates.empty())
+        {
             ClearCompletion(false);
-        } else {
-            const auto selected = std::ranges::find(
-                completion_candidates, selected_suffix, &CompletionSuggestion::suffix);
-            SelectCompletionCandidate(
-                selected == completion_candidates.end()
-                    ? 0
-                    : static_cast<std::size_t>(selected - completion_candidates.begin()));
+        }
+        else
+        {
+            const auto tSelected =
+                std::ranges::find(m_arCompletionCandidates, tSelectedSuffix, &CompletionSuggestion::suffix);
+            SelectCompletionCandidate(tSelected == m_arCompletionCandidates.end()
+                                          ? 0
+                                          : static_cast<std::size_t>(tSelected - m_arCompletionCandidates.begin()));
             ArmCompletionExpiry();
         }
-        if (old_popup.bottom > old_popup.top)
-            InvalidateRect(hwnd, &old_popup, FALSE);
+        if (tOldPopup.bottom > tOldPopup.top)
+        {
+            InvalidateRect(m_hHwnd, &tOldPopup, FALSE);
+        }
     }
 
-    terminal::ClientCompletionReason CompletionReason() const noexcept {
-        if (!client_completion_enabled)
+    terminal::ClientCompletionReason CompletionReason() const noexcept
+    {
+        if (!m_bClientCompletionEnabled)
+        {
             return terminal::ClientCompletionReason::Suspended;
-        if (completion_utf8_remaining || output_codec.has_pending_input() ||
-            State().control_sequence_incomplete())
+        }
+        if (m_nCompletionUtf8Remaining || m_tOutputCodec.has_pending_input() || State().control_sequence_incomplete())
+        {
             return terminal::ClientCompletionReason::IncompleteOutput;
-        if (client_requires_remote_line)
+        }
+        if (m_bClientRequiresRemoteLine)
+        {
             return terminal::ClientCompletionReason::InternalOutput;
-        return command_tracker.reason();
+        }
+        return m_tCommandTracker.reason();
     }
 
-    void ReportCompletionReason() noexcept {
-        const auto reason = CompletionReason();
-        if (!client_completion_enabled || reason == completion_last_reason)
+    void ReportCompletionReason() noexcept
+    {
+        const auto tReason = CompletionReason();
+        if (!m_bClientCompletionEnabled || tReason == m_tCompletionLastReason)
+        {
             return;
-        completion_last_reason = reason;
+        }
+        m_tCompletionLastReason = tReason;
         // 只记录固定原因标识，不输出命令、目录、账号或候选内容。
 #if !defined(NDEBUG) || SLINK_ENABLE_PERF_TRACE
-        OutputDebugStringA("SLink completion: ");
-        OutputDebugStringA(terminal::ClientCompletionReasonName(reason).data());
-        OutputDebugStringA("\n");
+        core::LogInfo("SLink completion: {}", terminal::ClientCompletionReasonName(tReason));
 #endif
     }
 
-    bool SuggestionFits(std::wstring_view suffix) const {
-        const auto width = terminal::InlineSuggestionColumns(suffix);
-        const auto cursor = model.cursor();
-        if (!width || !cursor.visible || cursor.column >= ColumnCount() ||
-            *width >= ColumnCount() - cursor.column)
+    bool SuggestionFits(std::wstring_view sSuffix) const
+    {
+        const auto tWidth = terminal::InlineSuggestionColumns(sSuffix);
+        const auto tCursor = m_tModel.cursor();
+        if (!tWidth || !tCursor.visible || tCursor.column >= ColumnCount() || *tWidth >= ColumnCount() - tCursor.column)
+        {
             return false;
-        const auto* line = LineAt(ViewStart() + cursor.row);
-        if (!line || line->wrapped || line->continuation ||
-            cursor.column + *width > line->cells.size())
+        }
+        const auto *pLine = LineAt(ViewStart() + tCursor.row);
+        if (!pLine || pLine->wrapped || pLine->continuation || tCursor.column + *tWidth > pLine->cells.size())
+        {
             return false;
-        for (auto column = cursor.column; column < cursor.column + *width; ++column) {
-            const auto& cell = line->cells[column];
-            if (cell.width != 1 || (cell.codepoint != U' ' && cell.codepoint != 0))
+        }
+        for (auto tColumn = tCursor.column; tColumn < tCursor.column + *tWidth; ++tColumn)
+        {
+            const auto &tCell = pLine->cells[tColumn];
+            if (tCell.width != 1 || (tCell.codepoint != U' ' && tCell.codepoint != 0))
+            {
                 return false;
+            }
         }
         return true;
     }
 
-    bool HasVisibleSuggestion() const {
-        const auto cursor = model.cursor();
-        if (completion_selected < completion_candidates.size()) {
-            const auto expiry = completion_candidates[completion_selected].expires_at;
-            if (expiry != std::chrono::steady_clock::time_point{} &&
-                std::chrono::steady_clock::now() >= expiry)
+    bool HasVisibleSuggestion() const
+    {
+        const auto tCursor = m_tModel.cursor();
+        if (m_nCompletionSelected < m_arCompletionCandidates.size())
+        {
+            const auto tExpiry = m_arCompletionCandidates[m_nCompletionSelected].expires_at;
+            if (tExpiry != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= tExpiry)
+            {
                 return false;
+            }
         }
-        return !completion_suffix.empty() && CompletionAllowed() &&
-               suggestion_revision == completion_revision && cursor.row == suggestion_cursor.row &&
-               cursor.column == suggestion_cursor.column && SuggestionFits(completion_suffix);
+        return !m_sCompletionSuffix.empty() && CompletionAllowed() && m_nSuggestionRevision == m_nCompletionRevision &&
+               tCursor.row == m_tSuggestionCursor.row && tCursor.column == m_tSuggestionCursor.column &&
+               SuggestionFits(m_sCompletionSuffix);
     }
 
-    int CompletionScale(int value) const noexcept {
-        return detail::ScaleForDpi(value, GetDpiForWindow(hwnd));
+    int CompletionScale(int nValue) const noexcept
+    {
+        return detail::ScaleForDpi(nValue, GetDpiForWindow(m_hHwnd));
     }
 
-    RECT CompletionPopupBounds() const noexcept {
-        if (!hwnd || !completion_list_open || completion_candidates.empty())
+    RECT CompletionPopupBounds() const noexcept
+    {
+        if (!m_hHwnd || !m_bCompletionListOpen || m_arCompletionCandidates.empty())
+        {
             return {};
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const auto width = (std::min)(client.right, static_cast<LONG>(CompletionScale(360)));
-        const auto height = static_cast<LONG>(completion_candidates.size()) * CompletionRowHeight();
-        if (client.right <= 0 || client.bottom < height)
+        }
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        const auto tWidth = (std::min)(tClient.right, static_cast<LONG>(CompletionScale(360)));
+        const auto tHeight = static_cast<LONG>(m_arCompletionCandidates.size()) * CompletionRowHeight();
+        if (tClient.right <= 0 || tClient.bottom < tHeight)
+        {
             return {}; // 极矮窗口只保留灰字，不越过终端边界。
-        const auto x = (std::clamp)(
-            static_cast<LONG>(suggestion_cursor.column * cell_width), 0L, client.right - width);
-        auto y = static_cast<LONG>((suggestion_cursor.row + 1) * cell_height);
-        if (y + height > client.bottom)
-            y = (std::max)(0L, static_cast<LONG>(suggestion_cursor.row * cell_height) - height);
-        return {x, y, x + width, y + height};
+        }
+        const auto tX =
+            (std::clamp)(static_cast<LONG>(m_tSuggestionCursor.column * m_nCellWidth), 0L, tClient.right - tWidth);
+        auto tY = static_cast<LONG>((m_tSuggestionCursor.row + 1) * m_nCellHeight);
+        if (tY + tHeight > tClient.bottom)
+        {
+            tY = (std::max)(0L, static_cast<LONG>(m_tSuggestionCursor.row * m_nCellHeight) - tHeight);
+        }
+        return {tX, tY, tX + tWidth, tY + tHeight};
     }
 
-    int CompletionRowHeight() const noexcept {
-        return (std::max)(cell_height, CompletionScale(24));
+    int CompletionRowHeight() const noexcept
+    {
+        return (std::max)(m_nCellHeight, CompletionScale(24));
     }
 
-    void DrawCompletionList() {
-        const auto bounds = CompletionPopupBounds();
-        if (!HasVisibleSuggestion() || bounds.bottom <= bounds.top)
+    void DrawCompletionList()
+    {
+        const auto tBounds = CompletionPopupBounds();
+        if (!HasVisibleSuggestion() || tBounds.bottom <= tBounds.top)
+        {
             return;
-        const auto saved = SaveDC(buffer_dc);
-        const auto background =
-            CreateSolidBrush(theme::IsDark() ? RGB(29, 30, 32) : RGB(248, 248, 248));
-        const auto selected =
-            CreateSolidBrush(theme::IsDark() ? RGB(53, 57, 63) : RGB(224, 230, 236));
-        const auto pen =
-            CreatePen(PS_SOLID, 1, theme::IsDark() ? RGB(68, 70, 73) : RGB(200, 202, 205));
-        SelectObject(buffer_dc, background);
-        SelectObject(buffer_dc, pen);
-        RoundRect(buffer_dc,
-                  bounds.left,
-                  bounds.top,
-                  bounds.right,
-                  bounds.bottom,
+        }
+        const auto tSaved = SaveDC(m_hBufferDc);
+        const auto tBackground = CreateSolidBrush(theme::IsDark() ? RGB(29, 30, 32) : RGB(248, 248, 248));
+        const auto tSelected = CreateSolidBrush(theme::IsDark() ? RGB(53, 57, 63) : RGB(224, 230, 236));
+        const auto tPen = CreatePen(PS_SOLID, 1, theme::IsDark() ? RGB(68, 70, 73) : RGB(200, 202, 205));
+        SelectObject(m_hBufferDc, tBackground);
+        SelectObject(m_hBufferDc, tPen);
+        RoundRect(m_hBufferDc,
+                  tBounds.left,
+                  tBounds.top,
+                  tBounds.right,
+                  tBounds.bottom,
                   CompletionScale(6),
                   CompletionScale(6));
-        IntersectClipRect(
-            buffer_dc, bounds.left + 1, bounds.top + 1, bounds.right - 1, bounds.bottom - 1);
-        SelectObject(buffer_dc, font);
-        SetBkMode(buffer_dc, TRANSPARENT);
-        SetTextColor(buffer_dc, TerminalForeground());
-        for (std::size_t index = 0; index < completion_candidates.size(); ++index) {
-            RECT row{bounds.left + 1,
-                     bounds.top + static_cast<LONG>(index) * CompletionRowHeight(),
-                     bounds.right - 1,
-                     bounds.top + static_cast<LONG>(index + 1) * CompletionRowHeight()};
-            if (index == completion_selected)
-                FillRect(buffer_dc, &row, selected);
-            row.left += CompletionScale(8);
-            row.right -= CompletionScale(8);
-            const auto& text = completion_candidates[index].suffix;
-            DrawTextW(buffer_dc,
-                      text.data(),
-                      static_cast<int>(text.size()),
-                      &row,
+        IntersectClipRect(m_hBufferDc, tBounds.left + 1, tBounds.top + 1, tBounds.right - 1, tBounds.bottom - 1);
+        SelectObject(m_hBufferDc, m_hFont);
+        SetBkMode(m_hBufferDc, TRANSPARENT);
+        SetTextColor(m_hBufferDc, TerminalForeground());
+        for (std::size_t nIndex = 0; nIndex < m_arCompletionCandidates.size(); ++nIndex)
+        {
+            RECT tRow{tBounds.left + 1,
+                      tBounds.top + static_cast<LONG>(nIndex) * CompletionRowHeight(),
+                      tBounds.right - 1,
+                      tBounds.top + static_cast<LONG>(nIndex + 1) * CompletionRowHeight()};
+            if (nIndex == m_nCompletionSelected)
+            {
+                FillRect(m_hBufferDc, &tRow, tSelected);
+            }
+            tRow.left += CompletionScale(8);
+            tRow.right -= CompletionScale(8);
+            const auto &tText = m_arCompletionCandidates[nIndex].suffix;
+            DrawTextW(m_hBufferDc,
+                      tText.data(),
+                      static_cast<int>(tText.size()),
+                      &tRow,
                       DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
-        RestoreDC(buffer_dc, saved);
-        DeleteObject(pen);
-        DeleteObject(selected);
-        DeleteObject(background);
+        RestoreDC(m_hBufferDc, tSaved);
+        DeleteObject(tPen);
+        DeleteObject(tSelected);
+        DeleteObject(tBackground);
     }
 
-    void SelectCompletionCandidate(std::size_t index) {
-        if (index >= completion_candidates.size())
+    void SelectCompletionCandidate(std::size_t nIndex)
+    {
+        if (nIndex >= m_arCompletionCandidates.size())
+        {
             return;
+        }
         // 先完成可能失败的复制，再替换当前候选，避免留下半个接受入口。
-        auto suffix = completion_candidates[index].suffix;
-        TemporaryTextWiper wipe{suffix};
-        auto accept = completion_candidates[index].accept;
-        auto reject = completion_candidates[index].reject;
-        if (!completion_suffix.empty())
-            SecureZeroMemory(completion_suffix.data(), completion_suffix.size() * sizeof(wchar_t));
-        completion_suffix.swap(suffix);
-        completion_accept = std::move(accept);
-        completion_reject = std::move(reject);
-        completion_selected = index;
-        RECT row{0,
-                 static_cast<LONG>(suggestion_cursor.row * cell_height),
-                 static_cast<LONG>(ColumnCount() * cell_width),
-                 static_cast<LONG>((suggestion_cursor.row + 1) * cell_height)};
-        InvalidateRect(hwnd, &row, FALSE);
-        const auto popup = CompletionPopupBounds();
-        InvalidateRect(hwnd, &popup, FALSE);
+        auto tSuffix = m_arCompletionCandidates[nIndex].suffix;
+        TTemporaryTextWiper tWipe{tSuffix};
+        auto tAccept = m_arCompletionCandidates[nIndex].accept;
+        auto tReject = m_arCompletionCandidates[nIndex].reject;
+        if (!m_sCompletionSuffix.empty())
+        {
+            SecureZeroMemory(m_sCompletionSuffix.data(), m_sCompletionSuffix.size() * sizeof(wchar_t));
+        }
+        m_sCompletionSuffix.swap(tSuffix);
+        m_tCompletionAccept = std::move(tAccept);
+        m_tCompletionReject = std::move(tReject);
+        m_nCompletionSelected = nIndex;
+        RECT tRow{0,
+                  static_cast<LONG>(m_tSuggestionCursor.row * m_nCellHeight),
+                  static_cast<LONG>(ColumnCount() * m_nCellWidth),
+                  static_cast<LONG>((m_tSuggestionCursor.row + 1) * m_nCellHeight)};
+        InvalidateRect(m_hHwnd, &tRow, FALSE);
+        const auto tPopup = CompletionPopupBounds();
+        InvalidateRect(m_hHwnd, &tPopup, FALSE);
     }
 
-    bool AcceptCompletion() noexcept {
-        const std::weak_ptr<int> lifetime = window_lifetime;
-        try {
+    bool AcceptCompletion() noexcept
+    {
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
+        try
+        {
             ProcessPendingFeeds();
             if (lifetime.expired())
+            {
                 return true;
+            }
             if (!HasVisibleSuggestion())
+            {
                 return false;
-            storage::SensitiveOperationScope sensitive;
-            auto accept = std::move(completion_accept);
-            const auto revision = suggestion_revision;
+            }
+            storage::SensitiveOperationScope tSensitive;
+            auto tAccept = std::move(m_tCompletionAccept);
+            const auto tRevision = m_nSuggestionRevision;
             ClearCompletion(false);
-            const bool accepted = accept && accept(revision);
+            const bool bAccepted = tAccept && tAccept(tRevision);
             if (lifetime.expired())
+            {
                 return true;
-            if (accepted) {
+            }
+            if (bAccepted)
+            {
                 ClearCompletion();
                 return true;
             }
-        } catch (...) {
+        }
+        catch (...)
+        {
             if (lifetime.expired())
+            {
                 return true;
+            }
             // 回调可能已经入队；异常只能吞掉按键，不能再补发方向键。
-            command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+            m_tCommandTracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
             ClearCompletion();
-            OutputDebugStringW(L"SLink: completion acceptance was suspended.\n");
+            core::LogWarn(L"SLink: completion acceptance was suspended.\n");
             return true;
         }
         return false;
     }
 
-    void DrawCompletion(ID2D1DCRenderTarget* target, ID2D1SolidColorBrush* brush) {
+    void DrawCompletion(ID2D1DCRenderTarget *pTarget, ID2D1SolidColorBrush *pBrush)
+    {
         if (!HasVisibleSuggestion())
+        {
             return;
-        const COLORREF color = theme::IsDark() ? RGB(127, 130, 135) : RGB(122, 125, 129);
-        brush->SetColor(D2D1::ColorF(
-            GetRValue(color) / 255.0F, GetGValue(color) / 255.0F, GetBValue(color) / 255.0F));
-        auto column = suggestion_cursor.column;
-        for (const auto ch : completion_suffix) {
-            const auto width = *terminal::InlineSuggestionColumns(std::wstring_view(&ch, 1));
-            const auto rect =
-                D2D1::RectF(static_cast<float>(column * cell_width),
-                            static_cast<float>(suggestion_cursor.row * cell_height),
-                            static_cast<float>((column + width) * cell_width),
-                            static_cast<float>((suggestion_cursor.row + 1) * cell_height));
-            target->DrawTextW(&ch,
-                              1,
-                              width == 2 ? cjk_formats[0] : mono_formats[0],
-                              rect,
-                              brush,
-                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            column += width;
+        }
+        const COLORREF tColor = theme::IsDark() ? RGB(127, 130, 135) : RGB(122, 125, 129);
+        pBrush->SetColor(
+            D2D1::ColorF(GetRValue(tColor) / 255.0F, GetGValue(tColor) / 255.0F, GetBValue(tColor) / 255.0F));
+        auto tColumn = m_tSuggestionCursor.column;
+        for (const auto tCh : m_sCompletionSuffix)
+        {
+            const auto tWidth = *terminal::InlineSuggestionColumns(std::wstring_view(&tCh, 1));
+            const auto tRect = D2D1::RectF(static_cast<float>(tColumn * m_nCellWidth),
+                                           static_cast<float>(m_tSuggestionCursor.row * m_nCellHeight),
+                                           static_cast<float>((tColumn + tWidth) * m_nCellWidth),
+                                           static_cast<float>((m_tSuggestionCursor.row + 1) * m_nCellHeight));
+            pTarget->DrawTextW(&tCh,
+                               1,
+                               tWidth == 2 ? m_pCjkFormats[0] : m_pMonoFormats[0],
+                               tRect,
+                               pBrush,
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            tColumn += tWidth;
         }
     }
 
-    void DrawCompletionGdi() {
+    void DrawCompletionGdi()
+    {
         if (!HasVisibleSuggestion())
+        {
             return;
-        SetTextColor(buffer_dc, theme::IsDark() ? RGB(127, 130, 135) : RGB(122, 125, 129));
-        SetBkMode(buffer_dc, TRANSPARENT);
-        auto column = suggestion_cursor.column;
-        for (const auto ch : completion_suffix) {
-            const auto width = *terminal::InlineSuggestionColumns(std::wstring_view(&ch, 1));
-            const auto previous = SelectObject(buffer_dc, width == 2 ? cjk_font : font);
-            const RECT rect{static_cast<LONG>(column * cell_width),
-                            static_cast<LONG>(suggestion_cursor.row * cell_height),
-                            static_cast<LONG>((column + width) * cell_width),
-                            static_cast<LONG>((suggestion_cursor.row + 1) * cell_height)};
-            ExtTextOutW(buffer_dc, rect.left, rect.top, ETO_CLIPPED, &rect, &ch, 1, nullptr);
-            SelectObject(buffer_dc, previous);
-            column += width;
+        }
+        SetTextColor(m_hBufferDc, theme::IsDark() ? RGB(127, 130, 135) : RGB(122, 125, 129));
+        SetBkMode(m_hBufferDc, TRANSPARENT);
+        auto tColumn = m_tSuggestionCursor.column;
+        for (const auto tCh : m_sCompletionSuffix)
+        {
+            const auto tWidth = *terminal::InlineSuggestionColumns(std::wstring_view(&tCh, 1));
+            const auto tPrevious = SelectObject(m_hBufferDc, tWidth == 2 ? m_hCjkFont : m_hFont);
+            const RECT tRect{static_cast<LONG>(tColumn * m_nCellWidth),
+                             static_cast<LONG>(m_tSuggestionCursor.row * m_nCellHeight),
+                             static_cast<LONG>((tColumn + tWidth) * m_nCellWidth),
+                             static_cast<LONG>((m_tSuggestionCursor.row + 1) * m_nCellHeight)};
+            ExtTextOutW(m_hBufferDc, tRect.left, tRect.top, ETO_CLIPPED, &tRect, &tCh, 1, nullptr);
+            SelectObject(m_hBufferDc, tPrevious);
+            tColumn += tWidth;
         }
     }
 
-    void ReleaseBackBuffer() noexcept {
-        if (hwnd)
-            KillTimer(hwnd, kHiddenBufferTimerId);
-        hidden_buffer_deadline = {};
-        if (buffer_dc && buffer_previous_bitmap) {
-            SelectObject(buffer_dc, buffer_previous_bitmap);
+    void ReleaseBackBuffer() noexcept
+    {
+        if (m_hHwnd)
+        {
+            KillTimer(m_hHwnd, tKHiddenBufferTimerId);
         }
-        if (buffer_bitmap) {
-            DeleteObject(buffer_bitmap);
+        m_tHiddenBufferDeadline = {};
+        if (m_hBufferDc && m_hBufferPreviousBitmap)
+        {
+            SelectObject(m_hBufferDc, m_hBufferPreviousBitmap);
         }
-        if (buffer_dc) {
-            DeleteDC(buffer_dc);
+        if (m_hBufferBitmap)
+        {
+            DeleteObject(m_hBufferBitmap);
         }
-        buffer_dc = nullptr;
-        buffer_bitmap = nullptr;
-        buffer_previous_bitmap = nullptr;
-        buffer_width = 0;
-        buffer_height = 0;
+        if (m_hBufferDc)
+        {
+            DeleteDC(m_hBufferDc);
+        }
+        m_hBufferDc = nullptr;
+        m_hBufferBitmap = nullptr;
+        m_hBufferPreviousBitmap = nullptr;
+        m_nBufferWidth = 0;
+        m_nBufferHeight = 0;
     }
 
-    void ScheduleOsc52Confirmation() noexcept {
-        if (!hwnd || host_move_depth || processing_feeds || osc52_confirmation_active ||
-            osc52_confirmation_posted || pending_osc52.empty())
+    void ScheduleOsc52Confirmation() noexcept
+    {
+        if (!m_hHwnd || m_nHostMoveDepth || m_bProcessingFeeds || m_bOsc52ConfirmationActive ||
+            m_bOsc52ConfirmationPosted || m_arPendingOsc52.empty())
+        {
             return;
-        if (any_osc52_confirmation_active) {
-            if (osc52_waiting_for_confirmation)
+        }
+        if (bAnyOsc52ConfirmationActive)
+        {
+            if (m_bOsc52WaitingForConfirmation)
+            {
                 return;
-            std::size_t count{};
-            for (std::size_t index = 0; index < osc52_waiting_controls.size(); ++index) {
-                auto& waiting = osc52_waiting_controls[index];
-                if (!waiting.owner || waiting.lifetime.expired())
+            }
+            std::size_t nCount{};
+            for (std::size_t nIndex = 0; nIndex < arOsc52WaitingControls.size(); ++nIndex)
+            {
+                auto &tWaiting = arOsc52WaitingControls[nIndex];
+                if (!tWaiting.m_pOwner || tWaiting.m_pLifetime.expired())
+                {
                     continue;
-                if (count != index)
-                    osc52_waiting_controls[count] = std::move(waiting);
-                ++count;
+                }
+                if (nCount != nIndex)
+                {
+                    arOsc52WaitingControls[nCount] = std::move(tWaiting);
+                }
+                ++nCount;
             }
-            for (std::size_t index = count; index < osc52_waiting_controls.size(); ++index)
-                osc52_waiting_controls[index] = {};
-            if (count == osc52_waiting_controls.size()) {
-                std::vector<terminal::TerminalEvent>{}.swap(pending_osc52);
-                pending_osc52_bytes = 0;
+            for (std::size_t nIndex = nCount; nIndex < arOsc52WaitingControls.size(); ++nIndex)
+            {
+                arOsc52WaitingControls[nIndex] = {};
+            }
+            if (nCount == arOsc52WaitingControls.size())
+            {
+                std::vector<terminal::TerminalEvent>{}.swap(m_arPendingOsc52);
+                m_nPendingOsc52Bytes = 0;
                 return;
             }
-            osc52_waiting_controls[count] = {this, window_lifetime};
-            osc52_waiting_for_confirmation = true;
+            arOsc52WaitingControls[nCount] = {this, m_pWindowLifetime};
+            m_bOsc52WaitingForConfirmation = true;
             return;
         }
-        osc52_confirmation_posted = PostMessageW(hwnd, kOsc52ConfirmationMessage, 0, 0) != FALSE;
-        if (!osc52_confirmation_posted) {
+        m_bOsc52ConfirmationPosted = PostMessageW(m_hHwnd, nKOsc52ConfirmationMessage, 0, 0) != FALSE;
+        if (!m_bOsc52ConfirmationPosted)
+        {
             // 资源耗尽时安全拒绝，不能让下一次无关输入突然弹出旧确认。
-            std::vector<terminal::TerminalEvent>{}.swap(pending_osc52);
-            pending_osc52_bytes = 0;
-            OutputDebugStringW(L"SLink: clipboard confirmation notification was not accepted.\n");
+            std::vector<terminal::TerminalEvent>{}.swap(m_arPendingOsc52);
+            m_nPendingOsc52Bytes = 0;
+            core::LogWarn(L"SLink: clipboard confirmation notification was not accepted.\n");
         }
     }
 
-    void FinishProcessingFeeds() noexcept {
-        processing_feeds = false;
-        const bool more_feeds = output.Finish();
-        if (more_feeds && hwnd) {
-            if (!TerminalFeedScheduler::Current().Request(hwnd)) {
+    void FinishProcessingFeeds() noexcept
+    {
+        m_bProcessingFeeds = false;
+        const bool bMoreFeeds = m_tOutput.Finish();
+        if (bMoreFeeds && m_hHwnd)
+        {
+            if (!CTerminalFeedScheduler::Current().Request(m_hHwnd))
+            {
                 // 注册/timer资源不足时仍保留原来的有界timer兜底，不阻止新终端创建。
-                feed_timer_armed =
-                    SetTimer(hwnd, kFeedContinueTimerId, kFeedContinueMs, nullptr) != 0;
-                if (!feed_timer_armed && !PostMessageW(hwnd, kFeedMessage, 0, 0))
-                    output.NotificationFailed();
+                m_bFeedTimerArmed = SetTimer(m_hHwnd, tKFeedContinueTimerId, nKFeedContinueMs, nullptr) != 0;
+                if (!m_bFeedTimerArmed && !PostMessageW(m_hHwnd, nKFeedMessage, 0, 0))
+                {
+                    m_tOutput.NotificationFailed();
+                }
             }
-        } else {
-            TerminalFeedScheduler::Current().Complete(hwnd);
-            feed_overflow_reported = false;
+        }
+        else
+        {
+            CTerminalFeedScheduler::Current().Complete(m_hHwnd);
+            m_bFeedOverflowReported = false;
         }
         ScheduleOsc52Confirmation();
     }
 
     // 队列层只负责有界取片和原子记账，不调用解析器、绘制或任何外部回调。
-    bool TakePendingFeed(PendingFeed& item, bool& overflow) {
-        return output.Take(item, overflow);
+    bool TakePendingFeed(PendingFeed &tItem, bool &bOverflow)
+    {
+        return m_tOutput.Take(tItem, bOverflow);
     }
 
-    std::size_t ProcessPendingFeeds(bool scheduled = false) {
-        core::PerfScope timing("terminal_ui_output_slice");
-        if (processing_feeds)
+    std::size_t ProcessPendingFeeds(bool bScheduled = false)
+    {
+        core::PerfScope tTiming("terminal_ui_output_slice");
+        if (m_bProcessingFeeds)
+        {
             return 0;
-        if (feed_timer_armed) {
-            KillTimer(hwnd, kFeedContinueTimerId);
-            feed_timer_armed = false;
         }
-        processing_feeds = true;
-        struct FeedScope {
-            Impl* self;
-            std::weak_ptr<int> lifetime;
-            ~FeedScope() {
-                if (!lifetime.expired())
-                    self->FinishProcessingFeeds();
+        if (m_bFeedTimerArmed)
+        {
+            KillTimer(m_hHwnd, tKFeedContinueTimerId);
+            m_bFeedTimerArmed = false;
+        }
+        m_bProcessingFeeds = true;
+        struct TFeedScope
+        {
+            Impl *m_pSelf;
+            std::weak_ptr<int> m_pLifetime;
+            ~TFeedScope()
+            {
+                if (!m_pLifetime.expired())
+                {
+                    m_pSelf->FinishProcessingFeeds();
+                }
             }
-        } scope{this, window_lifetime};
-        const auto tracker_before = command_tracker.revision();
-        const auto deadline = std::chrono::steady_clock::now() + kFeedSliceTime;
-        std::size_t consumed{};
-        unsigned items{};
-        bool processed{};
-        const auto byte_budget =
-            scheduled ? terminal::TerminalOutputQueue::kParseBytes : kFeedSliceBytes;
-        while (items < 32 && consumed < byte_budget) {
-            PendingFeed item;
-            bool overflow{};
-            const bool has_item = TakePendingFeed(item, overflow);
-            consumed += item.bytes.size() - item.offset;
-            if (!has_item && !overflow)
+        } tScope{this, m_pWindowLifetime};
+        const auto tTrackerBefore = m_tCommandTracker.revision();
+        const auto tDeadline = std::chrono::steady_clock::now() + tKFeedSliceTime;
+        std::size_t nConsumed{};
+        unsigned nItems{};
+        bool bProcessed{};
+        const auto tByteBudget = bScheduled ? terminal::TerminalOutputQueue::kParseBytes : nKFeedSliceBytes;
+        while (nItems < 32 && nConsumed < tByteBudget)
+        {
+            PendingFeed tItem;
+            bool bOverflow{};
+            const bool bHasItem = TakePendingFeed(tItem, bOverflow);
+            nConsumed += tItem.bytes.size() - tItem.offset;
+            if (!bHasItem && !bOverflow)
+            {
                 break;
-            processed = true;
-            ++items;
-            if (overflow) {
-                command_tracker.Suspend();
-                client_requires_remote_line = true;
-                completion_utf8_remaining = 0;
-                output_codec.Reset();
+            }
+            bProcessed = true;
+            ++nItems;
+            if (bOverflow)
+            {
+                m_tCommandTracker.Suspend();
+                m_bClientRequiresRemoteLine = true;
+                m_nCompletionUtf8Remaining = 0;
+                m_tOutputCodec.Reset();
                 // 丢掉原始字节会破坏半条ANSI/OSC和多字节字符。CAN取消旧控制串，
                 // 不清屏/不清历史；同一轮洪泛只提示一次，避免提示本身再次刷屏。
                 FeedUtf8OnUiThread("\x18");
-                if (scope.lifetime.expired())
-                    return consumed;
-                if (!feed_overflow_reported) {
-                    feed_overflow_reported = true;
+                if (tScope.m_pLifetime.expired())
+                {
+                    return nConsumed;
+                }
+                if (!m_bFeedOverflowReported)
+                {
+                    m_bFeedOverflowReported = true;
                     FeedUtf8OnUiThread("\r\n[SLink：终端输出过快，"
                                        "已丢弃最早的待绘制数据以限制内存占用。]\r\n");
-                    if (scope.lifetime.expired())
-                        return consumed;
+                    if (tScope.m_pLifetime.expired())
+                    {
+                        return nConsumed;
+                    }
                 }
             }
-            if (!has_item)
+            if (!bHasItem)
+            {
                 break;
-            if (item.kind == FeedKind::encoding_switch) {
+            }
+            if (tItem.kind == FeedKind::encoding_switch)
+            {
                 ClearCompletion();
-                command_tracker.Suspend();
-                completion_utf8_remaining = 0;
-                model.discard_incomplete_text();
+                m_tCommandTracker.Suspend();
+                m_nCompletionUtf8Remaining = 0;
+                m_tModel.discard_incomplete_text();
                 // SetEncoding 会清掉旧字符集未完成的尾部。事件与传输数据使用同一
                 // 队列排序，因此切换不会反向影响已经到达的旧编码字节。
-                output_codec.SetEncoding(item.encoding);
-                auto callback = transport_encoding_callback;
-                if (callback)
-                    callback();
-                if (scope.lifetime.expired())
-                    return consumed;
-            } else {
-                const auto bytes = std::string_view(item.bytes).substr(item.offset);
-                if (item.kind == FeedKind::utf8) {
-                    FeedUtf8OnUiThread(bytes);
-                } else {
-                    // 编码事件与字节保持原始顺序，即使跨多个时间片也不能串编码。
-                    output_codec.SetEncoding(item.encoding);
-                    if (std::string decoded = output_codec.DecodeTransport(bytes); !decoded.empty())
-                        FeedUtf8OnUiThread(decoded, true);
+                m_tOutputCodec.SetEncoding(tItem.encoding);
+                auto tCallback = m_tTransportEncodingCallback;
+                if (tCallback)
+                {
+                    tCallback();
+                }
+                if (tScope.m_pLifetime.expired())
+                {
+                    return nConsumed;
                 }
             }
-            if (scope.lifetime.expired())
-                return consumed;
-            if (std::chrono::steady_clock::now() >= deadline)
+            else
+            {
+                const auto tBytes = std::string_view(tItem.bytes).substr(tItem.offset);
+                if (tItem.kind == FeedKind::utf8)
+                {
+                    FeedUtf8OnUiThread(tBytes);
+                }
+                else
+                {
+                    // 编码事件与字节保持原始顺序，即使跨多个时间片也不能串编码。
+                    m_tOutputCodec.SetEncoding(tItem.encoding);
+                    if (std::string sDecoded = m_tOutputCodec.DecodeTransport(tBytes); !sDecoded.empty())
+                    {
+                        FeedUtf8OnUiThread(sDecoded, true);
+                    }
+                }
+            }
+            if (tScope.m_pLifetime.expired())
+            {
+                return nConsumed;
+            }
+            if (std::chrono::steady_clock::now() >= tDeadline)
+            {
                 break;
+            }
         }
 
-        if (processed && client_completion_enabled &&
-            command_tracker.revision() != tracker_before && command_tracker.queryable())
+        if (bProcessed && m_bClientCompletionEnabled && m_tCommandTracker.revision() != tTrackerBefore &&
+            m_tCommandTracker.queryable())
+        {
             ScheduleCompletion();
+        }
         // 已累加真实damage，交给Windows合并WM_PAINT；不再每片强制UpdateWindow。
-        return consumed;
+        return nConsumed;
     }
 
-    void QueueEncodingSwitch(const terminal::TerminalEncoding encoding) {
-        if (!hwnd) {
-            (void)output.ChangeEncoding(encoding, false);
+    void QueueEncodingSwitch(const terminal::TerminalEncoding tEncoding)
+    {
+        if (!m_hHwnd)
+        {
+            (void)m_tOutput.ChangeEncoding(tEncoding, false);
             return;
         }
-        const bool on_ui_thread = GetCurrentThreadId() == ui_thread;
-        const auto admission = output.ChangeEncoding(encoding);
-        if (!admission.accepted)
+        const bool bOnUiThread = GetCurrentThreadId() == m_nUiThread;
+        const auto tAdmission = m_tOutput.ChangeEncoding(tEncoding);
+        if (!tAdmission.accepted)
+        {
             return;
-        if (on_ui_thread) {
+        }
+        if (bOnUiThread)
+        {
             ProcessPendingFeeds();
             return;
         }
-        if (admission.notify && !PostMessageW(hwnd, kFeedMessage, 0, 0))
-            output.NotificationFailed();
+        if (tAdmission.notify && !PostMessageW(m_hHwnd, nKFeedMessage, 0, 0))
+        {
+            m_tOutput.NotificationFailed();
+        }
     }
 
-    void QueueFeed(const FeedKind kind, const std::string_view bytes) {
-        if (!hwnd || bytes.empty()) {
+    void QueueFeed(const FeedKind tKind, const std::string_view sBytes)
+    {
+        if (!m_hHwnd || sBytes.empty())
+        {
             return;
         }
-        const bool on_ui_thread = GetCurrentThreadId() == ui_thread;
-        terminal::TerminalOutputQueue::Admission admission;
-        try {
-            admission = output.Push(kind, bytes);
-        } catch (...) {
+        const bool bOnUiThread = GetCurrentThreadId() == m_nUiThread;
+        terminal::TerminalOutputQueue::Admission tAdmission;
+        try
+        {
+            tAdmission = m_tOutput.Push(tKind, sBytes);
+        }
+        catch (...)
+        {
             // Push已在自己的临界区撤销半次入队并标记重同步。这里只补UI通知；
             // 不能再清队列，否则会擦掉锁释放后其它生产者成功入队的新输出。
-            if (!PostMessageW(hwnd, kFeedMessage, 0, 0))
-                output.NotificationFailed();
+            if (!PostMessageW(m_hHwnd, nKFeedMessage, 0, 0))
+            {
+                m_tOutput.NotificationFailed();
+            }
             throw;
         }
-        if (!admission.accepted)
+        if (!tAdmission.accepted)
+        {
             return;
-        if (on_ui_thread) {
+        }
+        if (bOnUiThread)
+        {
             ProcessPendingFeeds();
             return;
         }
-        if (admission.notify && !PostMessageW(hwnd, kFeedMessage, 0, 0))
-            output.NotificationFailed();
+        if (tAdmission.notify && !PostMessageW(m_hHwnd, nKFeedMessage, 0, 0))
+        {
+            m_tOutput.NotificationFailed();
+        }
     }
 
-    void ApplyTheme() {
+    void ApplyTheme()
+    {
         ClearCompletion();
-        find_bar.ApplyTheme();
-        DeleteObject(background_brush);
-        background_brush = CreateSolidBrush(TerminalBackground());
+        m_tFindBar.ApplyTheme();
+        DeleteObject(m_hBackgroundBrush);
+        m_hBackgroundBrush = CreateSolidBrush(TerminalBackground());
         ReleaseBackBuffer();
-        InvalidateRect(hwnd, nullptr, TRUE);
+        InvalidateRect(m_hHwnd, nullptr, TRUE);
     }
 
-    bool EnsureD2dResources() {
-        if (!mono_formats[0]) {
+    bool EnsureD2dResources()
+    {
+        if (!m_pMonoFormats[0])
+        {
             RecreateDirectWriteFormats();
         }
-        return mono_formats[0] && cjk_formats[0];
+        return m_pMonoFormats[0] && m_pCjkFormats[0];
     }
 
-    void RecreateDirectWriteFormats() {
-        IDWriteFactory* dwrite_factory = detail::SharedDWriteFactory();
-        if (!dwrite_factory) {
+    void RecreateDirectWriteFormats()
+    {
+        IDWriteFactory *pDwriteFactory = detail::SharedDWriteFactory();
+        if (!pDwriteFactory)
+        {
             return;
         }
-        for (IDWriteTextFormat*& format : mono_formats) {
-            if (format) {
-                format->Release();
-                format = nullptr;
+        for (IDWriteTextFormat *&tFormat : m_pMonoFormats)
+        {
+            if (tFormat)
+            {
+                tFormat->Release();
+                tFormat = nullptr;
             }
         }
-        for (IDWriteTextFormat*& format : cjk_formats) {
-            if (format) {
-                format->Release();
-                format = nullptr;
+        for (IDWriteTextFormat *&tFormat : m_pCjkFormats)
+        {
+            if (tFormat)
+            {
+                tFormat->Release();
+                tFormat = nullptr;
             }
         }
-        const float size =
-            static_cast<float>(MulDiv(11, static_cast<int>(detail::WindowDpi(hwnd)), 72));
-        for (int bold = 0; bold < 2; ++bold) {
-            const DWRITE_FONT_WEIGHT weight =
-                bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
-            dwrite_factory->CreateTextFormat(L"Consolas",
+        const float fSize = static_cast<float>(MulDiv(11, static_cast<int>(detail::WindowDpi(m_hHwnd)), 72));
+        for (int nBold = 0; nBold < 2; ++nBold)
+        {
+            const DWRITE_FONT_WEIGHT tWeight = nBold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+            pDwriteFactory->CreateTextFormat(L"Consolas",
                                              nullptr,
-                                             weight,
+                                             tWeight,
                                              DWRITE_FONT_STYLE_NORMAL,
                                              DWRITE_FONT_STRETCH_NORMAL,
-                                             size,
+                                             fSize,
                                              L"en-US",
-                                             &mono_formats[bold]);
-            dwrite_factory->CreateTextFormat(L"Microsoft YaHei UI",
+                                             &m_pMonoFormats[nBold]);
+            pDwriteFactory->CreateTextFormat(L"Microsoft YaHei UI",
                                              nullptr,
-                                             weight,
+                                             tWeight,
                                              DWRITE_FONT_STYLE_NORMAL,
                                              DWRITE_FONT_STRETCH_NORMAL,
-                                             size,
+                                             fSize,
                                              L"zh-CN",
-                                             &cjk_formats[bold]);
+                                             &m_pCjkFormats[nBold]);
         }
-        for (IDWriteTextFormat* format :
-             {mono_formats[0], mono_formats[1], cjk_formats[0], cjk_formats[1]}) {
-            if (format) {
-                format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,
-                                       static_cast<float>(cell_height),
-                                       static_cast<float>(cell_height) * 0.78F);
+        for (IDWriteTextFormat *pFormat : {m_pMonoFormats[0], m_pMonoFormats[1], m_pCjkFormats[0], m_pCjkFormats[1]})
+        {
+            if (pFormat)
+            {
+                pFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                pFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                pFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                pFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                                        static_cast<float>(m_nCellHeight),
+                                        static_cast<float>(m_nCellHeight) * 0.78F);
             }
         }
     }
 
-    bool EnsureBackBuffer(HDC reference, int width, int height) {
-        width = std::max(1, width);
-        height = std::max(1, height);
-        if (buffer_dc && buffer_bitmap && buffer_width == width && buffer_height == height) {
+    bool EnsureBackBuffer(HDC hReference, int nWidth, int nHeight)
+    {
+        nWidth = std::max(1, nWidth);
+        nHeight = std::max(1, nHeight);
+        if (m_hBufferDc && m_hBufferBitmap && m_nBufferWidth == nWidth && m_nBufferHeight == nHeight)
+        {
             return true;
         }
         ReleaseBackBuffer();
-        buffer_dc = CreateCompatibleDC(reference);
-        if (!buffer_dc) {
+        m_hBufferDc = CreateCompatibleDC(hReference);
+        if (!m_hBufferDc)
+        {
             return false;
         }
-        buffer_bitmap = CreateCompatibleBitmap(reference, width, height);
-        if (!buffer_bitmap) {
+        m_hBufferBitmap = CreateCompatibleBitmap(hReference, nWidth, nHeight);
+        if (!m_hBufferBitmap)
+        {
             ReleaseBackBuffer();
             return false;
         }
-        buffer_previous_bitmap = reinterpret_cast<HBITMAP>(SelectObject(buffer_dc, buffer_bitmap));
-        buffer_width = width;
-        buffer_height = height;
+        m_hBufferPreviousBitmap = reinterpret_cast<HBITMAP>(SelectObject(m_hBufferDc, m_hBufferBitmap));
+        m_nBufferWidth = nWidth;
+        m_nBufferHeight = nHeight;
         return true;
     }
 
-    static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-        auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-        if (message == WM_NCCREATE) {
-            const auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
-            self = static_cast<Impl*>(create->lpCreateParams);
-            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-            self->hwnd = window;
-            self->ui_thread = GetCurrentThreadId();
+    static LRESULT CALLBACK WindowProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+    {
+        auto *pSelf = reinterpret_cast<Impl *>(GetWindowLongPtrW(hWindow, GWLP_USERDATA));
+        if (nMessage == WM_NCCREATE)
+        {
+            const auto *pCreate = reinterpret_cast<CREATESTRUCTW *>(nLparam);
+            pSelf = static_cast<Impl *>(pCreate->lpCreateParams);
+            SetWindowLongPtrW(hWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pSelf));
+            pSelf->m_hHwnd = hWindow;
+            pSelf->m_nUiThread = GetCurrentThreadId();
         }
-        if (!self) {
-            return DefWindowProcW(window, message, wparam, lparam);
+        if (!pSelf)
+        {
+            return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
         }
-        switch (message) {
-        case kOsc52ConfirmationMessage:
-            self->ProcessOsc52Confirmation();
+        switch (nMessage)
+        {
+        case nKOsc52ConfirmationMessage:
+            pSelf->ProcessOsc52Confirmation();
             return 0;
         case WM_CREATE:
-            self->RecreateFont();
-            (void)TerminalFeedScheduler::Current().Register(window, self->window_lifetime);
+            pSelf->RecreateFont();
+            (void)CTerminalFeedScheduler::Current().Register(hWindow, pSelf->m_pWindowLifetime);
             return 0;
-        case kScheduledFeedMessage:
-            try {
-                return static_cast<LRESULT>(self->ProcessPendingFeeds(true));
-            } catch (...) {
-                OutputDebugStringW(L"SLink: terminal output slice will be retried.\n");
+        case nKScheduledFeedMessage:
+            try
+            {
+                return static_cast<LRESULT>(pSelf->ProcessPendingFeeds(true));
+            }
+            catch (...)
+            {
+                core::LogWarn(L"SLink: terminal output slice will be retried.\n");
                 return 0;
             }
         case WM_SIZE:
-            if (!self->host_move_depth) {
-                const std::weak_ptr<int> lifetime = self->window_lifetime;
-                self->ResizeModel(LOWORD(lparam), HIWORD(lparam));
+            if (!pSelf->m_nHostMoveDepth)
+            {
+                const std::weak_ptr<int> lifetime = pSelf->m_pWindowLifetime;
+                pSelf->ResizeModel(LOWORD(nLparam), HIWORD(nLparam));
                 if (!lifetime.expired())
-                    self->PlaceFindBar();
+                {
+                    pSelf->PlaceFindBar();
+                }
             }
             return 0;
         case WM_TIMER:
-            if (wparam == kFeedContinueTimerId) {
+            if (nWparam == tKFeedContinueTimerId)
+            {
                 // KillTimer后可能仍有旧消息；空闲时不重新启动计时器。
-                if (self->feed_timer_armed)
-                    try {
-                        self->ProcessPendingFeeds(true);
-                    } catch (...) {
-                        OutputDebugStringW(L"SLink: fallback output slice will be retried.\n");
+                if (pSelf->m_bFeedTimerArmed)
+                {
+                    try
+                    {
+                        pSelf->ProcessPendingFeeds(true);
                     }
+                    catch (...)
+                    {
+                        core::LogWarn(L"SLink: fallback output slice will be retried.\n");
+                    }
+                }
                 return 0;
             }
-            if (wparam == kHiddenBufferTimerId) {
+            if (nWparam == tKHiddenBufferTimerId)
+            {
                 // KillTimer 不移除已排队消息；旧回收消息不能释放刚重新显示/续租的画布。
-                if (self->hidden_buffer_deadline != std::chrono::steady_clock::time_point{} &&
-                    std::chrono::steady_clock::now() >= self->hidden_buffer_deadline) {
-                    KillTimer(window, kHiddenBufferTimerId);
-                    self->hidden_buffer_deadline = {};
-                    if ((GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) == 0)
-                        self->ReleaseBackBuffer();
+                if (pSelf->m_tHiddenBufferDeadline != std::chrono::steady_clock::time_point{} &&
+                    std::chrono::steady_clock::now() >= pSelf->m_tHiddenBufferDeadline)
+                {
+                    KillTimer(hWindow, tKHiddenBufferTimerId);
+                    pSelf->m_tHiddenBufferDeadline = {};
+                    if ((GetWindowLongPtrW(hWindow, GWL_STYLE) & WS_VISIBLE) == 0)
+                    {
+                        pSelf->ReleaseBackBuffer();
+                    }
                 }
                 return 0;
             }
-            if (wparam == kCompletionExpiryTimerId) {
+            if (nWparam == tKCompletionExpiryTimerId)
+            {
                 // 只撤销过期覆盖层，不在用户闲置时持续联网重验；下次输入再查询。
-                self->ExpireCompletionCandidates();
+                pSelf->ExpireCompletionCandidates();
                 return 0;
             }
-            if (wparam == kCompletionTimerId) {
-                KillTimer(window, kCompletionTimerId);
-                const std::weak_ptr<int> lifetime = self->window_lifetime;
-                try {
-                    auto callback = self->completion_query;
-                    if (callback && self->CompletionAllowed())
-                        callback(self->completion_revision);
-                } catch (...) {
+            if (nWparam == tKCompletionTimerId)
+            {
+                KillTimer(hWindow, tKCompletionTimerId);
+                const std::weak_ptr<int> lifetime = pSelf->m_pWindowLifetime;
+                try
+                {
+                    auto tCallback = pSelf->m_nCompletionQuery;
+                    if (tCallback && pSelf->CompletionAllowed())
+                    {
+                        tCallback(pSelf->m_nCompletionRevision);
+                    }
+                }
+                catch (...)
+                {
                     if (!lifetime.expired())
-                        self->ClearCompletion();
+                    {
+                        pSelf->ClearCompletion();
+                    }
                 }
                 return 0;
             }
-            if (wparam == kResizeCommitTimerId) {
-                self->CommitPendingPtyResize();
+            if (nWparam == tKResizeCommitTimerId)
+            {
+                pSelf->CommitPendingPtyResize();
                 return 0;
             }
             break;
         case WM_DPICHANGED_AFTERPARENT:
-            if (self->host_move_depth) {
-                self->host_move_dpi_pending = true;
+            if (pSelf->m_nHostMoveDepth)
+            {
+                pSelf->m_bHostMoveDpiPending = true;
                 return 0;
             }
-            self->RecreateFont();
-            self->find_bar.ApplyTheme();
-            self->PlaceFindBar();
+            pSelf->RecreateFont();
+            pSelf->m_tFindBar.ApplyTheme();
+            pSelf->PlaceFindBar();
             {
-                const std::weak_ptr<int> lifetime = self->window_lifetime;
-                self->ResizeFromClient();
+                const std::weak_ptr<int> lifetime = pSelf->m_pWindowLifetime;
+                pSelf->ResizeFromClient();
                 if (!lifetime.expired())
-                    InvalidateRect(window, nullptr, TRUE);
+                {
+                    InvalidateRect(hWindow, nullptr, TRUE);
+                }
             }
             return 0;
         case WM_PAINT:
-            self->Paint();
+            pSelf->Paint();
             return 0;
         case WM_ERASEBKGND:
             return 1;
@@ -1256,667 +1560,767 @@ struct TerminalControl::Impl {
             return DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            if (self->OnKeyDown(wparam, (lparam & (LPARAM{1} << 30)) != 0)) {
+            if (pSelf->OnKeyDown(nWparam, (nLparam & (LPARAM{1} << 30)) != 0))
+            {
                 return 0;
             }
             break;
         case WM_CHAR:
-            self->OnCharacter(static_cast<wchar_t>(wparam));
+            pSelf->OnCharacter(static_cast<wchar_t>(nWparam));
             return 0;
         case WM_SYSCHAR:
-            self->OnSystemCharacter(static_cast<wchar_t>(wparam));
+            pSelf->OnSystemCharacter(static_cast<wchar_t>(nWparam));
             return 0;
         case WM_SETFOCUS:
-            self->ScheduleCompletion();
-            InvalidateRect(window, nullptr, FALSE);
+            pSelf->ScheduleCompletion();
+            InvalidateRect(hWindow, nullptr, FALSE);
             break;
         case WM_KILLFOCUS:
-            self->ClearCompletion();
-            InvalidateRect(window, nullptr, FALSE);
+            pSelf->ClearCompletion();
+            InvalidateRect(hWindow, nullptr, FALSE);
             break;
         case WM_IME_STARTCOMPOSITION:
-            self->ime_composing = true;
-            self->ClearCompletion();
+            pSelf->m_bImeComposing = true;
+            pSelf->ClearCompletion();
             break;
         case WM_IME_ENDCOMPOSITION:
-            self->ime_composing = false;
-            self->ScheduleCompletion();
+            pSelf->m_bImeComposing = false;
+            pSelf->ScheduleCompletion();
             break;
         case WM_IME_COMPOSITION:
-            if (lparam & GCS_RESULTSTR) {
-                self->OnImeResult();
+            if (nLparam & GCS_RESULTSTR)
+            {
+                pSelf->OnImeResult();
                 return 0;
             }
             break;
-        case WM_MOUSEWHEEL: {
-            POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            ScreenToClient(window, &point);
-            self->OnMouseWheel(
-                GET_WHEEL_DELTA_WPARAM(wparam), point.x, point.y, GET_KEYSTATE_WPARAM(wparam));
+        case WM_MOUSEWHEEL:
+        {
+            POINT tPoint{GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)};
+            ScreenToClient(hWindow, &tPoint);
+            pSelf->OnMouseWheel(GET_WHEEL_DELTA_WPARAM(nWparam), tPoint.x, tPoint.y, GET_KEYSTATE_WPARAM(nWparam));
         }
             return 0;
         case WM_LBUTTONDOWN:
-            if (self->completion_list_open) {
-                const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-                const auto bounds = self->CompletionPopupBounds();
-                if (PtInRect(&bounds, point) && self->HasVisibleSuggestion()) {
-                    try {
-                        self->SelectCompletionCandidate(static_cast<std::size_t>(
-                            (point.y - bounds.top) / self->CompletionRowHeight()));
-                        (void)self->AcceptCompletion();
-                    } catch (...) {
-                        self->ClearCompletion();
+            if (pSelf->m_bCompletionListOpen)
+            {
+                const POINT tPoint{GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)};
+                const auto tBounds = pSelf->CompletionPopupBounds();
+                if (PtInRect(&tBounds, tPoint) && pSelf->HasVisibleSuggestion())
+                {
+                    try
+                    {
+                        pSelf->SelectCompletionCandidate(
+                            static_cast<std::size_t>((tPoint.y - tBounds.top) / pSelf->CompletionRowHeight()));
+                        (void)pSelf->AcceptCompletion();
+                    }
+                    catch (...)
+                    {
+                        pSelf->ClearCompletion();
                     }
                     return 0;
                 }
             }
-            self->ClearCompletion();
-            SetFocus(window);
+            pSelf->ClearCompletion();
+            SetFocus(hWindow);
             {
-                const std::weak_ptr<int> lifetime = self->window_lifetime;
-                if (self->BeginRemoteMouse(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) {
+                const std::weak_ptr<int> lifetime = pSelf->m_pWindowLifetime;
+                if (pSelf->BeginRemoteMouse(GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)))
+                {
                     if (!lifetime.expired())
-                        SetCapture(window);
+                    {
+                        SetCapture(hWindow);
+                    }
                     return 0;
                 }
             }
-            SetCapture(window);
-            self->selecting = true;
-            self->selection_has_extent = false;
-            self->selection_anchor_pixel = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            self->selection_start =
-                self->PointFromMouse(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
-            self->selection_end = self->selection_start;
-            self->selection_history_revision = self->State().scrollback_head_revision();
-            InvalidateRect(window, nullptr, FALSE);
+            SetCapture(hWindow);
+            pSelf->m_bSelecting = true;
+            pSelf->m_bSelectionHasExtent = false;
+            pSelf->m_tSelectionAnchorPixel = {GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)};
+            pSelf->m_tSelectionStart = pSelf->PointFromMouse(GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam));
+            pSelf->m_tSelectionEnd = pSelf->m_tSelectionStart;
+            pSelf->m_nSelectionHistoryRevision = pSelf->State().scrollback_head_revision();
+            InvalidateRect(hWindow, nullptr, FALSE);
             return 0;
         case WM_MOUSEMOVE:
-            if (self->OnRemoteMouseMove(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) {
+            if (pSelf->OnRemoteMouseMove(GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)))
+            {
                 return 0;
             }
-            if (self->selecting) {
-                const int x = GET_X_LPARAM(lparam);
-                const int y = GET_Y_LPARAM(lparam);
-                self->selection_has_extent = self->selection_has_extent ||
-                                             x != self->selection_anchor_pixel.x ||
-                                             y != self->selection_anchor_pixel.y;
-                self->selection_end = self->PointFromMouse(x, y);
-                InvalidateRect(window, nullptr, FALSE);
+            if (pSelf->m_bSelecting)
+            {
+                const int nX = GET_X_LPARAM(nLparam);
+                const int nY = GET_Y_LPARAM(nLparam);
+                pSelf->m_bSelectionHasExtent = pSelf->m_bSelectionHasExtent || nX != pSelf->m_tSelectionAnchorPixel.x ||
+                                               nY != pSelf->m_tSelectionAnchorPixel.y;
+                pSelf->m_tSelectionEnd = pSelf->PointFromMouse(nX, nY);
+                InvalidateRect(hWindow, nullptr, FALSE);
             }
             return 0;
         case WM_LBUTTONUP:
-            if (self->EndRemoteMouse(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam))) {
+            if (pSelf->EndRemoteMouse(GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)))
+            {
                 ReleaseCapture();
                 return 0;
             }
-            if (self->selecting) {
-                self->selecting = false;
-                const int x = GET_X_LPARAM(lparam);
-                const int y = GET_Y_LPARAM(lparam);
-                self->selection_has_extent = self->selection_has_extent ||
-                                             x != self->selection_anchor_pixel.x ||
-                                             y != self->selection_anchor_pixel.y;
-                self->selection_end = self->PointFromMouse(x, y);
+            if (pSelf->m_bSelecting)
+            {
+                pSelf->m_bSelecting = false;
+                const int nX = GET_X_LPARAM(nLparam);
+                const int nY = GET_Y_LPARAM(nLparam);
+                pSelf->m_bSelectionHasExtent = pSelf->m_bSelectionHasExtent || nX != pSelf->m_tSelectionAnchorPixel.x ||
+                                               nY != pSelf->m_tSelectionAnchorPixel.y;
+                pSelf->m_tSelectionEnd = pSelf->PointFromMouse(nX, nY);
                 ReleaseCapture();
-                InvalidateRect(window, nullptr, FALSE);
+                InvalidateRect(hWindow, nullptr, FALSE);
             }
             return 0;
         case WM_MBUTTONDOWN:
         case WM_RBUTTONDOWN:
-            SetFocus(window);
-            if (self->RemoteMouseButton(message == WM_MBUTTONDOWN ? 1 : 2,
-                                        GET_X_LPARAM(lparam),
-                                        GET_Y_LPARAM(lparam),
-                                        false)) {
+            SetFocus(hWindow);
+            if (pSelf->RemoteMouseButton(
+                    nMessage == WM_MBUTTONDOWN ? 1 : 2, GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam), false))
+            {
                 return 0;
             }
             break;
         case WM_MBUTTONUP:
         case WM_RBUTTONUP:
-            if (self->RemoteMouseButton(message == WM_MBUTTONUP ? 1 : 2,
-                                        GET_X_LPARAM(lparam),
-                                        GET_Y_LPARAM(lparam),
-                                        true)) {
+            if (pSelf->RemoteMouseButton(
+                    nMessage == WM_MBUTTONUP ? 1 : 2, GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam), true))
+            {
                 return 0;
             }
             break;
         case WM_SETCURSOR:
             SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
             return TRUE;
-        case kFeedMessage: {
+        case nKFeedMessage:
+        {
             // UI直接Feed可能已消费第一包并安排续处理；忽略那条迟到的初始唤醒。
-            if (!self->feed_timer_armed && !TerminalFeedScheduler::Current().Request(window))
-                try {
-                    self->ProcessPendingFeeds(true);
-                } catch (...) {
-                    OutputDebugStringW(L"SLink: output wake will be retried.\n");
+            if (!pSelf->m_bFeedTimerArmed && !CTerminalFeedScheduler::Current().Request(hWindow))
+            {
+                try
+                {
+                    pSelf->ProcessPendingFeeds(true);
                 }
+                catch (...)
+                {
+                    core::LogWarn(L"SLink: output wake will be retried.\n");
+                }
+            }
             return 0;
         }
         case WM_NCDESTROY:
-            TerminalFeedScheduler::Current().Remove(window);
-            self->window_lifetime.reset();
-            std::vector<terminal::TerminalEvent>{}.swap(self->pending_osc52);
-            self->pending_osc52_bytes = 0;
-            self->osc52_confirmation_posted = false;
-            self->osc52_callback = {};
-            KillTimer(window, kResizeCommitTimerId);
-            KillTimer(window, kHiddenBufferTimerId);
-            KillTimer(window, kFeedContinueTimerId);
-            self->hidden_buffer_deadline = {};
-            self->feed_timer_armed = false;
-            self->ClearCompletion();
-            self->completion_query = {};
-            self->pending_pty_resize.reset();
-            self->host_move_depth = 0;
-            self->host_move_restore_focus = false;
-            self->host_move_dpi_pending = false;
-            self->output.Shutdown();
-            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-            self->hwnd = nullptr;
+            CTerminalFeedScheduler::Current().Remove(hWindow);
+            pSelf->m_pWindowLifetime.reset();
+            std::vector<terminal::TerminalEvent>{}.swap(pSelf->m_arPendingOsc52);
+            pSelf->m_nPendingOsc52Bytes = 0;
+            pSelf->m_bOsc52ConfirmationPosted = false;
+            pSelf->m_tOsc52Callback = {};
+            KillTimer(hWindow, tKResizeCommitTimerId);
+            KillTimer(hWindow, tKHiddenBufferTimerId);
+            KillTimer(hWindow, tKFeedContinueTimerId);
+            pSelf->m_tHiddenBufferDeadline = {};
+            pSelf->m_bFeedTimerArmed = false;
+            pSelf->ClearCompletion();
+            pSelf->m_nCompletionQuery = {};
+            pSelf->m_nPendingPtyResize.reset();
+            pSelf->m_nHostMoveDepth = 0;
+            pSelf->m_bHostMoveRestoreFocus = false;
+            pSelf->m_bHostMoveDpiPending = false;
+            pSelf->m_tOutput.Shutdown();
+            SetWindowLongPtrW(hWindow, GWLP_USERDATA, 0);
+            pSelf->m_hHwnd = nullptr;
             break;
         default:
             break;
         }
-        return DefWindowProcW(window, message, wparam, lparam);
+        return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     }
 
-    static bool Register(HINSTANCE instance) {
-        WNDCLASSEXW wc{sizeof(wc)};
-        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-        wc.lpfnWndProc = &WindowProc;
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+    static bool Register(HINSTANCE instance)
+    {
+        WNDCLASSEXW tWc{sizeof(tWc)};
+        tWc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        tWc.lpfnWndProc = &WindowProc;
+        tWc.hInstance = instance;
+        tWc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
         // 画布自己按当前主题完整绘制，窗口类不持有可能在切换主题后过期的背景刷。
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = kTerminalControlClass;
-        const ATOM atom = RegisterClassExW(&wc);
-        return atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        tWc.hbrBackground = nullptr;
+        tWc.lpszClassName = chKTerminalControlClass;
+        const ATOM tAtom = RegisterClassExW(&tWc);
+        return tAtom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }
 
-    void RecreateFont() {
+    void RecreateFont()
+    {
         ClearCompletion();
-        font_dpi = detail::WindowDpi(hwnd);
-        DeleteObject(font);
-        DeleteObject(cjk_font);
-        LOGFONTW description{};
-        description.lfHeight = -MulDiv(11, static_cast<int>(detail::WindowDpi(hwnd)), 72);
-        description.lfWeight = FW_NORMAL;
-        description.lfQuality = CLEARTYPE_QUALITY;
-        description.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
-        wcscpy_s(description.lfFaceName, L"Consolas");
-        font = CreateFontIndirectW(&description);
-        description.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
-        wcscpy_s(description.lfFaceName, L"Microsoft YaHei UI");
-        cjk_font = CreateFontIndirectW(&description);
+        m_nFontDpi = detail::WindowDpi(m_hHwnd);
+        DeleteObject(m_hFont);
+        DeleteObject(m_hCjkFont);
+        LOGFONTW tDescription{};
+        tDescription.lfHeight = -MulDiv(11, static_cast<int>(detail::WindowDpi(m_hHwnd)), 72);
+        tDescription.lfWeight = FW_NORMAL;
+        tDescription.lfQuality = CLEARTYPE_QUALITY;
+        tDescription.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+        wcscpy_s(tDescription.lfFaceName, L"Consolas");
+        m_hFont = CreateFontIndirectW(&tDescription);
+        tDescription.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
+        wcscpy_s(tDescription.lfFaceName, L"Microsoft YaHei UI");
+        m_hCjkFont = CreateFontIndirectW(&tDescription);
 
-        HDC dc = GetDC(hwnd);
-        const HFONT previous = reinterpret_cast<HFONT>(SelectObject(dc, font));
-        SIZE size{};
-        GetTextExtentPoint32W(dc, L"M", 1, &size);
-        TEXTMETRICW metrics{};
-        GetTextMetricsW(dc, &metrics);
-        cell_width = std::max(1L, size.cx);
-        cell_height = std::max(1L, metrics.tmHeight + metrics.tmExternalLeading);
-        SelectObject(dc, previous);
-        ReleaseDC(hwnd, dc);
+        HDC hDc = GetDC(m_hHwnd);
+        const HFONT hPrevious = reinterpret_cast<HFONT>(SelectObject(hDc, m_hFont));
+        SIZE tSize{};
+        GetTextExtentPoint32W(hDc, L"M", 1, &tSize);
+        TEXTMETRICW tMetrics{};
+        GetTextMetricsW(hDc, &tMetrics);
+        m_nCellWidth = std::max(1L, tSize.cx);
+        m_nCellHeight = std::max(1L, tMetrics.tmHeight + tMetrics.tmExternalLeading);
+        SelectObject(hDc, hPrevious);
+        ReleaseDC(m_hHwnd, hDc);
         // 保持启动时加载字体，但不再先Ensure创建一遍后又立刻重复创建。
         RecreateDirectWriteFormats();
     }
 
-    const terminal::TerminalBuffer& State() const noexcept {
+    const terminal::TerminalBuffer &State() const noexcept
+    {
 #ifdef SLINK_USE_LIBVTERM
-        return model.fallback_state();
+        return m_tModel.fallback_state();
 #else
-        return model;
+        return m_tModel;
 #endif
     }
 
-    std::size_t HistorySize() const noexcept {
+    std::size_t HistorySize() const noexcept
+    {
         return State().scrollback_line_count();
     }
 
-    const std::deque<terminal::TerminalLine>& History() const noexcept {
+    const std::deque<terminal::TerminalLine> &History() const noexcept
+    {
         return State().scrollback();
     }
 
-    std::size_t RowCount() const noexcept {
-        return model.rows();
+    std::size_t RowCount() const noexcept
+    {
+        return m_tModel.rows();
     }
 
-    std::size_t ColumnCount() const noexcept {
-        return model.columns();
+    std::size_t ColumnCount() const noexcept
+    {
+        return m_tModel.columns();
     }
 
-    bool BracketedPaste() const noexcept {
+    bool BracketedPaste() const noexcept
+    {
         return State().bracketed_paste_enabled();
     }
 
-    std::size_t ViewStart() const noexcept {
-        const std::size_t history = HistorySize();
-        return history >= view_offset ? history - view_offset : 0;
+    std::size_t ViewStart() const noexcept
+    {
+        const std::size_t nHistory = HistorySize();
+        return nHistory >= m_nViewOffset ? nHistory - m_nViewOffset : 0;
     }
 
-    const terminal::TerminalLine* LineAt(std::size_t absolute_line) const {
-        const std::size_t history = HistorySize();
-        if (absolute_line < history) {
-            return &History()[absolute_line];
+    const terminal::TerminalLine *LineAt(std::size_t nAbsoluteLine) const
+    {
+        const std::size_t nHistory = HistorySize();
+        if (nAbsoluteLine < nHistory)
+        {
+            return &History()[nAbsoluteLine];
         }
-        const std::size_t screen_row = absolute_line - history;
-        const auto& screen = model.screen();
-        return screen_row < screen.size() ? &screen[screen_row] : nullptr;
+        const std::size_t nScreenRow = nAbsoluteLine - nHistory;
+        const auto &tScreen = m_tModel.screen();
+        return nScreenRow < tScreen.size() ? &tScreen[nScreenRow] : nullptr;
     }
 
-    bool IsSelected(std::size_t line, std::size_t column) const {
-        if (!selection_has_extent || !selection_start || !selection_end ||
-            selection_history_revision != State().scrollback_head_revision()) {
+    bool IsSelected(std::size_t nLine, std::size_t nColumn) const
+    {
+        if (!m_bSelectionHasExtent || !m_tSelectionStart || !m_tSelectionEnd ||
+            m_nSelectionHistoryRevision != State().scrollback_head_revision())
+        {
             return false;
         }
-        TextPoint begin = *selection_start;
-        TextPoint end = *selection_end;
-        if (end.line < begin.line || (end.line == begin.line && end.column < begin.column)) {
-            std::swap(begin, end);
+        TextPoint tBegin = *m_tSelectionStart;
+        TextPoint tEnd = *m_tSelectionEnd;
+        if (tEnd.m_nLine < tBegin.m_nLine || (tEnd.m_nLine == tBegin.m_nLine && tEnd.m_nColumn < tBegin.m_nColumn))
+        {
+            std::swap(tBegin, tEnd);
         }
-        if (line < begin.line || line > end.line) {
+        if (nLine < tBegin.m_nLine || nLine > tEnd.m_nLine)
+        {
             return false;
         }
-        if (begin.line == end.line) {
-            return column >= begin.column && column <= end.column;
+        if (tBegin.m_nLine == tEnd.m_nLine)
+        {
+            return nColumn >= tBegin.m_nColumn && nColumn <= tEnd.m_nColumn;
         }
-        if (line == begin.line) {
-            return column >= begin.column;
+        if (nLine == tBegin.m_nLine)
+        {
+            return nColumn >= tBegin.m_nColumn;
         }
-        if (line == end.line) {
-            return column <= end.column;
+        if (nLine == tEnd.m_nLine)
+        {
+            return nColumn <= tEnd.m_nColumn;
         }
         return true;
     }
 
-    void Paint() {
-        core::PerfScope timing("terminal_paint");
-        if (!EnsureD2dResources() || !mono_formats[0] || !cjk_formats[0]) {
+    void Paint()
+    {
+        core::PerfScope tTiming("terminal_paint");
+        if (!EnsureD2dResources() || !m_pMonoFormats[0] || !m_pCjkFormats[0])
+        {
             PaintGdi();
             return;
         }
-        model.synchronize_cursor_row();
-        PAINTSTRUCT paint{};
-        HDC window_dc = BeginPaint(hwnd, &paint);
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const bool new_buffer =
-            !buffer_bitmap || buffer_width != client.right || buffer_height != client.bottom;
-        if (!EnsureBackBuffer(window_dc, client.right, client.bottom)) {
-            EndPaint(hwnd, &paint);
+        m_tModel.synchronize_cursor_row();
+        PAINTSTRUCT tPaint{};
+        HDC hWindowDc = BeginPaint(m_hHwnd, &tPaint);
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        const bool bNewBuffer =
+            !m_hBufferBitmap || m_nBufferWidth != tClient.right || m_nBufferHeight != tClient.bottom;
+        if (!EnsureBackBuffer(hWindowDc, tClient.right, tClient.bottom))
+        {
+            EndPaint(m_hHwnd, &tPaint);
             return;
         }
-        const RECT dirty = new_buffer ? client : paint.rcPaint;
+        const RECT tDirty = bNewBuffer ? tClient : tPaint.rcPaint;
         // Render the complete terminal into an off-screen bitmap. Readline
         // repeatedly shifts a suffix by one cell while Backspace/Delete is
         // held; clearing and drawing directly on the window exposes those
         // intermediate frames and can leave the old final glyph behind.
-        FillRect(buffer_dc, &dirty, background_brush);
-        const detail::SharedDcRenderContext context =
-            detail::BindSharedDcRenderTarget(buffer_dc, client);
-        if (!context) {
-            EndPaint(hwnd, &paint);
+        FillRect(m_hBufferDc, &tDirty, m_hBackgroundBrush);
+        const detail::SharedDcRenderContext tContext = detail::BindSharedDcRenderTarget(m_hBufferDc, tClient);
+        if (!tContext)
+        {
+            EndPaint(m_hHwnd, &tPaint);
             return;
         }
-        ID2D1DCRenderTarget* render_target = context.target;
-        ID2D1SolidColorBrush* d2d_brush = context.brush;
-        render_target->BeginDraw();
-        render_target->SetTransform(D2D1::Matrix3x2F::Identity());
-        render_target->PushAxisAlignedClip(D2D1::RectF(static_cast<float>(dirty.left),
-                                                       static_cast<float>(dirty.top),
-                                                       static_cast<float>(dirty.right),
-                                                       static_cast<float>(dirty.bottom)),
+        ID2D1DCRenderTarget *pRenderTarget = tContext.target;
+        ID2D1SolidColorBrush *pD2dBrush = tContext.brush;
+        pRenderTarget->BeginDraw();
+        pRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        pRenderTarget->PushAxisAlignedClip(D2D1::RectF(static_cast<float>(tDirty.left),
+                                                       static_cast<float>(tDirty.top),
+                                                       static_cast<float>(tDirty.right),
+                                                       static_cast<float>(tDirty.bottom)),
                                            D2D1_ANTIALIAS_MODE_ALIASED);
-        const COLORREF terminal_background = TerminalBackground();
-        d2d_brush->SetColor(D2D1::ColorF(GetRValue(terminal_background) / 255.0F,
-                                         GetGValue(terminal_background) / 255.0F,
-                                         GetBValue(terminal_background) / 255.0F));
-        render_target->FillRectangle(D2D1::RectF(static_cast<float>(dirty.left),
-                                                 static_cast<float>(dirty.top),
-                                                 static_cast<float>(dirty.right),
-                                                 static_cast<float>(dirty.bottom)),
-                                     d2d_brush);
+        const COLORREF tTerminalBackground = TerminalBackground();
+        pD2dBrush->SetColor(D2D1::ColorF(GetRValue(tTerminalBackground) / 255.0F,
+                                         GetGValue(tTerminalBackground) / 255.0F,
+                                         GetBValue(tTerminalBackground) / 255.0F));
+        pRenderTarget->FillRectangle(D2D1::RectF(static_cast<float>(tDirty.left),
+                                                 static_cast<float>(tDirty.top),
+                                                 static_cast<float>(tDirty.right),
+                                                 static_cast<float>(tDirty.bottom)),
+                                     pD2dBrush);
 
-        const std::size_t start = ViewStart();
-        const std::size_t first_row =
-            static_cast<std::size_t>(std::max(0L, dirty.top) / cell_height);
-        const std::size_t last_row = std::min(
-            RowCount(),
-            static_cast<std::size_t>((std::max(0L, dirty.bottom) + cell_height - 1) / cell_height));
+        const std::size_t nStart = ViewStart();
+        const std::size_t nFirstRow = static_cast<std::size_t>(std::max(0L, tDirty.top) / m_nCellHeight);
+        const std::size_t nLastRow = std::min(
+            RowCount(), static_cast<std::size_t>((std::max(0L, tDirty.bottom) + m_nCellHeight - 1) / m_nCellHeight));
 
         // 第一遍只绘制背景。中文等宽字符会跨两个终端列，若在同一循环中交替绘制
         // “背景、字形”，后续单元格的背景可能覆盖前一个字形的右侧像素，选区背景下
         // 尤其明显。先完成整屏背景，再绘制所有字形，可确保宽字符不会被后续背景擦除。
-        for (std::size_t row = first_row; row < last_row; ++row) {
-            const std::size_t absolute_line = start + row;
-            const terminal::TerminalLine* line = LineAt(absolute_line);
-            if (!line) {
+        for (std::size_t nRow = nFirstRow; nRow < nLastRow; ++nRow)
+        {
+            const std::size_t nAbsoluteLine = nStart + nRow;
+            const terminal::TerminalLine *pLine = LineAt(nAbsoluteLine);
+            if (!pLine)
+            {
                 continue;
             }
-            const std::size_t visible_columns = std::min(ColumnCount(), line->cells.size());
-            for (std::size_t column = 0; column < visible_columns; ++column) {
-                const terminal::TerminalCell& cell = line->cells[column];
+            const std::size_t nVisibleColumns = std::min(ColumnCount(), pLine->cells.size());
+            for (std::size_t nColumn = 0; nColumn < nVisibleColumns; ++nColumn)
+            {
+                const terminal::TerminalCell &tCell = pLine->cells[nColumn];
                 // A width-zero cell is the continuation half of the wide
                 // glyph immediately to its left. The leading cell already
                 // paints both columns. Painting this cell's background would
                 // erase the right half of the glyph.
-                if (cell.width == 0) {
+                if (tCell.width == 0)
+                {
                     continue;
                 }
-                COLORREF foreground =
-                    ResolveColor(cell.attributes.foreground, TerminalForeground());
-                COLORREF background = ResolveColor(cell.attributes.background, terminal_background);
-                if (cell.attributes.inverse) {
-                    std::swap(foreground, background);
+                COLORREF tForeground = ResolveColor(tCell.attributes.foreground, TerminalForeground());
+                COLORREF tBackground = ResolveColor(tCell.attributes.background, tTerminalBackground);
+                if (tCell.attributes.inverse)
+                {
+                    std::swap(tForeground, tBackground);
                 }
-                if (IsSelected(absolute_line, column)) {
-                    background = TerminalSelectionBackground();
+                if (IsSelected(nAbsoluteLine, nColumn))
+                {
+                    tBackground = TerminalSelectionBackground();
                 }
-                const float left = static_cast<float>(column * cell_width);
-                const float top = static_cast<float>(row * cell_height);
-                const int display_columns =
-                    std::max(std::max<int>(1, cell.width), NeedsCjkFont(cell.codepoint) ? 2 : 1);
-                const float right = static_cast<float>((column + display_columns) * cell_width);
-                const float bottom = static_cast<float>((row + 1) * cell_height);
-                const D2D1_RECT_F cell_rect = D2D1::RectF(left, top, right, bottom);
-                if (background != terminal_background) {
-                    d2d_brush->SetColor(D2D1::ColorF(GetRValue(background) / 255.0F,
-                                                     GetGValue(background) / 255.0F,
-                                                     GetBValue(background) / 255.0F));
-                    render_target->FillRectangle(cell_rect, d2d_brush);
+                const float fLeft = static_cast<float>(nColumn * m_nCellWidth);
+                const float fTop = static_cast<float>(nRow * m_nCellHeight);
+                const int nDisplayColumns =
+                    std::max(std::max<int>(1, tCell.width), NeedsCjkFont(tCell.codepoint) ? 2 : 1);
+                const float fRight = static_cast<float>((nColumn + nDisplayColumns) * m_nCellWidth);
+                const float fBottom = static_cast<float>((nRow + 1) * m_nCellHeight);
+                const D2D1_RECT_F tCellRect = D2D1::RectF(fLeft, fTop, fRight, fBottom);
+                if (tBackground != tTerminalBackground)
+                {
+                    pD2dBrush->SetColor(D2D1::ColorF(GetRValue(tBackground) / 255.0F,
+                                                     GetGValue(tBackground) / 255.0F,
+                                                     GetBValue(tBackground) / 255.0F));
+                    pRenderTarget->FillRectangle(tCellRect, pD2dBrush);
                 }
             }
         }
 
         // 第二遍只绘制文字和装饰线，背景已经稳定，不再有后绘制背景覆盖宽字形的问题。
-        for (std::size_t row = first_row; row < last_row; ++row) {
-            const std::size_t absolute_line = start + row;
-            const terminal::TerminalLine* line = LineAt(absolute_line);
-            if (!line) {
+        for (std::size_t nRow = nFirstRow; nRow < nLastRow; ++nRow)
+        {
+            const std::size_t nAbsoluteLine = nStart + nRow;
+            const terminal::TerminalLine *pLine = LineAt(nAbsoluteLine);
+            if (!pLine)
+            {
                 continue;
             }
-            const std::size_t visible_columns = std::min(ColumnCount(), line->cells.size());
-            for (std::size_t column = 0; column < visible_columns; ++column) {
-                const terminal::TerminalCell& cell = line->cells[column];
-                if (cell.width == 0) {
+            const std::size_t nVisibleColumns = std::min(ColumnCount(), pLine->cells.size());
+            for (std::size_t nColumn = 0; nColumn < nVisibleColumns; ++nColumn)
+            {
+                const terminal::TerminalCell &tCell = pLine->cells[nColumn];
+                if (tCell.width == 0)
+                {
                     continue;
                 }
-                COLORREF foreground =
-                    ResolveColor(cell.attributes.foreground, TerminalForeground());
-                COLORREF background = ResolveColor(cell.attributes.background, terminal_background);
-                if (cell.attributes.inverse) {
-                    std::swap(foreground, background);
+                COLORREF tForeground = ResolveColor(tCell.attributes.foreground, TerminalForeground());
+                COLORREF tBackground = ResolveColor(tCell.attributes.background, tTerminalBackground);
+                if (tCell.attributes.inverse)
+                {
+                    std::swap(tForeground, tBackground);
                 }
-                if (IsSelected(absolute_line, column)) {
-                    foreground = TerminalSelectionForeground();
+                if (IsSelected(nAbsoluteLine, nColumn))
+                {
+                    tForeground = TerminalSelectionForeground();
                 }
-                const float left = static_cast<float>(column * cell_width);
-                const float top = static_cast<float>(row * cell_height);
-                const int display_columns =
-                    std::max(std::max<int>(1, cell.width), NeedsCjkFont(cell.codepoint) ? 2 : 1);
-                const float right = static_cast<float>((column + display_columns) * cell_width);
-                const float bottom = static_cast<float>((row + 1) * cell_height);
-                const D2D1_RECT_F cell_rect = D2D1::RectF(left, top, right, bottom);
-                const std::wstring text = CodepointText(cell.codepoint);
-                if (!text.empty() && cell.codepoint != U' ') {
-                    const int bold = cell.attributes.bold ? 1 : 0;
-                    IDWriteTextFormat* format =
-                        NeedsCjkFont(cell.codepoint) ? cjk_formats[bold] : mono_formats[bold];
-                    d2d_brush->SetColor(D2D1::ColorF(GetRValue(foreground) / 255.0F,
-                                                     GetGValue(foreground) / 255.0F,
-                                                     GetBValue(foreground) / 255.0F));
-                    render_target->DrawTextW(text.c_str(),
-                                             static_cast<UINT32>(text.size()),
-                                             format,
-                                             cell_rect,
-                                             d2d_brush,
+                const float fLeft = static_cast<float>(nColumn * m_nCellWidth);
+                const float fTop = static_cast<float>(nRow * m_nCellHeight);
+                const int nDisplayColumns =
+                    std::max(std::max<int>(1, tCell.width), NeedsCjkFont(tCell.codepoint) ? 2 : 1);
+                const float fRight = static_cast<float>((nColumn + nDisplayColumns) * m_nCellWidth);
+                const float fBottom = static_cast<float>((nRow + 1) * m_nCellHeight);
+                const D2D1_RECT_F tCellRect = D2D1::RectF(fLeft, fTop, fRight, fBottom);
+                const std::wstring sText = CodepointText(tCell.codepoint);
+                if (!sText.empty() && tCell.codepoint != U' ')
+                {
+                    const int nBold = tCell.attributes.bold ? 1 : 0;
+                    IDWriteTextFormat *pFormat =
+                        NeedsCjkFont(tCell.codepoint) ? m_pCjkFormats[nBold] : m_pMonoFormats[nBold];
+                    pD2dBrush->SetColor(D2D1::ColorF(GetRValue(tForeground) / 255.0F,
+                                                     GetGValue(tForeground) / 255.0F,
+                                                     GetBValue(tForeground) / 255.0F));
+                    pRenderTarget->DrawTextW(sText.c_str(),
+                                             static_cast<UINT32>(sText.size()),
+                                             pFormat,
+                                             tCellRect,
+                                             pD2dBrush,
                                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
-                if (cell.attributes.underline) {
-                    d2d_brush->SetColor(D2D1::ColorF(GetRValue(foreground) / 255.0F,
-                                                     GetGValue(foreground) / 255.0F,
-                                                     GetBValue(foreground) / 255.0F));
-                    render_target->DrawLine(D2D1::Point2F(left, bottom - 2.0F),
-                                            D2D1::Point2F(right, bottom - 2.0F),
-                                            d2d_brush,
-                                            1.0F);
+                if (tCell.attributes.underline)
+                {
+                    pD2dBrush->SetColor(D2D1::ColorF(GetRValue(tForeground) / 255.0F,
+                                                     GetGValue(tForeground) / 255.0F,
+                                                     GetBValue(tForeground) / 255.0F));
+                    pRenderTarget->DrawLine(
+                        D2D1::Point2F(fLeft, fBottom - 2.0F), D2D1::Point2F(fRight, fBottom - 2.0F), pD2dBrush, 1.0F);
                 }
             }
         }
-        DrawCompletion(render_target, d2d_brush);
-        if (view_offset == 0 && model.cursor().visible && GetFocus() == hwnd) {
-            const terminal::CursorPosition cursor = model.cursor();
-            d2d_brush->SetColor(D2D1::ColorF(0x5ccf82));
-            render_target->FillRectangle(
-                D2D1::RectF(static_cast<float>(cursor.column * cell_width),
-                            static_cast<float>(cursor.row * cell_height + cell_height - 2),
-                            static_cast<float>((cursor.column + 1) * cell_width),
-                            static_cast<float>((cursor.row + 1) * cell_height)),
-                d2d_brush);
+        DrawCompletion(pRenderTarget, pD2dBrush);
+        if (m_nViewOffset == 0 && m_tModel.cursor().visible && GetFocus() == m_hHwnd)
+        {
+            const terminal::CursorPosition tCursor = m_tModel.cursor();
+            pD2dBrush->SetColor(D2D1::ColorF(0x5ccf82));
+            pRenderTarget->FillRectangle(
+                D2D1::RectF(static_cast<float>(tCursor.column * m_nCellWidth),
+                            static_cast<float>(tCursor.row * m_nCellHeight + m_nCellHeight - 2),
+                            static_cast<float>((tCursor.column + 1) * m_nCellWidth),
+                            static_cast<float>((tCursor.row + 1) * m_nCellHeight)),
+                pD2dBrush);
         }
-        render_target->PopAxisAlignedClip();
-        const HRESULT result = render_target->EndDraw();
-        if (SUCCEEDED(result)) {
+        pRenderTarget->PopAxisAlignedClip();
+        const HRESULT tResult = pRenderTarget->EndDraw();
+        if (SUCCEEDED(tResult))
+        {
             DrawCompletionList();
-            BitBlt(window_dc,
-                   dirty.left,
-                   dirty.top,
-                   dirty.right - dirty.left,
-                   dirty.bottom - dirty.top,
-                   buffer_dc,
-                   dirty.left,
-                   dirty.top,
+            BitBlt(hWindowDc,
+                   tDirty.left,
+                   tDirty.top,
+                   tDirty.right - tDirty.left,
+                   tDirty.bottom - tDirty.top,
+                   m_hBufferDc,
+                   tDirty.left,
+                   tDirty.top,
                    SRCCOPY);
-        } else if (result == D2DERR_RECREATE_TARGET) {
-            detail::ResetSharedDcRenderTarget();
-            InvalidateRect(hwnd, nullptr, FALSE);
-        } else {
-            InvalidateRect(hwnd, nullptr, FALSE);
         }
-        EndPaint(hwnd, &paint);
+        else if (tResult == D2DERR_RECREATE_TARGET)
+        {
+            detail::ResetSharedDcRenderTarget();
+            InvalidateRect(m_hHwnd, nullptr, FALSE);
+        }
+        else
+        {
+            InvalidateRect(m_hHwnd, nullptr, FALSE);
+        }
+        EndPaint(m_hHwnd, &tPaint);
     }
 
-    void PaintGdi() {
-        model.synchronize_cursor_row();
-        PAINTSTRUCT paint{};
-        HDC window_dc = BeginPaint(hwnd, &paint);
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        if (!EnsureBackBuffer(window_dc, client.right, client.bottom)) {
-            EndPaint(hwnd, &paint);
+    void PaintGdi()
+    {
+        m_tModel.synchronize_cursor_row();
+        PAINTSTRUCT tPaint{};
+        HDC hWindowDc = BeginPaint(m_hHwnd, &tPaint);
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        if (!EnsureBackBuffer(hWindowDc, tClient.right, tClient.bottom))
+        {
+            EndPaint(m_hHwnd, &tPaint);
             return;
         }
-        HFONT previous_font = reinterpret_cast<HFONT>(SelectObject(buffer_dc, font));
-        HFONT active_font = font;
-        FillRect(buffer_dc, &client, background_brush);
-        SetBkMode(buffer_dc, OPAQUE);
-        const COLORREF terminal_background = TerminalBackground();
+        HFONT hPreviousFont = reinterpret_cast<HFONT>(SelectObject(m_hBufferDc, m_hFont));
+        HFONT hActiveFont = m_hFont;
+        FillRect(m_hBufferDc, &tClient, m_hBackgroundBrush);
+        SetBkMode(m_hBufferDc, OPAQUE);
+        const COLORREF tTerminalBackground = TerminalBackground();
 
-        const std::size_t start = ViewStart();
-        const std::size_t visible_rows = std::min(
-            RowCount(), static_cast<std::size_t>(std::max(0L, client.bottom) / cell_height));
+        const std::size_t nStart = ViewStart();
+        const std::size_t nVisibleRows =
+            std::min(RowCount(), static_cast<std::size_t>(std::max(0L, tClient.bottom) / m_nCellHeight));
 
         // GDI 备用路径同样先画完背景，避免 ETO_OPAQUE 在后续单元格中擦掉宽字形。
-        for (std::size_t row = 0; row < visible_rows; ++row) {
-            const std::size_t absolute_line = start + row;
-            const terminal::TerminalLine* line = LineAt(absolute_line);
-            if (!line) {
+        for (std::size_t nRow = 0; nRow < nVisibleRows; ++nRow)
+        {
+            const std::size_t nAbsoluteLine = nStart + nRow;
+            const terminal::TerminalLine *pLine = LineAt(nAbsoluteLine);
+            if (!pLine)
+            {
                 continue;
             }
-            const std::size_t visible_columns = std::min(ColumnCount(), line->cells.size());
-            for (std::size_t column = 0; column < visible_columns; ++column) {
-                const terminal::TerminalCell& cell = line->cells[column];
-                if (cell.width == 0) {
+            const std::size_t nVisibleColumns = std::min(ColumnCount(), pLine->cells.size());
+            for (std::size_t nColumn = 0; nColumn < nVisibleColumns; ++nColumn)
+            {
+                const terminal::TerminalCell &tCell = pLine->cells[nColumn];
+                if (tCell.width == 0)
+                {
                     continue;
                 }
-                COLORREF foreground =
-                    ResolveColor(cell.attributes.foreground, TerminalForeground());
-                COLORREF cell_background =
-                    ResolveColor(cell.attributes.background, terminal_background);
-                if (cell.attributes.inverse) {
-                    std::swap(foreground, cell_background);
+                COLORREF tForeground = ResolveColor(tCell.attributes.foreground, TerminalForeground());
+                COLORREF tCellBackground = ResolveColor(tCell.attributes.background, tTerminalBackground);
+                if (tCell.attributes.inverse)
+                {
+                    std::swap(tForeground, tCellBackground);
                 }
-                if (IsSelected(absolute_line, column)) {
-                    cell_background = TerminalSelectionBackground();
+                if (IsSelected(nAbsoluteLine, nColumn))
+                {
+                    tCellBackground = TerminalSelectionBackground();
                 }
-                if (cell_background == terminal_background) {
+                if (tCellBackground == tTerminalBackground)
+                {
                     continue;
                 }
-                const int display_columns =
-                    std::max(std::max<int>(1, cell.width), NeedsCjkFont(cell.codepoint) ? 2 : 1);
-                RECT cell_rect{static_cast<LONG>(column * cell_width),
-                               static_cast<LONG>(row * cell_height),
-                               static_cast<LONG>((column + display_columns) * cell_width),
-                               static_cast<LONG>((row + 1) * cell_height)};
-                HBRUSH brush = CreateSolidBrush(cell_background);
-                FillRect(buffer_dc, &cell_rect, brush);
-                DeleteObject(brush);
+                const int nDisplayColumns =
+                    std::max(std::max<int>(1, tCell.width), NeedsCjkFont(tCell.codepoint) ? 2 : 1);
+                RECT tCellRect{static_cast<LONG>(nColumn * m_nCellWidth),
+                               static_cast<LONG>(nRow * m_nCellHeight),
+                               static_cast<LONG>((nColumn + nDisplayColumns) * m_nCellWidth),
+                               static_cast<LONG>((nRow + 1) * m_nCellHeight)};
+                HBRUSH hBrush = CreateSolidBrush(tCellBackground);
+                FillRect(m_hBufferDc, &tCellRect, hBrush);
+                DeleteObject(hBrush);
             }
         }
 
-        SetBkMode(buffer_dc, TRANSPARENT);
-        for (std::size_t row = 0; row < visible_rows; ++row) {
-            const std::size_t absolute_line = start + row;
-            const terminal::TerminalLine* line = LineAt(absolute_line);
-            if (!line) {
+        SetBkMode(m_hBufferDc, TRANSPARENT);
+        for (std::size_t nRow = 0; nRow < nVisibleRows; ++nRow)
+        {
+            const std::size_t nAbsoluteLine = nStart + nRow;
+            const terminal::TerminalLine *pLine = LineAt(nAbsoluteLine);
+            if (!pLine)
+            {
                 continue;
             }
-            const std::size_t visible_columns = std::min(ColumnCount(), line->cells.size());
-            for (std::size_t column = 0; column < visible_columns; ++column) {
-                const terminal::TerminalCell& cell = line->cells[column];
-                if (cell.width == 0 || cell.codepoint == U' ') {
+            const std::size_t nVisibleColumns = std::min(ColumnCount(), pLine->cells.size());
+            for (std::size_t nColumn = 0; nColumn < nVisibleColumns; ++nColumn)
+            {
+                const terminal::TerminalCell &tCell = pLine->cells[nColumn];
+                if (tCell.width == 0 || tCell.codepoint == U' ')
+                {
                     continue;
                 }
-                COLORREF foreground =
-                    ResolveColor(cell.attributes.foreground, TerminalForeground());
-                COLORREF cell_background =
-                    ResolveColor(cell.attributes.background, terminal_background);
-                if (cell.attributes.inverse) {
-                    std::swap(foreground, cell_background);
+                COLORREF tForeground = ResolveColor(tCell.attributes.foreground, TerminalForeground());
+                COLORREF tCellBackground = ResolveColor(tCell.attributes.background, tTerminalBackground);
+                if (tCell.attributes.inverse)
+                {
+                    std::swap(tForeground, tCellBackground);
                 }
-                if (IsSelected(absolute_line, column)) {
-                    foreground = TerminalSelectionForeground();
+                if (IsSelected(nAbsoluteLine, nColumn))
+                {
+                    tForeground = TerminalSelectionForeground();
                 }
-                HFONT desired_font = NeedsCjkFont(cell.codepoint) && cjk_font ? cjk_font : font;
-                if (desired_font != active_font) {
-                    SelectObject(buffer_dc, desired_font);
-                    active_font = desired_font;
+                HFONT hDesiredFont = NeedsCjkFont(tCell.codepoint) && m_hCjkFont ? m_hCjkFont : m_hFont;
+                if (hDesiredFont != hActiveFont)
+                {
+                    SelectObject(m_hBufferDc, hDesiredFont);
+                    hActiveFont = hDesiredFont;
                 }
-                SetTextColor(buffer_dc, foreground);
-                const int display_columns =
-                    std::max(std::max<int>(1, cell.width), NeedsCjkFont(cell.codepoint) ? 2 : 1);
-                RECT cell_rect{static_cast<LONG>(column * cell_width),
-                               static_cast<LONG>(row * cell_height),
-                               static_cast<LONG>((column + display_columns) * cell_width),
-                               static_cast<LONG>((row + 1) * cell_height)};
-                const std::wstring text = CodepointText(cell.codepoint);
-                ExtTextOutW(buffer_dc,
-                            cell_rect.left,
-                            cell_rect.top,
+                SetTextColor(m_hBufferDc, tForeground);
+                const int nDisplayColumns =
+                    std::max(std::max<int>(1, tCell.width), NeedsCjkFont(tCell.codepoint) ? 2 : 1);
+                RECT tCellRect{static_cast<LONG>(nColumn * m_nCellWidth),
+                               static_cast<LONG>(nRow * m_nCellHeight),
+                               static_cast<LONG>((nColumn + nDisplayColumns) * m_nCellWidth),
+                               static_cast<LONG>((nRow + 1) * m_nCellHeight)};
+                const std::wstring sText = CodepointText(tCell.codepoint);
+                ExtTextOutW(m_hBufferDc,
+                            tCellRect.left,
+                            tCellRect.top,
                             ETO_CLIPPED,
-                            &cell_rect,
-                            text.c_str(),
-                            static_cast<UINT>(text.size()),
+                            &tCellRect,
+                            sText.c_str(),
+                            static_cast<UINT>(sText.size()),
                             nullptr);
             }
         }
         DrawCompletionGdi();
-        if (view_offset == 0 && model.cursor().visible && GetFocus() == hwnd) {
-            const terminal::CursorPosition cursor = model.cursor();
-            RECT caret{static_cast<LONG>(cursor.column * cell_width),
-                       static_cast<LONG>(cursor.row * cell_height + cell_height - 2),
-                       static_cast<LONG>((cursor.column + 1) * cell_width),
-                       static_cast<LONG>((cursor.row + 1) * cell_height)};
-            FillRect(buffer_dc, &caret, caret_brush);
+        if (m_nViewOffset == 0 && m_tModel.cursor().visible && GetFocus() == m_hHwnd)
+        {
+            const terminal::CursorPosition tCursor = m_tModel.cursor();
+            RECT tCaret{static_cast<LONG>(tCursor.column * m_nCellWidth),
+                        static_cast<LONG>(tCursor.row * m_nCellHeight + m_nCellHeight - 2),
+                        static_cast<LONG>((tCursor.column + 1) * m_nCellWidth),
+                        static_cast<LONG>((tCursor.row + 1) * m_nCellHeight)};
+            FillRect(m_hBufferDc, &tCaret, m_hCaretBrush);
         }
         DrawCompletionList();
-        BitBlt(window_dc, 0, 0, client.right, client.bottom, buffer_dc, 0, 0, SRCCOPY);
-        SelectObject(buffer_dc, previous_font);
-        EndPaint(hwnd, &paint);
+        BitBlt(hWindowDc, 0, 0, tClient.right, tClient.bottom, m_hBufferDc, 0, 0, SRCCOPY);
+        SelectObject(m_hBufferDc, hPreviousFont);
+        EndPaint(m_hHwnd, &tPaint);
     }
 
-    void ResizeFromClient() {
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        ResizeModel(client.right, client.bottom);
+    void ResizeFromClient()
+    {
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        ResizeModel(tClient.right, tClient.bottom);
     }
 
-    void BeginHostMove() noexcept {
-        if (!hwnd || host_move_depth++ != 0)
+    void BeginHostMove() noexcept
+    {
+        if (!m_hHwnd || m_nHostMoveDepth++ != 0)
+        {
             return;
-        ++host_move_revision;
+        }
+        ++m_nHostMoveRevision;
         // KillTimer不撤回已经排队的消息，CommitPendingPtyResize也会检查moving。
-        KillTimer(hwnd, kResizeCommitTimerId);
-        pending_pty_resize.reset();
+        KillTimer(m_hHwnd, tKResizeCommitTimerId);
+        m_nPendingPtyResize.reset();
         ClearCompletion();
-        try {
-            if (find_bar.visible())
-                find_bar.Hide(false); // 只隐藏窗口，查询文本、大小写条件和当前选区都不清空。
-        } catch (...) {}
-        if (GetCapture() == hwnd) {
-            selecting = false;
+        try
+        {
+            if (m_tFindBar.Visible())
+            {
+                m_tFindBar.Hide(false); // 只隐藏窗口，查询文本、大小写条件和当前选区都不清空。
+            }
+        }
+        catch (...)
+        {
+        }
+        if (GetCapture() == m_hHwnd)
+        {
+            m_bSelecting = false;
             ReleaseCapture();
         }
-        if (ime_composing) {
+        if (m_bImeComposing)
+        {
             // 迁移可改变输入上下文；仅取消未确认的预编辑串，不发送任何额外终端字节。
-            if (const HIMC context = ImmGetContext(hwnd)) {
-                ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-                ImmReleaseContext(hwnd, context);
+            if (const HIMC hContext = ImmGetContext(m_hHwnd))
+            {
+                ImmNotifyIME(hContext, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                ImmReleaseContext(m_hHwnd, hContext);
             }
-            ime_composing = false;
+            m_bImeComposing = false;
         }
     }
 
-    void EndHostMove(bool restore_focus) noexcept {
-        if (!host_move_depth)
+    void EndHostMove(bool bRestoreFocus) noexcept
+    {
+        if (!m_nHostMoveDepth)
+        {
             return;
-        host_move_restore_focus |= restore_focus;
-        if (--host_move_depth)
+        }
+        m_bHostMoveRestoreFocus |= bRestoreFocus;
+        if (--m_nHostMoveDepth)
+        {
             return;
-        const bool focus = std::exchange(host_move_restore_focus, false);
-        if (!hwnd)
+        }
+        const bool bFocus = std::exchange(m_bHostMoveRestoreFocus, false);
+        if (!m_hHwnd)
+        {
             return;
-        const HWND window = hwnd;
-        const std::weak_ptr<int> lifetime = window_lifetime;
-        try {
-            if (std::exchange(host_move_dpi_pending, false) ||
-                font_dpi != detail::WindowDpi(window)) {
+        }
+        const HWND hWindow = m_hHwnd;
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
+        try
+        {
+            if (std::exchange(m_bHostMoveDpiPending, false) || m_nFontDpi != detail::WindowDpi(hWindow))
+            {
                 RecreateFont();
-                find_bar.ApplyTheme();
+                m_tFindBar.ApplyTheme();
             }
             PlaceFindBar();
-        } catch (...) {
-            OutputDebugStringW(L"SLink: terminal host move layout update was deferred.\n");
         }
-        try {
+        catch (...)
+        {
+            core::LogWarn(L"SLink: terminal host move layout update was deferred.\n");
+        }
+        try
+        {
             // 次要查找条布局失败不能阻止最终PTY大小提交；两部分独立收尾。
             ResizeFromClient();
             if (lifetime.expired())
+            {
                 return;
+            }
             CommitPendingPtyResize();
-        } catch (...) {
-            OutputDebugStringW(L"SLink: terminal host move resize callback failed.\n");
+        }
+        catch (...)
+        {
+            core::LogWarn(L"SLink: terminal host move resize callback failed.\n");
         }
         // Resize回调可以关闭标签，不能越过该回调继续使用已经销毁的Impl。
         if (lifetime.expired())
+        {
             return;
+        }
         ReleaseBackBuffer();
-        InvalidateRect(window, nullptr, FALSE);
-        if (focus && IsWindowVisible(window))
-            SetFocus(window);
+        InvalidateRect(hWindow, nullptr, FALSE);
+        if (bFocus && IsWindowVisible(hWindow))
+        {
+            SetFocus(hWindow);
+        }
         ScheduleCompletion();
         ScheduleOsc52Confirmation();
     }
 
-    void ResizeModel(int width, int height) {
-        const std::weak_ptr<int> lifetime = window_lifetime;
-        if (host_move_depth)
+    void ResizeModel(int nWidth, int nHeight)
+    {
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
+        if (m_nHostMoveDepth)
+        {
             return;
+        }
         ClearCompletion();
-        if (cell_width <= 0 || cell_height <= 0) {
+        if (m_nCellWidth <= 0 || m_nCellHeight <= 0)
+        {
             return;
         }
         // Layout changes can briefly collapse a terminal control to a few
@@ -1924,304 +2328,432 @@ struct TerminalControl::Impl {
         // Sending that transient 1-column size to the remote PTY makes shells
         // reflow their output into one-character lines. Keep the last stable
         // grid until the control is large enough to be a usable terminal.
-        constexpr std::size_t kMinimumStableColumns = 8;
-        constexpr std::size_t kMinimumStableRows = 2;
-        if (width < cell_width * static_cast<int>(kMinimumStableColumns) ||
-            height < cell_height * static_cast<int>(kMinimumStableRows)) {
+        constexpr std::size_t nKMinimumStableColumns = 8;
+        constexpr std::size_t nKMinimumStableRows = 2;
+        if (nWidth < m_nCellWidth * static_cast<int>(nKMinimumStableColumns) ||
+            nHeight < m_nCellHeight * static_cast<int>(nKMinimumStableRows))
+        {
             return;
         }
-        const std::size_t columns = std::max<std::size_t>(
-            kMinimumStableColumns, static_cast<std::size_t>(std::max(0, width) / cell_width));
-        const std::size_t rows = std::max<std::size_t>(
-            kMinimumStableRows, static_cast<std::size_t>(std::max(0, height) / cell_height));
-        const std::pair requested_size{rows, columns};
-        if (rows == RowCount() && columns == ColumnCount()) {
+        const std::size_t nColumns =
+            std::max<std::size_t>(nKMinimumStableColumns, static_cast<std::size_t>(std::max(0, nWidth) / m_nCellWidth));
+        const std::size_t nRows =
+            std::max<std::size_t>(nKMinimumStableRows, static_cast<std::size_t>(std::max(0, nHeight) / m_nCellHeight));
+        const std::pair tRequestedSize{nRows, nColumns};
+        if (nRows == RowCount() && nColumns == ColumnCount())
+        {
             // The window may return to its original grid before the debounce
             // timer fires. In that case the queued intermediate size must not
             // be sent to the PTY after resizing has already finished.
-            if (pending_pty_resize && *pending_pty_resize != requested_size) {
-                KillTimer(hwnd, kResizeCommitTimerId);
-                pending_pty_resize.reset();
+            if (m_nPendingPtyResize && *m_nPendingPtyResize != tRequestedSize)
+            {
+                KillTimer(m_hHwnd, tKResizeCommitTimerId);
+                m_nPendingPtyResize.reset();
             }
             return;
         }
-        if (resize_callback) {
+        if (m_tResizeCallback)
+        {
             // Keep the local libvterm grid and the remote PTY at the same size.
             // Resizing libvterm on every WM_SIZE while the PTY still uses the
             // old dimensions repeatedly reflows the same ANSI cells and can
             // turn styled blanks into visible colour blocks. The client area
             // itself is still repainted immediately; only grid reflow waits
             // for the final, debounced size.
-            pending_pty_resize = requested_size;
-            KillTimer(hwnd, kResizeCommitTimerId);
-            if (SetTimer(hwnd, kResizeCommitTimerId, kResizeCommitDelayMs, nullptr) == 0) {
+            m_nPendingPtyResize = tRequestedSize;
+            KillTimer(m_hHwnd, tKResizeCommitTimerId);
+            if (SetTimer(m_hHwnd, tKResizeCommitTimerId, nKResizeCommitDelayMs, nullptr) == 0)
+            {
                 CommitPendingPtyResize();
                 if (lifetime.expired())
+                {
                     return;
+                }
             }
-        } else {
-            // 重排后旧的物理行列不再对应原文字，不能保留选区去复制另一段内容。
-            selection_start.reset();
-            selection_end.reset();
-            selection_has_extent = selecting = false;
-            model.resize(rows, columns);
-            view_offset = std::min(view_offset, HistorySize());
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        else
+        {
+            // 重排后旧的物理行列不再对应原文字，不能保留选区去复制另一段内容。
+            m_tSelectionStart.reset();
+            m_tSelectionEnd.reset();
+            m_bSelectionHasExtent = m_bSelecting = false;
+            m_tModel.resize(nRows, nColumns);
+            m_nViewOffset = std::min(m_nViewOffset, HistorySize());
+        }
+        InvalidateRect(m_hHwnd, nullptr, FALSE);
     }
 
-    void CommitPendingPtyResize() {
-        if (hwnd) {
-            KillTimer(hwnd, kResizeCommitTimerId);
+    void CommitPendingPtyResize()
+    {
+        if (m_hHwnd)
+        {
+            KillTimer(m_hHwnd, tKResizeCommitTimerId);
         }
-        if (host_move_depth || !pending_pty_resize) {
+        if (m_nHostMoveDepth || !m_nPendingPtyResize)
+        {
             return;
         }
-        const auto [rows, columns] = *pending_pty_resize;
-        pending_pty_resize.reset();
-        command_tracker.Suspend();
+        const auto [rows, columns] = *m_nPendingPtyResize;
+        m_nPendingPtyResize.reset();
+        m_tCommandTracker.Suspend();
         ClearCompletion();
-        ++model_generation;
-        selection_start.reset();
-        selection_end.reset();
-        selection_has_extent = selecting = false;
-        model.resize(rows, columns);
-        view_offset = std::min(view_offset, HistorySize());
-        const HWND window = hwnd;
-        const std::weak_ptr<int> lifetime = window_lifetime;
-        auto callback = resize_callback;
-        if (callback)
-            callback(rows, columns);
+        ++m_nModelGeneration;
+        m_tSelectionStart.reset();
+        m_tSelectionEnd.reset();
+        m_bSelectionHasExtent = m_bSelecting = false;
+        m_tModel.resize(rows, columns);
+        m_nViewOffset = std::min(m_nViewOffset, HistorySize());
+        const HWND hWindow = m_hHwnd;
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
+        auto tCallback = m_tResizeCallback;
+        if (tCallback)
+        {
+            tCallback(rows, columns);
+        }
         if (!lifetime.expired())
-            InvalidateRect(window, nullptr, FALSE);
+        {
+            InvalidateRect(hWindow, nullptr, FALSE);
+        }
     }
 
-    void FeedUtf8OnUiThread(std::string_view bytes, bool remote_source = false) {
-        const std::weak_ptr<int> lifetime = window_lifetime;
-        struct SourceScope {
-            Impl& self;
-            bool previous;
-            bool remote;
-            std::weak_ptr<int> lifetime;
-            ~SourceScope() {
-                if (lifetime.expired())
+    void FeedUtf8OnUiThread(std::string_view sBytes, bool bRemoteSource = false)
+    {
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
+        struct TSourceScope
+        {
+            Impl &m_tSelf;
+            bool m_bPrevious;
+            bool m_bRemote;
+            std::weak_ptr<int> m_pLifetime;
+            ~TSourceScope()
+            {
+                if (m_pLifetime.expired())
+                {
                     return;
+                }
                 // 控制串可跨多次Feed完成；任一内部片段都污染整帧，不能只根据
                 // 最后一个BEL/ST来自远端就接收。混源piece内其余报告也保守丢弃。
-                if (!self.State().control_sequence_incomplete())
-                    self.directory_report_source_tainted = false;
-                else if (!remote)
-                    self.directory_report_source_tainted = true;
-                self.processing_transport_output = previous;
+                if (!m_tSelf.State().control_sequence_incomplete())
+                {
+                    m_tSelf.m_bDirectoryReportSourceTainted = false;
+                }
+                else if (!m_bRemote)
+                {
+                    m_tSelf.m_bDirectoryReportSourceTainted = true;
+                }
+                m_tSelf.m_bProcessingTransportOutput = m_bPrevious;
             }
-        } source{*this, processing_transport_output, remote_source, lifetime};
-        if (!remote_source && State().control_sequence_incomplete())
-            directory_report_source_tainted = true;
-        processing_transport_output = remote_source;
-        if (!bytes.empty())
+        } tSource{*this, m_bProcessingTransportOutput, bRemoteSource, lifetime};
+        if (!bRemoteSource && State().control_sequence_incomplete())
+        {
+            m_bDirectoryReportSourceTainted = true;
+        }
+        m_bProcessingTransportOutput = bRemoteSource;
+        if (!sBytes.empty())
+        {
             ClearCompletion(false);
-        if (!remote_source) {
-            command_tracker.Suspend(terminal::ClientCompletionReason::InternalOutput);
-            client_requires_remote_line = true;
+        }
+        if (!bRemoteSource)
+        {
+            m_tCommandTracker.Suspend(terminal::ClientCompletionReason::InternalOutput);
+            m_bClientRequiresRemoteLine = true;
         }
         // 在换行边界核对，避免一个包中的“命令回显＋大量输出＋新提示符”覆盖回显证据。
-        while (!bytes.empty()) {
-            const auto newline = bytes.find('\n');
-            const auto count = newline == std::string_view::npos ? bytes.size() : newline + 1;
-            const auto piece = bytes.substr(0, count);
-            const auto history_revision = State().scrollback_head_revision();
-            model.feed(piece);
-            if (history_revision != State().scrollback_head_revision()) {
-                selection_start.reset();
-                selection_end.reset();
-                selection_has_extent = selecting = false;
-                if (GetCapture() == hwnd)
+        while (!sBytes.empty())
+        {
+            const auto tNewline = sBytes.find('\n');
+            const auto tCount = tNewline == std::string_view::npos ? sBytes.size() : tNewline + 1;
+            const auto tPiece = sBytes.substr(0, tCount);
+            const auto tHistoryRevision = State().scrollback_head_revision();
+            m_tModel.feed(tPiece);
+            if (tHistoryRevision != State().scrollback_head_revision())
+            {
+                m_tSelectionStart.reset();
+                m_tSelectionEnd.reset();
+                m_bSelectionHasExtent = m_bSelecting = false;
+                if (GetCapture() == m_hHwnd)
+                {
                     ReleaseCapture();
+                }
             }
-            ++model_generation;
-            if (remote_source && piece.ends_with('\n'))
-                client_requires_remote_line = false;
-            for (const auto byte : piece) {
-                const auto value = static_cast<unsigned char>(byte);
-                if (value < 0x80) {
-                    if (completion_utf8_remaining)
-                        command_tracker.Suspend();
-                    completion_utf8_remaining = 0;
-                } else if ((value & 0xC0) == 0x80) {
-                    if (completion_utf8_remaining)
-                        --completion_utf8_remaining;
+            ++m_nModelGeneration;
+            if (bRemoteSource && tPiece.ends_with('\n'))
+            {
+                m_bClientRequiresRemoteLine = false;
+            }
+            for (const auto tByte : tPiece)
+            {
+                const auto tValue = static_cast<unsigned char>(tByte);
+                if (tValue < 0x80)
+                {
+                    if (m_nCompletionUtf8Remaining)
+                    {
+                        m_tCommandTracker.Suspend();
+                    }
+                    m_nCompletionUtf8Remaining = 0;
+                }
+                else if ((tValue & 0xC0) == 0x80)
+                {
+                    if (m_nCompletionUtf8Remaining)
+                    {
+                        --m_nCompletionUtf8Remaining;
+                    }
                     else
-                        command_tracker.Suspend();
-                } else {
-                    if (completion_utf8_remaining)
-                        command_tracker.Suspend();
-                    if (value >= 0xC2 && value <= 0xDF)
-                        completion_utf8_remaining = 1;
-                    else if (value >= 0xE0 && value <= 0xEF)
-                        completion_utf8_remaining = 2;
-                    else if (value >= 0xF0 && value <= 0xF4)
-                        completion_utf8_remaining = 3;
-                    else {
-                        completion_utf8_remaining = 0;
-                        command_tracker.Suspend();
+                    {
+                        m_tCommandTracker.Suspend();
+                    }
+                }
+                else
+                {
+                    if (m_nCompletionUtf8Remaining)
+                    {
+                        m_tCommandTracker.Suspend();
+                    }
+                    if (tValue >= 0xC2 && tValue <= 0xDF)
+                    {
+                        m_nCompletionUtf8Remaining = 1;
+                    }
+                    else if (tValue >= 0xE0 && tValue <= 0xEF)
+                    {
+                        m_nCompletionUtf8Remaining = 2;
+                    }
+                    else if (tValue >= 0xF0 && tValue <= 0xF4)
+                    {
+                        m_nCompletionUtf8Remaining = 3;
+                    }
+                    else
+                    {
+                        m_nCompletionUtf8Remaining = 0;
+                        m_tCommandTracker.Suspend();
                     }
                 }
             }
-            if (remote_source && client_completion_enabled && !client_requires_remote_line &&
-                !completion_utf8_remaining && !output_codec.has_pending_input() &&
-                !State().control_sequence_incomplete()) {
-                model.synchronize_cursor_row();
-                try {
-                    command_tracker.Observe(model.screen(),
-                                            model.cursor(),
-                                            State().alternate_screen_active(),
-                                            State().mouse_mode() != terminal::MouseMode::None);
-                    if (auto submitted = command_tracker.TakeSubmittedCommand(); submitted) {
-                        auto context_callback = submitted_command_context;
-                        auto callback = submitted_command;
-                        if (context_callback)
-                            context_callback(std::move(*submitted));
-                        else if (callback)
-                            callback(std::move(submitted->command));
+            if (bRemoteSource && m_bClientCompletionEnabled && !m_bClientRequiresRemoteLine &&
+                !m_nCompletionUtf8Remaining && !m_tOutputCodec.has_pending_input() &&
+                !State().control_sequence_incomplete())
+            {
+                m_tModel.synchronize_cursor_row();
+                try
+                {
+                    m_tCommandTracker.Observe(m_tModel.screen(),
+                                              m_tModel.cursor(),
+                                              State().alternate_screen_active(),
+                                              State().mouse_mode() != terminal::MouseMode::None);
+                    if (auto tSubmitted = m_tCommandTracker.TakeSubmittedCommand(); tSubmitted)
+                    {
+                        auto tContextCallback = m_tSubmittedCommandContext;
+                        auto tCallback = m_sSubmittedCommand;
+                        if (tContextCallback)
+                        {
+                            tContextCallback(std::move(*tSubmitted));
+                        }
+                        else if (tCallback)
+                        {
+                            tCallback(std::move(tSubmitted->command));
+                        }
                         if (lifetime.expired())
+                        {
                             return;
+                        }
                     }
-                } catch (...) {
+                }
+                catch (...)
+                {
                     if (lifetime.expired())
+                    {
                         return;
-                    command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
-                    client_requires_remote_line = true;
-                    OutputDebugStringW(L"SLink: client command observation was suspended.\n");
+                    }
+                    m_tCommandTracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+                    m_bClientRequiresRemoteLine = true;
+                    core::LogWarn(L"SLink: client command observation was suspended.\n");
                 }
             }
-            bytes.remove_prefix(count);
+            sBytes.remove_prefix(tCount);
         }
 #ifdef SLINK_USE_LIBVTERM
-        model.synchronize_cursor_row();
-        const auto damage = model.take_damage();
+        m_tModel.synchronize_cursor_row();
+        const auto tDamage = m_tModel.take_damage();
 #endif
-        if (!remote_source) {
+        if (!bRemoteSource)
+        {
             // 本地状态行若已结束在全新空行，下一次远端输出可从空白开始建立命令区。
             // 否则不能把本地打印的仿提示符、再加一段远端回显，误拼成远端命令。
-            const auto cursor = model.cursor();
-            if (cursor.row < model.screen().size() && cursor.column == 0 &&
+            const auto tCursor = m_tModel.cursor();
+            if (tCursor.row < m_tModel.screen().size() && tCursor.column == 0 &&
                 std::all_of(
-                    model.screen()[cursor.row].cells.begin(),
-                    model.screen()[cursor.row].cells.end(),
-                    [](const auto& cell) {
-                        return cell.width == 1 && (cell.codepoint == 0 || cell.codepoint == U' ');
+                    m_tModel.screen()[tCursor.row].cells.begin(),
+                    m_tModel.screen()[tCursor.row].cells.end(),
+                    [](const auto &tCell)
+                    {
+                        return tCell.width == 1 && (tCell.codepoint == 0 || tCell.codepoint == U' ');
                     }))
-                client_requires_remote_line = false;
+            {
+                m_bClientRequiresRemoteLine = false;
+            }
         }
-        if (auto response = model.take_output(); !response.empty()) {
+        if (auto tResponse = m_tModel.take_output(); !tResponse.empty())
+        {
             // Protocol replies generated by the terminal model are not user
             // input and must not pull a user away from scrollback history.
-            EmitProtocolBytes(response, false);
+            EmitProtocolBytes(tResponse, false);
             if (lifetime.expired())
+            {
                 return;
+            }
         }
-        view_offset = std::min(view_offset, HistorySize());
+        m_nViewOffset = std::min(m_nViewOffset, HistorySize());
         ReportCompletionReason();
 #ifdef SLINK_USE_LIBVTERM
-        if (view_offset == 0 && !damage.full) {
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            for (const auto row : damage.rows) {
-                const LONG top = static_cast<LONG>(row * cell_height);
-                RECT changed{client.left, top, client.right, top + cell_height};
-                InvalidateRect(hwnd, &changed, FALSE);
+        if (m_nViewOffset == 0 && !tDamage.full)
+        {
+            RECT tClient{};
+            GetClientRect(m_hHwnd, &tClient);
+            for (const auto tRow : tDamage.rows)
+            {
+                const LONG nTop = static_cast<LONG>(tRow * m_nCellHeight);
+                RECT tChanged{tClient.left, nTop, tClient.right, nTop + m_nCellHeight};
+                InvalidateRect(m_hHwnd, &tChanged, FALSE);
             }
             return;
         }
 #endif
-        InvalidateRect(hwnd, nullptr, FALSE);
+        InvalidateRect(m_hHwnd, nullptr, FALSE);
     }
 
-    void EmitProtocolBytes(std::string_view bytes, bool reveal_current_line = true) {
-        if (input_callback && !bytes.empty()) {
-            if (reveal_current_line && view_offset != 0) {
-                view_offset = 0;
-                InvalidateRect(hwnd, nullptr, FALSE);
+    void EmitProtocolBytes(std::string_view sBytes, bool bRevealCurrentLine = true)
+    {
+        if (m_tInputCallback && !sBytes.empty())
+        {
+            if (bRevealCurrentLine && m_nViewOffset != 0)
+            {
+                m_nViewOffset = 0;
+                InvalidateRect(m_hHwnd, nullptr, FALSE);
             }
-            try {
-                auto callback = input_callback;
-                (void)callback({bytes, TerminalInputOrigin::Protocol});
-            } catch (...) {
-                OutputDebugStringW(L"SLink: protocol input was not accepted.\n");
+            try
+            {
+                auto tCallback = m_tInputCallback;
+                (void)tCallback({sBytes, TerminalInputOrigin::Protocol});
+            }
+            catch (...)
+            {
+                core::LogWarn(L"SLink: protocol input was not accepted.\n");
             }
         }
     }
 
-    bool EmitUserBytes(std::string_view bytes,
-                       bool reveal_current_line = true,
-                       std::wstring_view text = {}) {
-        if (input_callback && !bytes.empty()) {
-            const std::weak_ptr<int> lifetime = window_lifetime;
+    bool EmitUserBytes(std::string_view sBytes, bool bRevealCurrentLine = true, std::wstring_view sText = {})
+    {
+        if (m_tInputCallback && !sBytes.empty())
+        {
+            const std::weak_ptr<int> lifetime = m_pWindowLifetime;
             // Ctrl+C必须立刻进入SSH/ConPTY输入队列，绝不能先解析最多2MiB的输出。
             // 普通输入只允许一个有预算的小片；有积压时停用当前行补全，不能把旧屏幕
             // 当作权威提示符（例如尚未解析到的密码提示）继续记录用户输入。
-            if (bytes != std::string_view("\x03", 1))
+            if (sBytes != std::string_view("\x03", 1))
+            {
                 ProcessPendingFeeds();
-            if (lifetime.expired())
-                return false;
-            const bool output_pending = HasPendingFeeds() || processing_feeds;
-            ClearCompletion();
-            bool queued{};
-            try {
-                // 认证等回调允许泵消息并关闭标签。局部副本保持回调自身有效；返回
-                // 后只检查独立的弱标记，不能再解引用已经销毁的Impl。
-                auto callback = input_callback;
-                if (callback)
-                    queued = callback({bytes, TerminalInputOrigin::User});
-            } catch (...) {
-                OutputDebugStringW(L"SLink: user input was not accepted.\n");
             }
             if (lifetime.expired())
-                return queued;
-            if (!queued) {
-                command_tracker.Suspend(terminal::ClientCompletionReason::InputRejected);
+            {
+                return false;
+            }
+            const bool bOutputPending = HasPendingFeeds() || m_bProcessingFeeds;
+            ClearCompletion();
+            bool bQueued{};
+            try
+            {
+                // 认证等回调允许泵消息并关闭标签。局部副本保持回调自身有效；返回
+                // 后只检查独立的弱标记，不能再解引用已经销毁的Impl。
+                auto tCallback = m_tInputCallback;
+                if (tCallback)
+                {
+                    bQueued = tCallback({sBytes, TerminalInputOrigin::User});
+                }
+            }
+            catch (...)
+            {
+                core::LogWarn(L"SLink: user input was not accepted.\n");
+            }
+            if (lifetime.expired())
+            {
+                return bQueued;
+            }
+            if (!bQueued)
+            {
+                m_tCommandTracker.Suspend(terminal::ClientCompletionReason::InputRejected);
                 ReportCompletionReason();
                 return false;
             }
-            if (client_completion_enabled && output_pending) {
-                command_tracker.Suspend();
-                client_requires_remote_line = true;
-            } else if (client_completion_enabled) {
+            if (m_bClientCompletionEnabled && bOutputPending)
+            {
+                m_tCommandTracker.Suspend();
+                m_bClientRequiresRemoteLine = true;
+            }
+            else if (m_bClientCompletionEnabled)
+            {
                 using Kind = terminal::ClientCommandInputKind;
-                auto kind = Kind::Unsupported;
-                if (!text.empty())
-                    kind = Kind::Text;
-                else if (bytes == "\r" || bytes == "\n")
-                    kind = Kind::Submit;
-                else if (bytes == "\x7f" || bytes == "\b")
-                    kind = Kind::Backspace;
-                else if (bytes == "\x1b[D" || bytes == "\x1bOD")
-                    kind = Kind::Left;
-                else if (bytes == "\x1b[C" || bytes == "\x1bOC")
-                    kind = Kind::Right;
-                else if (bytes == "\x1b[H" || bytes == "\x1bOH")
-                    kind = Kind::Home;
-                else if (bytes == "\x1b[F" || bytes == "\x1bOF")
-                    kind = Kind::End;
-                else if (bytes == "\x1b[3~")
-                    kind = Kind::Delete;
-                else if (bytes == "\x01")
-                    kind = Kind::Home;
-                else if (bytes == "\x05")
-                    kind = Kind::End;
-                else if (bytes == "\x15")
-                    kind = Kind::KillToStart;
-                else if (bytes == "\x17")
-                    kind = Kind::BackwardKillWord;
-                try {
-                    command_tracker.OnInput(kind, text);
-                } catch (...) {
-                    command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+                auto tKind = Kind::Unsupported;
+                if (!sText.empty())
+                {
+                    tKind = Kind::Text;
+                }
+                else if (sBytes == "\r" || sBytes == "\n")
+                {
+                    tKind = Kind::Submit;
+                }
+                else if (sBytes == "\x7f" || sBytes == "\b")
+                {
+                    tKind = Kind::Backspace;
+                }
+                else if (sBytes == "\x1b[D" || sBytes == "\x1bOD")
+                {
+                    tKind = Kind::Left;
+                }
+                else if (sBytes == "\x1b[C" || sBytes == "\x1bOC")
+                {
+                    tKind = Kind::Right;
+                }
+                else if (sBytes == "\x1b[H" || sBytes == "\x1bOH")
+                {
+                    tKind = Kind::Home;
+                }
+                else if (sBytes == "\x1b[F" || sBytes == "\x1bOF")
+                {
+                    tKind = Kind::End;
+                }
+                else if (sBytes == "\x1b[3~")
+                {
+                    tKind = Kind::Delete;
+                }
+                else if (sBytes == "\x01")
+                {
+                    tKind = Kind::Home;
+                }
+                else if (sBytes == "\x05")
+                {
+                    tKind = Kind::End;
+                }
+                else if (sBytes == "\x15")
+                {
+                    tKind = Kind::KillToStart;
+                }
+                else if (sBytes == "\x17")
+                {
+                    tKind = Kind::BackwardKillWord;
+                }
+                try
+                {
+                    m_tCommandTracker.OnInput(tKind, sText);
+                }
+                catch (...)
+                {
+                    m_tCommandTracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
                 }
             }
-            if (reveal_current_line && view_offset != 0) {
-                view_offset = 0;
-                InvalidateRect(hwnd, nullptr, FALSE);
+            if (bRevealCurrentLine && m_nViewOffset != 0)
+            {
+                m_nViewOffset = 0;
+                InvalidateRect(m_hHwnd, nullptr, FALSE);
             }
             ScheduleCompletion();
             ReportCompletionReason();
@@ -2230,198 +2762,243 @@ struct TerminalControl::Impl {
         return false;
     }
 
-    bool EmitTextInput(const std::wstring_view text, const bool reveal_current_line = true) {
-        input_codec.SetEncoding(output.encoding());
-        auto encoded = input_codec.EncodeText(text);
-        if (!encoded) {
-            ::SLink::ui::ShowMessageDialog(GetAncestor(hwnd, GA_ROOT),
-                                           encoded.status().message().c_str(),
+    bool EmitTextInput(const std::wstring_view sText, const bool bRevealCurrentLine = true)
+    {
+        m_tInputCodec.SetEncoding(m_tOutput.encoding());
+        auto tEncoded = m_tInputCodec.EncodeText(sText);
+        if (!tEncoded)
+        {
+            ::SLink::ui::ShowMessageDialog(GetAncestor(m_hHwnd, GA_ROOT),
+                                           tEncoded.status().message().c_str(),
                                            L"终端字符集",
                                            MB_OK | MB_ICONWARNING);
             return false;
         }
-        return EmitUserBytes(encoded.value(), reveal_current_line, text);
+        return EmitUserBytes(tEncoded.value(), bRevealCurrentLine, sText);
     }
 
-    static int XtermModifier(bool shift, bool alt, bool control) noexcept {
-        return 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (control ? 4 : 0);
+    static int XtermModifier(bool bShift, bool bAlt, bool bControl) noexcept
+    {
+        return 1 + (bShift ? 1 : 0) + (bAlt ? 2 : 0) + (bControl ? 4 : 0);
     }
 
-    void EmitCursorKey(char final, bool shift, bool alt, bool control) {
-        const int modifier = XtermModifier(shift, alt, control);
-        if (modifier == 1) {
-            const char sequence[]{
-                '\x1b', State().application_cursor_keys_enabled() ? 'O' : '[', final};
-            EmitUserBytes(std::string_view(sequence, sizeof(sequence)));
+    void EmitCursorKey(char chFinal, bool bShift, bool bAlt, bool bControl)
+    {
+        const int nModifier = XtermModifier(bShift, bAlt, bControl);
+        if (nModifier == 1)
+        {
+            const char chSequence[]{'\x1b', State().application_cursor_keys_enabled() ? 'O' : '[', chFinal};
+            EmitUserBytes(std::string_view(chSequence, sizeof(chSequence)));
             return;
         }
-        std::string sequence = "\x1b[1;";
-        sequence += std::to_string(modifier);
-        sequence.push_back(final);
-        EmitUserBytes(sequence);
+        std::string sSequence = "\x1b[1;";
+        sSequence += std::to_string(nModifier);
+        sSequence.push_back(chFinal);
+        EmitUserBytes(sSequence);
     }
 
-    void EmitTildeKey(int code, bool shift, bool alt, bool control) {
-        std::string sequence = "\x1b[";
-        sequence += std::to_string(code);
-        const int modifier = XtermModifier(shift, alt, control);
-        if (modifier != 1) {
-            sequence.push_back(';');
-            sequence += std::to_string(modifier);
+    void EmitTildeKey(int nCode, bool bShift, bool bAlt, bool bControl)
+    {
+        std::string sSequence = "\x1b[";
+        sSequence += std::to_string(nCode);
+        const int nModifier = XtermModifier(bShift, bAlt, bControl);
+        if (nModifier != 1)
+        {
+            sSequence.push_back(';');
+            sSequence += std::to_string(nModifier);
         }
-        sequence.push_back('~');
-        EmitUserBytes(sequence);
+        sSequence.push_back('~');
+        EmitUserBytes(sSequence);
     }
 
-    void EmitFunctionKey(int number, bool shift, bool alt, bool control) {
-        const int modifier = XtermModifier(shift, alt, control);
-        if (number >= 1 && number <= 4) {
-            const char final = static_cast<char>('P' + number - 1);
-            if (modifier == 1) {
-                const char sequence[]{'\x1b', 'O', final};
-                EmitUserBytes(std::string_view(sequence, sizeof(sequence)));
-            } else {
-                std::string sequence = "\x1b[1;";
-                sequence += std::to_string(modifier);
-                sequence.push_back(final);
-                EmitUserBytes(sequence);
+    void EmitFunctionKey(int nNumber, bool bShift, bool bAlt, bool bControl)
+    {
+        const int nModifier = XtermModifier(bShift, bAlt, bControl);
+        if (nNumber >= 1 && nNumber <= 4)
+        {
+            const char chFinal = static_cast<char>('P' + nNumber - 1);
+            if (nModifier == 1)
+            {
+                const char chSequence[]{'\x1b', 'O', chFinal};
+                EmitUserBytes(std::string_view(chSequence, sizeof(chSequence)));
+            }
+            else
+            {
+                std::string sSequence = "\x1b[1;";
+                sSequence += std::to_string(nModifier);
+                sSequence.push_back(chFinal);
+                EmitUserBytes(sSequence);
             }
             return;
         }
-        constexpr int codes[]{15, 17, 18, 19, 20, 21, 23, 24};
-        if (number >= 5 && number <= 12) {
-            EmitTildeKey(codes[number - 5], shift, alt, control);
+        constexpr int nCodes[]{15, 17, 18, 19, 20, 21, 23, 24};
+        if (nNumber >= 5 && nNumber <= 12)
+        {
+            EmitTildeKey(nCodes[nNumber - 5], bShift, bAlt, bControl);
         }
     }
 
-    bool OnKeyDown(WPARAM key, bool repeated = false) {
-        const std::weak_ptr<int> lifetime = window_lifetime;
-        suppress_find_character = false;
-        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        if ((alt && key == VK_DOWN) || (key == VK_ESCAPE && !completion_suffix.empty()) ||
-            (completion_list_open && (key == VK_UP || key == VK_DOWN)))
+    bool OnKeyDown(WPARAM nKey, bool bRepeated = false)
+    {
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
+        m_bSuppressFindCharacter = false;
+        const bool bControl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool bShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool bAlt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if ((bAlt && nKey == VK_DOWN) || (nKey == VK_ESCAPE && !m_sCompletionSuffix.empty()) ||
+            (m_bCompletionListOpen && (nKey == VK_UP || nKey == VK_DOWN)))
+        {
             ProcessPendingFeeds();
+        }
         if (lifetime.expired())
+        {
             return true;
-        if (key == VK_DOWN && alt && !control && !shift && HasVisibleSuggestion() &&
-            completion_candidates.size() > 1) {
-            completion_list_open = true;
-            const auto bounds = CompletionPopupBounds();
-            if (bounds.bottom <= bounds.top) {
-                completion_list_open = false; // 太矮时只保留灰字，不劫持看不见的列表导航。
+        }
+        if (nKey == VK_DOWN && bAlt && !bControl && !bShift && HasVisibleSuggestion() &&
+            m_arCompletionCandidates.size() > 1)
+        {
+            m_bCompletionListOpen = true;
+            const auto tBounds = CompletionPopupBounds();
+            if (tBounds.bottom <= tBounds.top)
+            {
+                m_bCompletionListOpen = false; // 太矮时只保留灰字，不劫持看不见的列表导航。
                 return true;
             }
-            InvalidateRect(hwnd, &bounds, FALSE);
+            InvalidateRect(m_hHwnd, &tBounds, FALSE);
             return true;
         }
-        if (completion_list_open && HasVisibleSuggestion() && !alt && !control && !shift &&
-            (key == VK_UP || key == VK_DOWN)) {
-            try {
-                const auto count = completion_candidates.size();
-                SelectCompletionCandidate(
-                    (completion_selected + count + (key == VK_DOWN ? 1 : count - 1)) % count);
-            } catch (...) {
+        if (m_bCompletionListOpen && HasVisibleSuggestion() && !bAlt && !bControl && !bShift &&
+            (nKey == VK_UP || nKey == VK_DOWN))
+        {
+            try
+            {
+                const auto tCount = m_arCompletionCandidates.size();
+                SelectCompletionCandidate((m_nCompletionSelected + tCount + (nKey == VK_DOWN ? 1 : tCount - 1)) %
+                                          tCount);
+            }
+            catch (...)
+            {
                 ClearCompletion();
             }
             return true;
         }
-        if (control && shift && key == 'F' && !alt) {
-            suppress_find_character = true;
+        if (bControl && bShift && nKey == 'F' && !bAlt)
+        {
+            m_bSuppressFindCharacter = true;
             ShowFindBar();
             return true;
         }
-        if (key == VK_F3 && !alt && !control && find_bar.visible() && !find_bar.query().empty()) {
-            Find(find_bar.query(), shift, find_bar.match_case());
+        if (nKey == VK_F3 && !bAlt && !bControl && m_tFindBar.Visible() && !m_tFindBar.query().empty())
+        {
+            Find(m_tFindBar.query(), bShift, m_tFindBar.MatchCase());
             return true;
         }
-        if (key == VK_ESCAPE && find_bar.visible()) {
-            suppress_find_escape = true;
-            find_bar.Hide();
+        if (nKey == VK_ESCAPE && m_tFindBar.Visible())
+        {
+            m_bSuppressFindEscape = true;
+            m_tFindBar.Hide();
             return true;
         }
-        if (key == VK_ESCAPE && !completion_suffix.empty() && !control && !alt && !shift) {
+        if (nKey == VK_ESCAPE && !m_sCompletionSuffix.empty() && !bControl && !bAlt && !bShift)
+        {
             // 主动拒绝只计当前可见且仍有效的一项。回调先取出，再销毁覆盖层，避免
             // 回调保留无效候选；失败仅丢反馈，不能让 Esc 落到远端重复执行。
-            auto rejected = !repeated && HasVisibleSuggestion() ? std::move(completion_reject)
-                                                                : CompletionRejectCallback{};
-            const auto revision = suggestion_revision;
+            auto tRejected =
+                !bRepeated && HasVisibleSuggestion() ? std::move(m_tCompletionReject) : CompletionRejectCallback{};
+            const auto tRevision = m_nSuggestionRevision;
             ClearCompletion();
-            suppress_find_escape = true;
-            if (rejected) {
-                try {
-                    rejected(revision);
-                } catch (...) {
-                    OutputDebugStringW(L"SLink: completion rejection feedback was skipped.\n");
+            m_bSuppressFindEscape = true;
+            if (tRejected)
+            {
+                try
+                {
+                    tRejected(tRevision);
+                }
+                catch (...)
+                {
+                    core::LogWarn(L"SLink: completion rejection feedback was skipped.\n");
                 }
             }
             return true;
         }
-        if ((control && shift && key == 'C') || (control && key == VK_INSERT)) {
-            if (key == 'C')
-                ++pending_copy_characters;
+        if ((bControl && bShift && nKey == 'C') || (bControl && nKey == VK_INSERT))
+        {
+            if (nKey == 'C')
+            {
+                ++m_nPendingCopyCharacters;
+            }
             CopySelectionToClipboard();
             return true;
         }
-        if ((control && shift && key == 'V') || (shift && key == VK_INSERT)) {
-            if (key == 'V')
-                ++pending_paste_characters;
+        if ((bControl && bShift && nKey == 'V') || (bShift && nKey == VK_INSERT))
+        {
+            if (nKey == 'V')
+            {
+                ++m_nPendingPasteCharacters;
+            }
             PasteFromClipboard();
             return true;
         }
-        if (control && key == 'C' &&
-            (!selection_has_extent || !selection_start || !selection_end)) {
+        if (bControl && nKey == 'C' && (!m_bSelectionHasExtent || !m_tSelectionStart || !m_tSelectionEnd))
+        {
             // TranslateMessage已安排WM_CHAR(03)。只在字符入口发送一次，避免
             // KEYDOWN与CHAR双发中断；字符入口仍绕过输出积压解析。
             return true;
         }
-        if (shift && (key == VK_PRIOR || key == VK_NEXT)) {
+        if (bShift && (nKey == VK_PRIOR || nKey == VK_NEXT))
+        {
             ClearCompletion();
-            const std::size_t page = RowCount() > 1 ? RowCount() - 1 : 1;
-            if (key == VK_PRIOR) {
-                view_offset = std::min(HistorySize(), view_offset + page);
-            } else {
-                view_offset = view_offset > page ? view_offset - page : 0;
+            const std::size_t nPage = RowCount() > 1 ? RowCount() - 1 : 1;
+            if (nKey == VK_PRIOR)
+            {
+                m_nViewOffset = std::min(HistorySize(), m_nViewOffset + nPage);
             }
-            InvalidateRect(hwnd, nullptr, FALSE);
+            else
+            {
+                m_nViewOffset = m_nViewOffset > nPage ? m_nViewOffset - nPage : 0;
+            }
+            InvalidateRect(m_hHwnd, nullptr, FALSE);
             return true;
         }
-        switch (key) {
+        switch (nKey)
+        {
         case VK_UP:
-            EmitCursorKey('A', shift, alt, control);
+            EmitCursorKey('A', bShift, bAlt, bControl);
             return true;
         case VK_DOWN:
-            EmitCursorKey('B', shift, alt, control);
+            EmitCursorKey('B', bShift, bAlt, bControl);
             return true;
         case VK_RIGHT:
-            if (!control && !shift && !alt && AcceptCompletion())
+            if (!bControl && !bShift && !bAlt && AcceptCompletion())
+            {
                 return true;
-            EmitCursorKey('C', shift, alt, control);
+            }
+            EmitCursorKey('C', bShift, bAlt, bControl);
             return true;
         case VK_LEFT:
-            EmitCursorKey('D', shift, alt, control);
+            EmitCursorKey('D', bShift, bAlt, bControl);
             return true;
         case VK_HOME:
-            EmitCursorKey('H', shift, alt, control);
+            EmitCursorKey('H', bShift, bAlt, bControl);
             return true;
         case VK_END:
-            EmitCursorKey('F', shift, alt, control);
+            EmitCursorKey('F', bShift, bAlt, bControl);
             return true;
         case VK_INSERT:
-            EmitTildeKey(2, shift, alt, control);
+            EmitTildeKey(2, bShift, bAlt, bControl);
             return true;
         case VK_DELETE:
-            EmitTildeKey(3, shift, alt, control);
+            EmitTildeKey(3, bShift, bAlt, bControl);
             return true;
         case VK_PRIOR:
-            EmitTildeKey(5, shift, alt, control);
+            EmitTildeKey(5, bShift, bAlt, bControl);
             return true;
         case VK_NEXT:
-            EmitTildeKey(6, shift, alt, control);
+            EmitTildeKey(6, bShift, bAlt, bControl);
             return true;
         case VK_TAB:
-            if (shift) {
+            if (bShift)
+            {
                 EmitUserBytes("\x1b[Z");
                 return true;
             }
@@ -2438,1186 +3015,1513 @@ struct TerminalControl::Impl {
         case VK_F10:
         case VK_F11:
         case VK_F12:
-            EmitFunctionKey(static_cast<int>(key - VK_F1 + 1), shift, alt, control);
+            EmitFunctionKey(static_cast<int>(nKey - VK_F1 + 1), bShift, bAlt, bControl);
             return true;
         default:
             return false;
         }
     }
 
-    void OnCharacter(wchar_t character) {
-        if (character == 3 && pending_copy_characters) {
-            --pending_copy_characters;
+    void OnCharacter(wchar_t chCharacter)
+    {
+        if (chCharacter == 3 && m_nPendingCopyCharacters)
+        {
+            --m_nPendingCopyCharacters;
             return;
         }
-        if (character == 22 && pending_paste_characters) {
-            --pending_paste_characters;
+        if (chCharacter == 22 && m_nPendingPasteCharacters)
+        {
+            --m_nPendingPasteCharacters;
             return;
         }
-        if (character == 6 && std::exchange(suppress_find_character, false))
-            return;
-        const bool control_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (character == 27 && std::exchange(suppress_find_escape, false))
-            return;
-        if (character == 6 && control_down && shift_down)
-            return;
-        if (terminal::IsClipboardShortcutCharacter(character, control_down, shift_down)) {
+        if (chCharacter == 6 && std::exchange(m_bSuppressFindCharacter, false))
+        {
             return;
         }
-        if (character == L'\r') {
+        const bool bControlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool bShiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (chCharacter == 27 && std::exchange(m_bSuppressFindEscape, false))
+        {
+            return;
+        }
+        if (chCharacter == 6 && bControlDown && bShiftDown)
+        {
+            return;
+        }
+        if (terminal::IsClipboardShortcutCharacter(chCharacter, bControlDown, bShiftDown))
+        {
+            return;
+        }
+        if (chCharacter == L'\r')
+        {
             EmitUserBytes("\r");
             return;
         }
-        if (character == L'\b') {
+        if (chCharacter == L'\b')
+        {
             EmitUserBytes(std::string_view("\x7f", 1));
             return;
         }
-        if (character < 0x20) {
-            if (character != L'\0') {
-                const char control = static_cast<char>(character);
-                EmitUserBytes(std::string_view(&control, 1));
+        if (chCharacter < 0x20)
+        {
+            if (chCharacter != L'\0')
+            {
+                const char chControl = static_cast<char>(chCharacter);
+                EmitUserBytes(std::string_view(&chControl, 1));
             }
             return;
         }
-        std::wstring text;
-        if (character >= 0xD800 && character <= 0xDBFF) {
-            pending_high_surrogate = character;
+        std::wstring sText;
+        if (chCharacter >= 0xD800 && chCharacter <= 0xDBFF)
+        {
+            m_chPendingHighSurrogate = chCharacter;
             return;
         }
-        if (character >= 0xDC00 && character <= 0xDFFF && pending_high_surrogate) {
-            text.push_back(pending_high_surrogate);
-            pending_high_surrogate = 0;
-        } else {
-            pending_high_surrogate = 0;
+        if (chCharacter >= 0xDC00 && chCharacter <= 0xDFFF && m_chPendingHighSurrogate)
+        {
+            sText.push_back(m_chPendingHighSurrogate);
+            m_chPendingHighSurrogate = 0;
         }
-        text.push_back(character);
-        EmitTextInput(text);
+        else
+        {
+            m_chPendingHighSurrogate = 0;
+        }
+        sText.push_back(chCharacter);
+        EmitTextInput(sText);
     }
 
-    void OnSystemCharacter(wchar_t character) {
+    void OnSystemCharacter(wchar_t chCharacter)
+    {
         // AltGr is reported as Ctrl+Alt on many keyboard layouts and
         // represents a printable character rather than an xterm Meta key.
-        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        if (!control) {
-            const std::weak_ptr<int> lifetime = window_lifetime;
+        const bool bControl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (!bControl)
+        {
+            const std::weak_ptr<int> lifetime = m_pWindowLifetime;
             EmitUserBytes("\x1b");
             if (lifetime.expired())
+            {
                 return;
+            }
         }
-        OnCharacter(character);
+        OnCharacter(chCharacter);
     }
 
-    void OnImeResult() {
-        const HWND window = hwnd;
-        HIMC context = ImmGetContext(window);
-        if (!context) {
+    void OnImeResult()
+    {
+        const HWND hWindow = m_hHwnd;
+        HIMC hContext = ImmGetContext(hWindow);
+        if (!hContext)
+        {
             return;
         }
-        std::wstring text;
+        std::wstring sText;
         {
-            struct ContextScope {
-                HWND window;
-                HIMC context;
-                ~ContextScope() {
-                    ImmReleaseContext(window, context);
+            struct TContextScope
+            {
+                HWND m_hWindow;
+                HIMC m_hContext;
+                ~TContextScope()
+                {
+                    ImmReleaseContext(m_hWindow, m_hContext);
                 }
-            } scope{window, context};
-            const LONG bytes = ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
-            if (bytes > 0) {
-                text.resize(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
-                ImmGetCompositionStringW(context, GCS_RESULTSTR, text.data(), bytes);
+            } tScope{hWindow, hContext};
+            const LONG nBytes = ImmGetCompositionStringW(hContext, GCS_RESULTSTR, nullptr, 0);
+            if (nBytes > 0)
+            {
+                sText.resize(static_cast<std::size_t>(nBytes) / sizeof(wchar_t), L'\0');
+                ImmGetCompositionStringW(hContext, GCS_RESULTSTR, sText.data(), nBytes);
             }
         }
         // 在可能关闭标签的输入回调之前释放原窗口的IME上下文。
-        if (!text.empty())
-            EmitTextInput(text);
+        if (!sText.empty())
+        {
+            EmitTextInput(sText);
+        }
     }
 
-    TextPoint PointFromMouse(int x, int y) const {
-        const std::size_t row =
-            std::min(RowCount() - 1, static_cast<std::size_t>(std::max(0, y) / cell_height));
-        std::size_t column =
-            std::min(ColumnCount() - 1, static_cast<std::size_t>(std::max(0, x) / cell_width));
-        const std::size_t line_index = ViewStart() + row;
+    TextPoint PointFromMouse(int nX, int nY) const
+    {
+        const std::size_t nRow = std::min(RowCount() - 1, static_cast<std::size_t>(std::max(0, nY) / m_nCellHeight));
+        std::size_t nColumn = std::min(ColumnCount() - 1, static_cast<std::size_t>(std::max(0, nX) / m_nCellWidth));
+        const std::size_t nLineIndex = ViewStart() + nRow;
         // 中文等双列字符的右半部分是 width==0 的占位单元格。鼠标落在右半部分时必须
         // 回退到实际字形的起始列，否则选区端点会切进字符中间，出现只高亮/显示半个字。
-        if (const terminal::TerminalLine* line = LineAt(line_index);
-            line && column < line->cells.size() && line->cells[column].width == 0 && column > 0) {
-            do {
-                --column;
-            } while (column > 0 && line->cells[column].width == 0);
+        if (const terminal::TerminalLine *pLine = LineAt(nLineIndex);
+            pLine && nColumn < pLine->cells.size() && pLine->cells[nColumn].width == 0 && nColumn > 0)
+        {
+            do
+            {
+                --nColumn;
+            } while (nColumn > 0 && pLine->cells[nColumn].width == 0);
         }
-        return {line_index, column};
+        return {nLineIndex, nColumn};
     }
 
-    bool RemoteMouseEnabled() const noexcept {
-        return view_offset == 0 && State().mouse_mode() != terminal::MouseMode::None &&
+    bool RemoteMouseEnabled() const noexcept
+    {
+        return m_nViewOffset == 0 && State().mouse_mode() != terminal::MouseMode::None &&
                (GetKeyState(VK_SHIFT) & 0x8000) == 0;
     }
 
-    std::pair<std::size_t, std::size_t> MouseCell(int x, int y) const {
-        const std::size_t column =
-            std::min(ColumnCount(), static_cast<std::size_t>(std::max(0, x) / cell_width) + 1);
-        const std::size_t row =
-            std::min(RowCount(), static_cast<std::size_t>(std::max(0, y) / cell_height) + 1);
-        return {column, row};
+    std::pair<std::size_t, std::size_t> MouseCell(int nX, int nY) const
+    {
+        const std::size_t nColumn =
+            std::min(ColumnCount(), static_cast<std::size_t>(std::max(0, nX) / m_nCellWidth) + 1);
+        const std::size_t nRow = std::min(RowCount(), static_cast<std::size_t>(std::max(0, nY) / m_nCellHeight) + 1);
+        return {nColumn, nRow};
     }
 
-    void EmitMouse(int button, int x, int y, bool release, bool motion = false) {
-        const auto [column, row] = MouseCell(x, y);
-        int code = button + (motion ? 32 : 0);
-        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-            code += 16;
+    void EmitMouse(int nButton, int nX, int nY, bool bRelease, bool bMotion = false)
+    {
+        const auto [column, row] = MouseCell(nX, nY);
+        int nCode = nButton + (bMotion ? 32 : 0);
+        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0)
+        {
+            nCode += 16;
         }
-        if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
-            code += 8;
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0)
+        {
+            nCode += 8;
         }
-        if (State().sgr_mouse_encoding_enabled()) {
-            std::string sequence = "\x1b[<";
-            sequence += std::to_string(code);
-            sequence += ';';
-            sequence += std::to_string(column);
-            sequence += ';';
-            sequence += std::to_string(row);
-            sequence += release ? 'm' : 'M';
-            EmitProtocolBytes(sequence);
+        if (State().sgr_mouse_encoding_enabled())
+        {
+            std::string sSequence = "\x1b[<";
+            sSequence += std::to_string(nCode);
+            sSequence += ';';
+            sSequence += std::to_string(column);
+            sSequence += ';';
+            sSequence += std::to_string(row);
+            sSequence += bRelease ? 'm' : 'M';
+            EmitProtocolBytes(sSequence);
             return;
         }
-        if (release) {
-            code = 3;
+        if (bRelease)
+        {
+            nCode = 3;
         }
-        const auto encoded = [](int value) {
-            return static_cast<char>(std::clamp(value + 32, 32, 255));
+        const auto tEncoded = [](int nValue)
+        {
+            return static_cast<char>(std::clamp(nValue + 32, 32, 255));
         };
-        std::string sequence{"\x1b[M", 3};
-        sequence.push_back(encoded(code));
-        sequence.push_back(encoded(static_cast<int>(std::min<std::size_t>(column, 223))));
-        sequence.push_back(encoded(static_cast<int>(std::min<std::size_t>(row, 223))));
-        EmitProtocolBytes(sequence);
+        std::string sSequence{"\x1b[M", 3};
+        sSequence.push_back(tEncoded(nCode));
+        sSequence.push_back(tEncoded(static_cast<int>(std::min<std::size_t>(column, 223))));
+        sSequence.push_back(tEncoded(static_cast<int>(std::min<std::size_t>(row, 223))));
+        EmitProtocolBytes(sSequence);
     }
 
-    bool RemoteMouseButton(int button, int x, int y, bool release) {
-        if (!RemoteMouseEnabled()) {
+    bool RemoteMouseButton(int nButton, int nX, int nY, bool bRelease)
+    {
+        if (!RemoteMouseEnabled())
+        {
             return false;
         }
-        selection_start.reset();
-        selection_end.reset();
-        selection_has_extent = false;
-        EmitMouse(button, x, y, release);
+        m_tSelectionStart.reset();
+        m_tSelectionEnd.reset();
+        m_bSelectionHasExtent = false;
+        EmitMouse(nButton, nX, nY, bRelease);
         return true;
     }
 
-    bool BeginRemoteMouse(int x, int y) {
-        if (!RemoteMouseEnabled()) {
+    bool BeginRemoteMouse(int nX, int nY)
+    {
+        if (!RemoteMouseEnabled())
+        {
             return false;
         }
-        selection_start.reset();
-        selection_end.reset();
-        selection_has_extent = false;
-        remote_left_down = true;
-        last_remote_mouse_cell = MouseCell(x, y);
-        const std::weak_ptr<int> lifetime = window_lifetime;
-        EmitMouse(0, x, y, false);
+        m_tSelectionStart.reset();
+        m_tSelectionEnd.reset();
+        m_bSelectionHasExtent = false;
+        m_bRemoteLeftDown = true;
+        m_nLastRemoteMouseCell = MouseCell(nX, nY);
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
+        EmitMouse(0, nX, nY, false);
         if (!lifetime.expired())
-            InvalidateRect(hwnd, nullptr, FALSE);
+        {
+            InvalidateRect(m_hHwnd, nullptr, FALSE);
+        }
         return true;
     }
 
-    bool OnRemoteMouseMove(int x, int y) {
-        if (!RemoteMouseEnabled()) {
+    bool OnRemoteMouseMove(int nX, int nY)
+    {
+        if (!RemoteMouseEnabled())
+        {
             return false;
         }
-        const auto mode = State().mouse_mode();
-        if (mode == terminal::MouseMode::Normal ||
-            (mode == terminal::MouseMode::ButtonEvent && !remote_left_down)) {
-            return remote_left_down;
+        const auto tMode = State().mouse_mode();
+        if (tMode == terminal::MouseMode::Normal || (tMode == terminal::MouseMode::ButtonEvent && !m_bRemoteLeftDown))
+        {
+            return m_bRemoteLeftDown;
         }
-        const auto cell = MouseCell(x, y);
-        if (cell == last_remote_mouse_cell) {
+        const auto tCell = MouseCell(nX, nY);
+        if (tCell == m_nLastRemoteMouseCell)
+        {
             return true;
         }
-        last_remote_mouse_cell = cell;
-        EmitMouse(remote_left_down ? 0 : 3, x, y, false, true);
+        m_nLastRemoteMouseCell = tCell;
+        EmitMouse(m_bRemoteLeftDown ? 0 : 3, nX, nY, false, true);
         return true;
     }
 
-    bool EndRemoteMouse(int x, int y) {
-        if (!remote_left_down) {
+    bool EndRemoteMouse(int nX, int nY)
+    {
+        if (!m_bRemoteLeftDown)
+        {
             return false;
         }
-        remote_left_down = false;
-        last_remote_mouse_cell = MouseCell(x, y);
-        if (RemoteMouseEnabled()) {
-            EmitMouse(0, x, y, true);
+        m_bRemoteLeftDown = false;
+        m_nLastRemoteMouseCell = MouseCell(nX, nY);
+        if (RemoteMouseEnabled())
+        {
+            EmitMouse(0, nX, nY, true);
         }
         return true;
     }
 
-    void OnMouseWheel(short delta, int x, int y, UINT keys) {
-        const std::weak_ptr<int> lifetime = window_lifetime;
+    void OnMouseWheel(short nDelta, int nX, int nY, UINT nKeys)
+    {
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
         ClearCompletion();
-        if (delta == 0)
+        if (nDelta == 0)
+        {
             return;
+        }
         // 使用事件发生时的修饰键快照；分屏转发后不能用稍后的全局 Shift 状态改派输入。
-        if (view_offset == 0 && State().mouse_mode() != terminal::MouseMode::None &&
-            (keys & MK_SHIFT) == 0) {
-            const int steps = std::max(1, abs(delta) / WHEEL_DELTA);
-            for (int index = 0; index < steps; ++index) {
-                EmitMouse(delta > 0 ? 64 : 65, x, y, false);
+        if (m_nViewOffset == 0 && State().mouse_mode() != terminal::MouseMode::None && (nKeys & MK_SHIFT) == 0)
+        {
+            const int nSteps = std::max(1, abs(nDelta) / WHEEL_DELTA);
+            for (int nIndex = 0; nIndex < nSteps; ++nIndex)
+            {
+                EmitMouse(nDelta > 0 ? 64 : 65, nX, nY, false);
                 if (lifetime.expired())
+                {
                     return;
+                }
             }
             return;
         }
-        const int lines = std::max(1, abs(delta) / WHEEL_DELTA * 3);
-        if (delta > 0) {
-            view_offset = std::min(HistorySize(), view_offset + static_cast<std::size_t>(lines));
-        } else {
-            view_offset = view_offset > static_cast<std::size_t>(lines)
-                              ? view_offset - static_cast<std::size_t>(lines)
-                              : 0;
+        const int nLines = std::max(1, abs(nDelta) / WHEEL_DELTA * 3);
+        if (nDelta > 0)
+        {
+            m_nViewOffset = std::min(HistorySize(), m_nViewOffset + static_cast<std::size_t>(nLines));
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        else
+        {
+            m_nViewOffset =
+                m_nViewOffset > static_cast<std::size_t>(nLines) ? m_nViewOffset - static_cast<std::size_t>(nLines) : 0;
+        }
+        InvalidateRect(m_hHwnd, nullptr, FALSE);
     }
 
-    void PlaceFindBar() {
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        const int width =
-            std::min(static_cast<int>(rc.right), detail::ScaleForDpi(220, detail::WindowDpi(hwnd)));
-        find_bar.Place(std::max(0, static_cast<int>(rc.right) - width), 0, width);
+    void PlaceFindBar()
+    {
+        RECT tRc{};
+        GetClientRect(m_hHwnd, &tRc);
+        const int nWidth = std::min(static_cast<int>(tRc.right), detail::ScaleForDpi(220, detail::WindowDpi(m_hHwnd)));
+        m_tFindBar.Place(std::max(0, static_cast<int>(tRc.right) - nWidth), 0, nWidth);
     }
 
-    void ShowFindBar() {
+    void ShowFindBar()
+    {
         ClearCompletion();
         // 多标签终端只在实际搜索时分配输入框和自绘资源。
-        if (!find_bar.hwnd()) {
-            if (!find_bar.Create(hwnd, instance, false))
+        if (!m_tFindBar.Hwnd())
+        {
+            if (!m_tFindBar.Create(m_hHwnd, m_hInstance, false))
+            {
                 return;
-            find_bar.action = [this](detail::FindBar::Action action) {
-                if (action == detail::FindBar::Action::Changed ||
-                    action == detail::FindBar::Action::Closed) {
+            }
+            m_tFindBar.m_tAction = [this](detail::CFindBar::Action tAction)
+            {
+                if (tAction == detail::CFindBar::Action::Changed || tAction == detail::CFindBar::Action::Closed)
+                {
                     PlaceFindBar();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                } else {
-                    Find(find_bar.query(),
-                         action == detail::FindBar::Action::Previous,
-                         find_bar.match_case());
+                    InvalidateRect(m_hHwnd, nullptr, FALSE);
+                }
+                else
+                {
+                    Find(m_tFindBar.query(), tAction == detail::CFindBar::Action::Previous, m_tFindBar.MatchCase());
                 }
             };
         }
-        find_bar.Show(false, hwnd);
+        m_tFindBar.Show(false, m_hHwnd);
         PlaceFindBar();
     }
 
-    bool Find(std::wstring_view query, bool backwards, bool match_case = false) {
-        if (query.empty()) {
-            find_bar.Status(L"请输入查找内容");
+    bool Find(std::wstring_view sQuery, bool bBackwards, bool bMatchCase = false)
+    {
+        if (sQuery.empty())
+        {
+            m_tFindBar.Status(L"请输入查找内容");
             return false;
         }
-        const auto less = [](TextPoint a, TextPoint b) {
-            return a.line < b.line || (a.line == b.line && a.column < b.column);
+        const auto tLess = [](TextPoint tA, TextPoint tB)
+        {
+            return tA.m_nLine < tB.m_nLine || (tA.m_nLine == tB.m_nLine && tA.m_nColumn < tB.m_nColumn);
         };
-        const bool repeat = last_find_query == query && last_find_case == match_case &&
-                            selection_has_extent && selection_start;
-        TextPoint anchor = selection_start.value_or(TextPoint{ViewStart(), 0});
-        last_find_query = query;
-        last_find_case = match_case;
-        std::wstring needle(query);
-        const auto fold = [](wchar_t value) {
-            return static_cast<wchar_t>(std::towlower(value));
+        const bool bRepeat =
+            m_sLastFindQuery == sQuery && m_bLastFindCase == bMatchCase && m_bSelectionHasExtent && m_tSelectionStart;
+        TextPoint tAnchor = m_tSelectionStart.value_or(TextPoint{ViewStart(), 0});
+        m_sLastFindQuery = sQuery;
+        m_bLastFindCase = bMatchCase;
+        std::wstring sNeedle(sQuery);
+        const auto tFold = [](wchar_t chValue)
+        {
+            return static_cast<wchar_t>(std::towlower(chValue));
         };
-        if (!match_case)
-            std::ranges::transform(needle, needle.begin(), fold);
-        struct Match {
-            TextPoint first, last;
+        if (!bMatchCase)
+        {
+            std::ranges::transform(sNeedle, sNeedle.begin(), tFold);
+        }
+        struct Match
+        {
+            TextPoint m_tFirst, m_tLast;
         };
         std::optional<Match> chosen, wrapped;
         // KMP 只保留查询长度的映射窗口，避免超长逻辑行复制整份历史；自动折行
         // 保持匹配状态，真正换行则重置。UTF-16 单元映射回真实宽字符单元格。
-        std::vector<std::size_t> prefix(needle.size());
-        for (std::size_t i = 1, j = 0; i < needle.size(); ++i) {
-            while (j && needle[i] != needle[j])
-                j = prefix[j - 1];
-            if (needle[i] == needle[j])
-                ++j;
-            prefix[i] = j;
-        }
-        std::size_t matched = 0;
-        std::vector<Match> recent(needle.size());
-        std::size_t next_recent = 0;
-        const std::size_t total = HistorySize() + model.screen().size();
-        for (std::size_t row = 0; row < total; ++row) {
-            const auto* line = LineAt(row);
-            if (!line)
-                continue;
-            if (!line->continuation) {
-                matched = 0;
-                next_recent = 0;
+        std::vector<std::size_t> arPrefix(sNeedle.size());
+        for (std::size_t nI = 1, tJ = 0; nI < sNeedle.size(); ++nI)
+        {
+            while (tJ && sNeedle[nI] != sNeedle[tJ])
+            {
+                tJ = arPrefix[tJ - 1];
             }
-            for (std::size_t col = 0; col < line->cells.size(); ++col) {
-                const auto& cell = line->cells[col];
-                if (cell.width == 0)
+            if (sNeedle[nI] == sNeedle[tJ])
+            {
+                ++tJ;
+            }
+            arPrefix[nI] = tJ;
+        }
+        std::size_t nMatched = 0;
+        std::vector<Match> arRecent(sNeedle.size());
+        std::size_t nNextRecent = 0;
+        const std::size_t nTotal = HistorySize() + m_tModel.screen().size();
+        for (std::size_t nRow = 0; nRow < nTotal; ++nRow)
+        {
+            const auto *pLine = LineAt(nRow);
+            if (!pLine)
+            {
+                continue;
+            }
+            if (!pLine->continuation)
+            {
+                nMatched = 0;
+                nNextRecent = 0;
+            }
+            for (std::size_t nCol = 0; nCol < pLine->cells.size(); ++nCol)
+            {
+                const auto &tCell = pLine->cells[nCol];
+                if (tCell.width == 0)
+                {
                     continue;
-                for (auto value : CodepointText(cell.codepoint)) {
-                    if (!match_case)
-                        value = fold(value);
-                    recent[next_recent] = {
-                        {row, col},
-                        {row,
-                         std::min(line->cells.size() - 1,
-                                  col + std::max(1U, unsigned(cell.width)) - 1)}};
-                    next_recent = (next_recent + 1) % recent.size();
-                    while (matched && needle[matched] != value)
-                        matched = prefix[matched - 1];
-                    if (needle[matched] == value)
-                        ++matched;
-                    if (matched != needle.size())
+                }
+                for (auto tValue : CodepointText(tCell.codepoint))
+                {
+                    if (!bMatchCase)
+                    {
+                        tValue = tFold(tValue);
+                    }
+                    arRecent[nNextRecent] = {
+                        {nRow, nCol},
+                        {nRow, std::min(pLine->cells.size() - 1, nCol + std::max(1U, unsigned(tCell.width)) - 1)}};
+                    nNextRecent = (nNextRecent + 1) % arRecent.size();
+                    while (nMatched && sNeedle[nMatched] != tValue)
+                    {
+                        nMatched = arPrefix[nMatched - 1];
+                    }
+                    if (sNeedle[nMatched] == tValue)
+                    {
+                        ++nMatched;
+                    }
+                    if (nMatched != sNeedle.size())
+                    {
                         continue;
-                    Match match{recent[next_recent].first,
-                                recent[(next_recent + recent.size() - 1) % recent.size()].last};
+                    }
+                    Match tMatch{arRecent[nNextRecent].m_tFirst,
+                                 arRecent[(nNextRecent + arRecent.size() - 1) % arRecent.size()].m_tLast};
                     // 顺序扫描时后向保留最后一个候选，前向保留第一个；同一行也可循环。
-                    if (!wrapped || backwards)
-                        wrapped = match;
-                    const bool suitable =
-                        backwards ? less(match.first, anchor) || (!repeat && match.first == anchor)
-                                  : less(anchor, match.first) || (!repeat && match.first == anchor);
-                    if (suitable && (!chosen || backwards))
-                        chosen = match;
-                    matched = prefix[matched - 1];
+                    if (!wrapped || bBackwards)
+                    {
+                        wrapped = tMatch;
+                    }
+                    const bool bSuitable =
+                        bBackwards ? tLess(tMatch.m_tFirst, tAnchor) || (!bRepeat && tMatch.m_tFirst == tAnchor)
+                                   : tLess(tAnchor, tMatch.m_tFirst) || (!bRepeat && tMatch.m_tFirst == tAnchor);
+                    if (bSuitable && (!chosen || bBackwards))
+                    {
+                        chosen = tMatch;
+                    }
+                    nMatched = arPrefix[nMatched - 1];
                 }
             }
         }
         if (!chosen)
+        {
             chosen = wrapped;
-        if (!chosen) {
-            find_bar.Status(L"未找到", true);
+        }
+        if (!chosen)
+        {
+            m_tFindBar.Status(L"未找到", true);
             return false;
         }
-        selection_start = chosen->first;
-        selection_end = chosen->last;
-        selection_has_extent = true;
-        selection_history_revision = State().scrollback_head_revision();
-        const auto history = HistorySize();
-        view_offset = chosen->first.line < history ? history - chosen->first.line : 0;
-        find_bar.Status(L"已定位");
-        InvalidateRect(hwnd, nullptr, FALSE);
+        m_tSelectionStart = chosen->m_tFirst;
+        m_tSelectionEnd = chosen->m_tLast;
+        m_bSelectionHasExtent = true;
+        m_nSelectionHistoryRevision = State().scrollback_head_revision();
+        const auto tHistory = HistorySize();
+        m_nViewOffset = chosen->m_tFirst.m_nLine < tHistory ? tHistory - chosen->m_tFirst.m_nLine : 0;
+        m_tFindBar.Status(L"已定位");
+        InvalidateRect(m_hHwnd, nullptr, FALSE);
         return true;
     }
 
-    std::wstring SelectedText() const {
-        if (!selection_has_extent || !selection_start || !selection_end ||
-            selection_history_revision != State().scrollback_head_revision()) {
+    std::wstring SelectedText() const
+    {
+        if (!m_bSelectionHasExtent || !m_tSelectionStart || !m_tSelectionEnd ||
+            m_nSelectionHistoryRevision != State().scrollback_head_revision())
+        {
             return {};
         }
-        TextPoint begin = *selection_start;
-        TextPoint end = *selection_end;
-        if (end.line < begin.line || (end.line == begin.line && end.column < begin.column)) {
-            std::swap(begin, end);
+        TextPoint tBegin = *m_tSelectionStart;
+        TextPoint tEnd = *m_tSelectionEnd;
+        if (tEnd.m_nLine < tBegin.m_nLine || (tEnd.m_nLine == tBegin.m_nLine && tEnd.m_nColumn < tBegin.m_nColumn))
+        {
+            std::swap(tBegin, tEnd);
         }
-        const auto total_lines = HistorySize() + model.screen().size();
-        if (begin.line >= total_lines)
+        const auto tTotalLines = HistorySize() + m_tModel.screen().size();
+        if (tBegin.m_nLine >= tTotalLines)
+        {
             return {};
-        end.line = (std::min)(end.line, total_lines - 1);
-        std::wstring result;
-        for (std::size_t line_index = begin.line; line_index <= end.line; ++line_index) {
-            const terminal::TerminalLine* line = LineAt(line_index);
-            if (!line) {
+        }
+        tEnd.m_nLine = (std::min)(tEnd.m_nLine, tTotalLines - 1);
+        std::wstring sResult;
+        for (std::size_t nLineIndex = tBegin.m_nLine; nLineIndex <= tEnd.m_nLine; ++nLineIndex)
+        {
+            const terminal::TerminalLine *pLine = LineAt(nLineIndex);
+            if (!pLine)
+            {
                 continue;
             }
-            const std::size_t first = line_index == begin.line ? begin.column : 0;
+            const std::size_t nFirst = nLineIndex == tBegin.m_nLine ? tBegin.m_nColumn : 0;
             // 空历史行会压缩成0个单元格。用互斥上界，不能size()-1下溢后访问cells[0]。
-            const std::size_t last = line_index == end.line && end.column < line->cells.size()
-                                         ? end.column + 1
-                                         : line->cells.size();
-            std::wstring line_text;
-            for (std::size_t column = first; column < last; ++column) {
-                if (line->cells[column].width == 0) {
+            const std::size_t nLast = nLineIndex == tEnd.m_nLine && tEnd.m_nColumn < pLine->cells.size()
+                                          ? tEnd.m_nColumn + 1
+                                          : pLine->cells.size();
+            std::wstring sLineText;
+            for (std::size_t nColumn = nFirst; nColumn < nLast; ++nColumn)
+            {
+                if (pLine->cells[nColumn].width == 0)
+                {
                     continue;
                 }
-                line_text += CodepointText(line->cells[column].codepoint);
+                sLineText += CodepointText(pLine->cells[nColumn].codepoint);
             }
-            const auto* next_line = LineAt(line_index + 1);
-            const bool soft_wrap = next_line && next_line->continuation;
-            while (!soft_wrap && !line_text.empty() && line_text.back() == L' ') {
-                line_text.pop_back();
-            }
-            result += line_text;
-            if (line_index != end.line && !soft_wrap) {
-                result += L"\r\n";
-            }
-        }
-        return result;
-    }
-
-    void CopySelectionToClipboard() noexcept {
-        try {
-            const std::wstring text = SelectedText();
-            if (text.empty() || text.size() > (SIZE_MAX / sizeof(wchar_t)) - 1) {
-                return;
-            }
-            const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
-            HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if (!memory)
-                return;
-            void* destination = GlobalLock(memory);
-            if (!destination) {
-                GlobalFree(memory);
-                return;
-            }
-            memcpy(destination, text.c_str(), bytes);
-            GlobalUnlock(memory);
-            // 准备成功后才清空旧剪贴板；失败不泄漏句柄，也不让异常越过Win32窗口过程。
-            if (!OpenClipboard(hwnd)) {
-                GlobalFree(memory);
-                return;
-            }
-            if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, memory))
-                GlobalFree(memory);
-            CloseClipboard();
-        } catch (...) {
-            OutputDebugStringW(L"SLink: terminal copy could not allocate selection text.\n");
-        }
-    }
-
-    void PasteFromClipboard() noexcept {
-        try {
-            std::wstring source;
-            TemporaryTextWiper wipe_source{source};
+            const auto *pNextLine = LineAt(nLineIndex + 1);
+            const bool bSoftWrap = pNextLine && pNextLine->continuation;
+            while (!bSoftWrap && !sLineText.empty() && sLineText.back() == L' ')
             {
-                if (!OpenClipboard(hwnd))
-                    return;
-                struct ClipboardScope {
-                    ~ClipboardScope() {
-                        CloseClipboard();
-                    }
-                } clipboard;
-                const auto data = GetClipboardData(CF_UNICODETEXT);
-                if (!data)
-                    return;
-                const auto bytes = GlobalSize(data);
-                if (bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t))
-                    return;
-                const auto* text = static_cast<const wchar_t*>(GlobalLock(data));
-                if (!text)
-                    return;
-                struct TextScope {
-                    HANDLE data;
-                    ~TextScope() {
-                        GlobalUnlock(data);
-                    }
-                } lock{data};
-                const auto units = (std::min)(bytes / sizeof(wchar_t), kMaximumPasteBytes + 1);
-                const auto* end = std::char_traits<wchar_t>::find(text, units, L'\0');
-                if (!end || static_cast<std::size_t>(end - text) > kMaximumPasteBytes) {
-                    OutputDebugStringW(
-                        L"SLink: terminal paste exceeds the input limit or is unterminated.\n");
+                sLineText.pop_back();
+            }
+            sResult += sLineText;
+            if (nLineIndex != tEnd.m_nLine && !bSoftWrap)
+            {
+                sResult += L"\r\n";
+            }
+        }
+        return sResult;
+    }
+
+    void CopySelectionToClipboard() noexcept
+    {
+        try
+        {
+            const std::wstring sText = SelectedText();
+            if (sText.empty() || sText.size() > (SIZE_MAX / sizeof(wchar_t)) - 1)
+            {
+                return;
+            }
+            const SIZE_T tBytes = (sText.size() + 1) * sizeof(wchar_t);
+            HGLOBAL hMemory = GlobalAlloc(GMEM_MOVEABLE, tBytes);
+            if (!hMemory)
+            {
+                return;
+            }
+            void *pDestination = GlobalLock(hMemory);
+            if (!pDestination)
+            {
+                GlobalFree(hMemory);
+                return;
+            }
+            memcpy(pDestination, sText.c_str(), tBytes);
+            GlobalUnlock(hMemory);
+            // 准备成功后才清空旧剪贴板；失败不泄漏句柄，也不让异常越过Win32窗口过程。
+            if (!OpenClipboard(m_hHwnd))
+            {
+                GlobalFree(hMemory);
+                return;
+            }
+            if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, hMemory))
+            {
+                GlobalFree(hMemory);
+            }
+            CloseClipboard();
+        }
+        catch (...)
+        {
+            core::LogWarn(L"SLink: terminal copy could not allocate selection text.\n");
+        }
+    }
+
+    void PasteFromClipboard() noexcept
+    {
+        try
+        {
+            std::wstring sSource;
+            TTemporaryTextWiper tWipeSource{sSource};
+            {
+                if (!OpenClipboard(m_hHwnd))
+                {
                     return;
                 }
-                source.assign(text, end);
+                struct TClipboardScope
+                {
+                    ~TClipboardScope()
+                    {
+                        CloseClipboard();
+                    }
+                } tClipboard;
+                const auto tData = GetClipboardData(CF_UNICODETEXT);
+                if (!tData)
+                {
+                    return;
+                }
+                const auto tBytes = GlobalSize(tData);
+                if (tBytes < sizeof(wchar_t) || tBytes % sizeof(wchar_t))
+                {
+                    return;
+                }
+                const auto *pText = static_cast<const wchar_t *>(GlobalLock(tData));
+                if (!pText)
+                {
+                    return;
+                }
+                struct TTextScope
+                {
+                    HANDLE m_hData;
+                    ~TTextScope()
+                    {
+                        GlobalUnlock(m_hData);
+                    }
+                } tLock{tData};
+                const auto tUnits = (std::min)(tBytes / sizeof(wchar_t), nKMaximumPasteBytes + 1);
+                const auto *pEnd = std::char_traits<wchar_t>::find(pText, tUnits, L'\0');
+                if (!pEnd || static_cast<std::size_t>(pEnd - pText) > nKMaximumPasteBytes)
+                {
+                    core::LogWarn(L"SLink: terminal paste exceeds the input limit or is unterminated.\n");
+                    return;
+                }
+                sSource.assign(pText, pEnd);
             }
             // 不在规范化/转码或用户输入回调期间持有全局剪贴板与句柄锁。
-            auto normalized = terminal::NormalizePasteLineEndings(source);
-            TemporaryTextWiper wipe_normalized{normalized};
-            if (normalized.empty())
+            auto tNormalized = terminal::NormalizePasteLineEndings(sSource);
+            TTemporaryTextWiper tWipeNormalized{tNormalized};
+            if (tNormalized.empty())
+            {
                 return;
-            const auto encoding = output.encoding();
-            const auto overhead = BracketedPaste() ? std::size_t{12} : std::size_t{};
-            const auto encoded_size =
-                WideCharToMultiByte(encoding == terminal::TerminalEncoding::Utf8 ? CP_UTF8 : 54936,
+            }
+            const auto tEncoding = m_tOutput.encoding();
+            const auto tOverhead = BracketedPaste() ? std::size_t{12} : std::size_t{};
+            const auto tEncodedSize =
+                WideCharToMultiByte(tEncoding == terminal::TerminalEncoding::Utf8 ? CP_UTF8 : 54936,
                                     WC_ERR_INVALID_CHARS,
-                                    normalized.data(),
-                                    static_cast<int>(normalized.size()),
+                                    tNormalized.data(),
+                                    static_cast<int>(tNormalized.size()),
                                     nullptr,
                                     0,
                                     nullptr,
                                     nullptr);
-            if (encoded_size > 0 &&
-                static_cast<std::size_t>(encoded_size) > kMaximumPasteBytes - overhead) {
-                OutputDebugStringW(L"SLink: encoded terminal paste exceeds the input limit.\n");
+            if (tEncodedSize > 0 && static_cast<std::size_t>(tEncodedSize) > nKMaximumPasteBytes - tOverhead)
+            {
+                core::LogWarn(L"SLink: encoded terminal paste exceeds the input limit.\n");
                 return;
             }
-            input_codec.SetEncoding(encoding);
-            auto encoded = input_codec.EncodeText(normalized);
-            if (!encoded) {
-                ::SLink::ui::ShowMessageDialog(GetAncestor(hwnd, GA_ROOT),
-                                               encoded.status().message().c_str(),
+            m_tInputCodec.SetEncoding(tEncoding);
+            auto tEncoded = m_tInputCodec.EncodeText(tNormalized);
+            if (!tEncoded)
+            {
+                ::SLink::ui::ShowMessageDialog(GetAncestor(m_hHwnd, GA_ROOT),
+                                               tEncoded.status().message().c_str(),
                                                L"终端字符集",
                                                MB_OK | MB_ICONWARNING);
                 return;
             }
-            auto& payload = encoded.value();
-            TemporaryTextWiper wipe_payload{payload};
-            if (overhead) {
-                payload.insert(0, "\x1b[200~");
-                payload.append("\x1b[201~");
+            auto &tPayload = tEncoded.value();
+            TTemporaryTextWiper tWipePayload{tPayload};
+            if (tOverhead)
+            {
+                tPayload.insert(0, "\x1b[200~");
+                tPayload.append("\x1b[201~");
             }
-            EmitUserBytes(payload, true, normalized);
-        } catch (...) {
-            OutputDebugStringW(L"SLink: terminal paste was rejected after allocation failure.\n");
+            EmitUserBytes(tPayload, true, tNormalized);
+        }
+        catch (...)
+        {
+            core::LogWarn(L"SLink: terminal paste was rejected after allocation failure.\n");
         }
     }
 
-    static void FinishOsc52Confirmation(Impl* current,
-                                        const std::weak_ptr<int>& lifetime) noexcept {
-        any_osc52_confirmation_active = false;
+    static void FinishOsc52Confirmation(Impl *pCurrent, const std::weak_ptr<int> &lifetime) noexcept
+    {
+        bAnyOsc52ConfirmationActive = false;
         if (!lifetime.expired())
-            current->osc52_confirmation_active = false;
-        auto waiting = std::move(osc52_waiting_controls);
-        osc52_waiting_controls = {};
+        {
+            pCurrent->m_bOsc52ConfirmationActive = false;
+        }
+        auto tWaiting = std::move(arOsc52WaitingControls);
+        arOsc52WaitingControls = {};
         // 其他终端先取得下一轮机会，防止一个持续发 OSC 的终端饿死已经等候的标签。
-        for (const auto& item : waiting) {
-            if (!item.owner || item.lifetime.expired())
+        for (const auto &tItem : tWaiting)
+        {
+            if (!tItem.m_pOwner || tItem.m_pLifetime.expired())
+            {
                 continue;
-            item.owner->osc52_waiting_for_confirmation = false;
-            item.owner->ScheduleOsc52Confirmation();
+            }
+            tItem.m_pOwner->m_bOsc52WaitingForConfirmation = false;
+            tItem.m_pOwner->ScheduleOsc52Confirmation();
         }
         if (!lifetime.expired())
-            current->ScheduleOsc52Confirmation();
+        {
+            pCurrent->ScheduleOsc52Confirmation();
+        }
     }
 
-    void ProcessOsc52Confirmation() noexcept {
-        osc52_confirmation_posted = false;
-        if (host_move_depth || processing_feeds || osc52_confirmation_active ||
-            pending_osc52.empty())
+    void ProcessOsc52Confirmation() noexcept
+    {
+        m_bOsc52ConfirmationPosted = false;
+        if (m_nHostMoveDepth || m_bProcessingFeeds || m_bOsc52ConfirmationActive || m_arPendingOsc52.empty())
+        {
             return;
-        if (any_osc52_confirmation_active) {
+        }
+        if (bAnyOsc52ConfirmationActive)
+        {
             ScheduleOsc52Confirmation();
             return;
         }
         // 回调可以泵消息，甚至关闭标签/销毁整个控件。只携带局部事件和弱生命标记
         // 越过确认边界；返回后先检查标记，绝不能再触碰已释放的 Impl。
-        const std::weak_ptr<int> lifetime = window_lifetime;
-        const HWND window = hwnd;
-        const auto owner_revision = host_move_revision;
-        osc52_confirmation_active = true;
-        any_osc52_confirmation_active = true;
-        struct ConfirmationScope {
-            Impl* self;
-            std::weak_ptr<int> lifetime;
-            ~ConfirmationScope() {
-                FinishOsc52Confirmation(self, lifetime);
+        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
+        const HWND hWindow = m_hHwnd;
+        const auto tOwnerRevision = m_nHostMoveRevision;
+        m_bOsc52ConfirmationActive = true;
+        bAnyOsc52ConfirmationActive = true;
+        struct TConfirmationScope
+        {
+            Impl *m_pSelf;
+            std::weak_ptr<int> m_pLifetime;
+            ~TConfirmationScope()
+            {
+                FinishOsc52Confirmation(m_pSelf, m_pLifetime);
             }
-        } scope{this, lifetime};
-        try {
-            auto event = std::move(pending_osc52.front());
-            pending_osc52.erase(pending_osc52.begin());
-            pending_osc52_bytes -= event.selection.size() + event.encoded_data.size();
-            if (pending_osc52.empty())
-                std::vector<terminal::TerminalEvent>{}.swap(pending_osc52);
-            auto callback = osc52_callback;
-            bool approved{};
-            if (callback) {
-                approved = callback(event);
-            } else {
-                approved = ::SLink::ui::ShowMessageDialog(
-                               GetAncestor(window, GA_ROOT),
-                               L"远程服务器请求写入 Windows 剪贴板。\r\n是否允许本次操作？",
-                               L"SLink · OSC 52 安全确认",
-                               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+        } tScope{this, lifetime};
+        try
+        {
+            auto tEvent = std::move(m_arPendingOsc52.front());
+            m_arPendingOsc52.erase(m_arPendingOsc52.begin());
+            m_nPendingOsc52Bytes -= tEvent.selection.size() + tEvent.encoded_data.size();
+            if (m_arPendingOsc52.empty())
+            {
+                std::vector<terminal::TerminalEvent>{}.swap(m_arPendingOsc52);
+            }
+            auto tCallback = m_tOsc52Callback;
+            bool bApproved{};
+            if (tCallback)
+            {
+                bApproved = tCallback(tEvent);
+            }
+            else
+            {
+                bApproved = ::SLink::ui::ShowMessageDialog(GetAncestor(hWindow, GA_ROOT),
+                                                           L"远程服务器请求写入 Windows 剪贴板。\r\n是否允许本次操作？",
+                                                           L"SLink · OSC 52 安全确认",
+                                                           MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
             }
             if (lifetime.expired())
+            {
                 return;
-            if (approved && owner_revision != host_move_revision) {
+            }
+            if (bApproved && tOwnerRevision != m_nHostMoveRevision)
+            {
                 // 模态回调若泵消息并迁移了标签，旧宿主上的同意不能写入剪贴板。
                 // 在新宿主重新确认；队列仍遵守原有项数和字节上限，满时安全拒绝。
-                const auto bytes = event.selection.size() + event.encoded_data.size();
-                if (pending_osc52.size() < kMaximumPendingOsc52Requests &&
-                    bytes <= kMaximumPendingOsc52Bytes - pending_osc52_bytes) {
-                    pending_osc52.insert(pending_osc52.begin(), std::move(event));
-                    pending_osc52_bytes += bytes;
+                const auto tBytes = tEvent.selection.size() + tEvent.encoded_data.size();
+                if (m_arPendingOsc52.size() < nKMaximumPendingOsc52Requests &&
+                    tBytes <= nKMaximumPendingOsc52Bytes - m_nPendingOsc52Bytes)
+                {
+                    m_arPendingOsc52.insert(m_arPendingOsc52.begin(), std::move(tEvent));
+                    m_nPendingOsc52Bytes += tBytes;
                 }
                 return;
             }
-            if (approved) {
-                const auto decoded = DecodeBase64(event.encoded_data);
-                if (decoded)
-                    WriteUtf8Clipboard(window, *decoded);
+            if (bApproved)
+            {
+                const auto tDecoded = DecodeBase64(tEvent.encoded_data);
+                if (tDecoded)
+                {
+                    WriteUtf8Clipboard(hWindow, *tDecoded);
+                }
             }
-        } catch (...) {
+        }
+        catch (...)
+        {
             // 单次拒绝/失败不能打断后续终端字节，也不能让异常穿出 Win32 回调。
-            OutputDebugStringW(L"SLink: clipboard confirmation was declined after an error.\n");
+            core::LogWarn(L"SLink: clipboard confirmation was declined after an error.\n");
         }
     }
 
-    void OnTerminalEvent(const terminal::TerminalEvent& event) {
-        if (event.type == terminal::TerminalEventType::WorkingDirectoryReport) {
+    void OnTerminalEvent(const terminal::TerminalEvent &tEvent)
+    {
+        if (tEvent.type == terminal::TerminalEventType::WorkingDirectoryReport)
+        {
             // 仅来自当前远端传输流；SLink 状态文字不能伪造目录。报告只是被动线索，
             // 不触发网络命令，也不能越过 tracker 的提示符身份/输入回显安全边界。
-            if (processing_transport_output && !directory_report_source_tainted &&
-                client_completion_enabled && !State().alternate_screen_active()) {
-                try {
-                    if (command_tracker.ObserveWorkingDirectoryReport(event.reported_host,
-                                                                      event.reported_directory))
+            if (m_bProcessingTransportOutput && !m_bDirectoryReportSourceTainted && m_bClientCompletionEnabled &&
+                !State().alternate_screen_active())
+            {
+                try
+                {
+                    if (m_tCommandTracker.ObserveWorkingDirectoryReport(tEvent.reported_host,
+                                                                        tEvent.reported_directory))
+                    {
                         ClearCompletion();
-                } catch (...) {
-                    command_tracker.InvalidateWorkingDirectory();
-                    command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+                    }
+                }
+                catch (...)
+                {
+                    m_tCommandTracker.InvalidateWorkingDirectory();
+                    m_tCommandTracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
                     ClearCompletion();
-                    OutputDebugStringW(L"SLink: passive directory observation was skipped.\n");
+                    core::LogWarn(L"SLink: passive directory observation was skipped.\n");
                 }
             }
             return;
         }
-        if (event.type != terminal::TerminalEventType::Osc52ClipboardRequest ||
-            event.encoded_data == "?") {
+        if (tEvent.type != terminal::TerminalEventType::Osc52ClipboardRequest || tEvent.encoded_data == "?")
+        {
             return;
         }
-        const auto bytes = event.selection.size() + event.encoded_data.size();
-        if (pending_osc52.size() >= kMaximumPendingOsc52Requests ||
-            bytes > kMaximumPendingOsc52Bytes - pending_osc52_bytes)
+        const auto tBytes = tEvent.selection.size() + tEvent.encoded_data.size();
+        if (m_arPendingOsc52.size() >= nKMaximumPendingOsc52Requests ||
+            tBytes > nKMaximumPendingOsc52Bytes - m_nPendingOsc52Bytes)
+        {
             return;
-        try {
-            pending_osc52.push_back(event);
-            pending_osc52_bytes += bytes;
-        } catch (...) {
-            OutputDebugStringW(L"SLink: clipboard confirmation queue was full.\n");
+        }
+        try
+        {
+            m_arPendingOsc52.push_back(tEvent);
+            m_nPendingOsc52Bytes += tBytes;
+        }
+        catch (...)
+        {
+            core::LogWarn(L"SLink: clipboard confirmation queue was full.\n");
         }
         // 此时通常仍在 ProcessPendingFeeds 内；统一由其收尾安排一次独立 UI 消息。
         ScheduleOsc52Confirmation();
     }
 };
 
-TerminalControl::TerminalControl() : impl_(std::make_unique<Impl>()) {}
-TerminalControl::~TerminalControl() {
-    if (impl_->hwnd && IsWindow(impl_->hwnd)) {
-        DestroyWindow(impl_->hwnd);
+TerminalControl::TerminalControl() : m_pImpl(std::make_unique<Impl>())
+{
+}
+TerminalControl::~TerminalControl()
+{
+    if (m_pImpl->m_hHwnd && IsWindow(m_pImpl->m_hHwnd))
+    {
+        DestroyWindow(m_pImpl->m_hHwnd);
     }
 }
 
-bool TerminalControl::Create(HWND parent, HINSTANCE instance, int control_id) {
-    impl_->instance = instance;
-    if (!Impl::Register(instance)) {
+bool TerminalControl::Create(HWND hParent, HINSTANCE instance, int nControlId)
+{
+    m_pImpl->m_hInstance = instance;
+    if (!Impl::Register(instance))
+    {
         return false;
     }
-    impl_->hwnd =
-        CreateWindowExW(0,
-                        kTerminalControlClass,
-                        L"",
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                        0,
-                        0,
-                        0,
-                        0,
-                        parent,
-                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(control_id)),
-                        instance,
-                        impl_.get());
-    return impl_->hwnd != nullptr;
+    m_pImpl->m_hHwnd = CreateWindowExW(0,
+                                       chKTerminalControlClass,
+                                       L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                       0,
+                                       0,
+                                       0,
+                                       0,
+                                       hParent,
+                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(nControlId)),
+                                       instance,
+                                       m_pImpl.get());
+    return m_pImpl->m_hHwnd != nullptr;
 }
 
-void TerminalControl::SetBounds(int x, int y, int width, int height) {
-    RECT current{};
-    if (GetWindowRect(impl_->hwnd, &current)) {
-        MapWindowPoints(nullptr, GetParent(impl_->hwnd), reinterpret_cast<POINT*>(&current), 2);
-        if (current.left == x && current.top == y && current.right - current.left == width &&
-            current.bottom - current.top == height)
+void TerminalControl::SetBounds(int nX, int nY, int nWidth, int nHeight)
+{
+    RECT tCurrent{};
+    if (GetWindowRect(m_pImpl->m_hHwnd, &tCurrent))
+    {
+        MapWindowPoints(nullptr, GetParent(m_pImpl->m_hHwnd), reinterpret_cast<POINT *>(&tCurrent), 2);
+        if (tCurrent.left == nX && tCurrent.top == nY && tCurrent.right - tCurrent.left == nWidth &&
+            tCurrent.bottom - tCurrent.top == nHeight)
+        {
             return;
+        }
     }
-    MoveWindow(impl_->hwnd, x, y, width, height, !impl_->host_move_depth);
+    MoveWindow(m_pImpl->m_hHwnd, nX, nY, nWidth, nHeight, !m_pImpl->m_nHostMoveDepth);
 }
 
-void TerminalControl::BeginHostMove() noexcept {
-    impl_->BeginHostMove();
+void TerminalControl::BeginHostMove() noexcept
+{
+    m_pImpl->BeginHostMove();
 }
 
-void TerminalControl::EndHostMove(bool restore_focus) noexcept {
-    impl_->EndHostMove(restore_focus);
+void TerminalControl::EndHostMove(bool bRestoreFocus) noexcept
+{
+    m_pImpl->EndHostMove(bRestoreFocus);
 }
 
-bool TerminalControl::host_move_in_progress() const noexcept {
-    return impl_->host_move_depth != 0;
+bool TerminalControl::host_move_in_progress() const noexcept
+{
+    return m_pImpl->m_nHostMoveDepth != 0;
 }
 
-void TerminalControl::Show(bool visible) {
-    const bool already_visible = (GetWindowLongPtrW(impl_->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
-    if (visible) {
-        KillTimer(impl_->hwnd, kHiddenBufferTimerId);
-        impl_->hidden_buffer_deadline = {};
-        if (already_visible)
+void TerminalControl::Show(bool bVisible)
+{
+    const bool bAlreadyVisible = (GetWindowLongPtrW(m_pImpl->m_hHwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (bVisible)
+    {
+        KillTimer(m_pImpl->m_hHwnd, tKHiddenBufferTimerId);
+        m_pImpl->m_tHiddenBufferDeadline = {};
+        if (bAlreadyVisible)
+        {
             return;
+        }
     }
-    if (!visible) {
-        impl_->ClearCompletion();
-        impl_->ReleaseBackBuffer();
+    if (!bVisible)
+    {
+        m_pImpl->ClearCompletion();
+        m_pImpl->ReleaseBackBuffer();
     }
-    ShowWindow(impl_->hwnd, visible ? SW_SHOW : SW_HIDE);
-    if (visible) {
-        InvalidateRect(impl_->hwnd, nullptr, FALSE);
+    ShowWindow(m_pImpl->m_hHwnd, bVisible ? SW_SHOW : SW_HIDE);
+    if (bVisible)
+    {
+        InvalidateRect(m_pImpl->m_hHwnd, nullptr, FALSE);
     }
 }
 
-std::size_t TerminalControl::HideForPageSwitch(std::size_t buffer_budget_bytes) {
-    const bool was_visible = (GetWindowLongPtrW(impl_->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
-    impl_->ClearCompletion();
+std::size_t TerminalControl::HideForPageSwitch(std::size_t nBufferBudgetBytes)
+{
+    const bool bWasVisible = (GetWindowLongPtrW(m_pImpl->m_hHwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    m_pImpl->ClearCompletion();
     // 已隐藏的标签不能因反复切页取得新租期；只保留本次离开的活动画布。
-    const auto width = static_cast<std::size_t>((std::max)(0, impl_->buffer_width));
-    const auto height = static_cast<std::size_t>((std::max)(0, impl_->buffer_height));
-    const bool fits = width && height && width <= buffer_budget_bytes / 4 / height;
-    ShowWindow(impl_->hwnd, SW_HIDE);
-    if (!was_visible || !impl_->buffer_bitmap || !fits) {
-        impl_->ReleaseBackBuffer();
+    const auto tWidth = static_cast<std::size_t>((std::max)(0, m_pImpl->m_nBufferWidth));
+    const auto tHeight = static_cast<std::size_t>((std::max)(0, m_pImpl->m_nBufferHeight));
+    const bool bFits = tWidth && tHeight && tWidth <= nBufferBudgetBytes / 4 / tHeight;
+    ShowWindow(m_pImpl->m_hHwnd, SW_HIDE);
+    if (!bWasVisible || !m_pImpl->m_hBufferBitmap || !bFits)
+    {
+        m_pImpl->ReleaseBackBuffer();
         return 0;
     }
-    impl_->hidden_buffer_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(kHiddenBufferReuseMs);
-    if (!SetTimer(impl_->hwnd, kHiddenBufferTimerId, kHiddenBufferReuseMs, nullptr)) {
-        impl_->ReleaseBackBuffer();
+    m_pImpl->m_tHiddenBufferDeadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(nKHiddenBufferReuseMs);
+    if (!SetTimer(m_pImpl->m_hHwnd, tKHiddenBufferTimerId, nKHiddenBufferReuseMs, nullptr))
+    {
+        m_pImpl->ReleaseBackBuffer();
         return 0;
     }
-    return width * height * 4;
+    return tWidth * tHeight * 4;
 }
 
-void TerminalControl::ApplyTheme() {
-    impl_->ApplyTheme();
+void TerminalControl::ApplyTheme()
+{
+    m_pImpl->ApplyTheme();
 }
-void TerminalControl::SetScrollbackByteLimit(const std::size_t bytes) {
-    const auto previous = impl_->HistorySize();
-    impl_->model.set_scrollback_byte_limit(bytes);
-    if (impl_->HistorySize() != previous) {
-        impl_->view_offset = std::min(impl_->view_offset, impl_->HistorySize());
-        impl_->selection_start.reset();
-        impl_->selection_end.reset();
-        impl_->selection_has_extent = false;
-        if (impl_->hwnd)
-            InvalidateRect(impl_->hwnd, nullptr, FALSE);
+void TerminalControl::SetScrollbackByteLimit(const std::size_t nBytes)
+{
+    const auto tPrevious = m_pImpl->HistorySize();
+    m_pImpl->m_tModel.set_scrollback_byte_limit(nBytes);
+    if (m_pImpl->HistorySize() != tPrevious)
+    {
+        m_pImpl->m_nViewOffset = std::min(m_pImpl->m_nViewOffset, m_pImpl->HistorySize());
+        m_pImpl->m_tSelectionStart.reset();
+        m_pImpl->m_tSelectionEnd.reset();
+        m_pImpl->m_bSelectionHasExtent = false;
+        if (m_pImpl->m_hHwnd)
+        {
+            InvalidateRect(m_pImpl->m_hHwnd, nullptr, FALSE);
+        }
     }
 }
-std::size_t TerminalControl::scrollback_bytes() const noexcept {
-    return impl_->State().scrollback_bytes();
+std::size_t TerminalControl::scrollback_bytes() const noexcept
+{
+    return m_pImpl->State().scrollback_bytes();
 }
-std::size_t TerminalControl::scrollback_byte_limit() const noexcept {
-    return impl_->State().scrollback_byte_limit();
+std::size_t TerminalControl::scrollback_byte_limit() const noexcept
+{
+    return m_pImpl->State().scrollback_byte_limit();
 }
-bool TerminalControl::has_back_buffer() const noexcept {
-    return impl_->buffer_bitmap != nullptr;
-}
-
-TerminalMemoryStatistics TerminalControl::memory_statistics() const {
-    TerminalMemoryStatistics result;
-    for (const auto& line : impl_->model.screen())
-        result.screen_cell_bytes += line.cells.storage_bytes();
-    result.scrollback_bytes = scrollback_bytes();
-    if (impl_->buffer_bitmap)
-        result.back_buffer_bytes = static_cast<std::size_t>(impl_->buffer_width) *
-                                   static_cast<std::size_t>(impl_->buffer_height) * 4;
-    const auto pending = impl_->output.statistics();
-    result.pending_feed_bytes = pending.bytes;
-    result.pending_feed_capacity_bytes = pending.capacity_bytes;
-    return result;
+bool TerminalControl::has_back_buffer() const noexcept
+{
+    return m_pImpl->m_hBufferBitmap != nullptr;
 }
 
-TerminalFeedSchedulingStatistics TerminalControl::feed_scheduling_statistics() {
-    return TerminalFeedScheduler::Current().Statistics();
+TerminalMemoryStatistics TerminalControl::memory_statistics() const
+{
+    TerminalMemoryStatistics tResult;
+    for (const auto &tLine : m_pImpl->m_tModel.screen())
+    {
+        tResult.screen_cell_bytes += tLine.cells.storage_bytes();
+    }
+    tResult.scrollback_bytes = scrollback_bytes();
+    if (m_pImpl->m_hBufferBitmap)
+    {
+        tResult.back_buffer_bytes =
+            static_cast<std::size_t>(m_pImpl->m_nBufferWidth) * static_cast<std::size_t>(m_pImpl->m_nBufferHeight) * 4;
+    }
+    const auto tPending = m_pImpl->m_tOutput.statistics();
+    tResult.pending_feed_bytes = tPending.bytes;
+    tResult.pending_feed_capacity_bytes = tPending.capacity_bytes;
+    return tResult;
 }
 
-void TerminalControl::FeedTransportBytes(const std::string_view bytes) {
-    impl_->QueueFeed(Impl::FeedKind::transport, bytes);
+TerminalFeedSchedulingStatistics TerminalControl::feed_scheduling_statistics()
+{
+    return CTerminalFeedScheduler::Current().Statistics();
 }
 
-void TerminalControl::FeedUtf8(const std::string_view bytes) {
-    impl_->QueueFeed(Impl::FeedKind::utf8, bytes);
+void TerminalControl::FeedTransportBytes(const std::string_view sBytes)
+{
+    m_pImpl->QueueFeed(Impl::FeedKind::transport, sBytes);
 }
 
-TerminalFeedStatistics TerminalControl::pending_feed_statistics() const {
-    const auto statistics = impl_->output.statistics();
-    return {statistics.bytes, statistics.blocks};
+void TerminalControl::FeedUtf8(const std::string_view sBytes)
+{
+    m_pImpl->QueueFeed(Impl::FeedKind::utf8, sBytes);
 }
 
-bool TerminalControl::output_backpressured() const {
-    return impl_->output.backpressured();
+TerminalFeedStatistics TerminalControl::pending_feed_statistics() const
+{
+    const auto tStatistics = m_pImpl->m_tOutput.statistics();
+    return {tStatistics.bytes, tStatistics.blocks};
 }
 
-void TerminalControl::SetOutputResumeCallback(std::function<void()> callback) {
-    impl_->output.SetResumeCallback(std::move(callback));
+bool TerminalControl::output_backpressured() const
+{
+    return m_pImpl->m_tOutput.backpressured();
 }
 
-void TerminalControl::SetTransportEncoding(const terminal::TerminalEncoding encoding) {
-    impl_->QueueEncodingSwitch(encoding);
+void TerminalControl::SetOutputResumeCallback(std::function<void()> tCallback)
+{
+    m_pImpl->m_tOutput.SetResumeCallback(std::move(tCallback));
 }
 
-void TerminalControl::SetTransportEncodingCallback(std::function<void()> callback) {
-    impl_->transport_encoding_callback = std::move(callback);
+void TerminalControl::SetTransportEncoding(const terminal::TerminalEncoding tEncoding)
+{
+    m_pImpl->QueueEncodingSwitch(tEncoding);
 }
 
-terminal::TerminalEncoding TerminalControl::transport_encoding() const noexcept {
-    return impl_->output.encoding();
+void TerminalControl::SetTransportEncodingCallback(std::function<void()> tCallback)
+{
+    m_pImpl->m_tTransportEncodingCallback = std::move(tCallback);
 }
 
-TerminalTransportSnapshot TerminalControl::transport_snapshot() const {
-    const auto snapshot = impl_->output.snapshot();
-    return {snapshot.encoding, snapshot.transport_generation};
+terminal::TerminalEncoding TerminalControl::transport_encoding() const noexcept
+{
+    return m_pImpl->m_tOutput.encoding();
 }
 
-void TerminalControl::SetInputCallback(InputCallback callback) {
+TerminalTransportSnapshot TerminalControl::transport_snapshot() const
+{
+    const auto tSnapshot = m_pImpl->m_tOutput.snapshot();
+    return {tSnapshot.encoding, tSnapshot.transport_generation};
+}
+
+void TerminalControl::SetInputCallback(InputCallback tCallback)
+{
     // 兼容只观察输入的控件/测试调用者；实际会拒绝输入的生产端使用显式回执接口。
-    if (!callback) {
-        impl_->input_callback = {};
+    if (!tCallback)
+    {
+        m_pImpl->m_tInputCallback = {};
         return;
     }
-    impl_->input_callback = [callback = std::move(callback)](TerminalInputEvent event) {
-        callback(event);
+    m_pImpl->m_tInputCallback = [tCallback = std::move(tCallback)](TerminalInputEvent tEvent)
+    {
+        tCallback(tEvent);
         return true;
     };
 }
 
-void TerminalControl::SetInputEnqueueCallback(InputEnqueueCallback callback) {
-    impl_->input_callback = std::move(callback);
+void TerminalControl::SetInputEnqueueCallback(InputEnqueueCallback tCallback)
+{
+    m_pImpl->m_tInputCallback = std::move(tCallback);
 }
 
-void TerminalControl::SetResizeCallback(ResizeCallback callback) {
-    impl_->resize_callback = std::move(callback);
+void TerminalControl::SetResizeCallback(ResizeCallback tCallback)
+{
+    m_pImpl->m_tResizeCallback = std::move(tCallback);
 }
 
-void TerminalControl::SetOsc52PromptCallback(Osc52PromptCallback callback) {
-    impl_->osc52_callback = std::move(callback);
+void TerminalControl::SetOsc52PromptCallback(Osc52PromptCallback tCallback)
+{
+    m_pImpl->m_tOsc52Callback = std::move(tCallback);
 }
 
-void TerminalControl::SetCompletionQueryCallback(std::function<void(std::uint64_t)> callback) {
-    impl_->ClearCompletion();
-    impl_->completion_query = std::move(callback);
-    impl_->ScheduleCompletion();
+void TerminalControl::SetCompletionQueryCallback(std::function<void(std::uint64_t)> nCallback)
+{
+    m_pImpl->ClearCompletion();
+    m_pImpl->m_nCompletionQuery = std::move(nCallback);
+    m_pImpl->ScheduleCompletion();
 }
 
-bool TerminalControl::has_completion_suggestion() const noexcept {
-    return impl_->HasVisibleSuggestion();
+bool TerminalControl::has_completion_suggestion() const noexcept
+{
+    return m_pImpl->HasVisibleSuggestion();
 }
 
-std::uint64_t TerminalControl::completion_revision() const noexcept {
-    return impl_->completion_revision;
+std::uint64_t TerminalControl::completion_revision() const noexcept
+{
+    return m_pImpl->m_nCompletionRevision;
 }
 
-bool TerminalControl::completion_query_allowed() const noexcept {
-    return impl_->CompletionAllowed();
+bool TerminalControl::completion_query_allowed() const noexcept
+{
+    return m_pImpl->CompletionAllowed();
 }
 
-void TerminalControl::RequestCompletionQuery() {
-    impl_->ScheduleCompletion();
+void TerminalControl::RequestCompletionQuery()
+{
+    m_pImpl->ScheduleCompletion();
 }
 
-void TerminalControl::EnableClientCompletion(bool enabled,
-                                             std::function<void(std::string)> submitted) {
-    impl_->ClearCompletion();
-    impl_->command_tracker.Suspend();
-    impl_->client_completion_enabled = enabled;
-    impl_->submitted_command = enabled ? std::move(submitted) : std::function<void(std::string)>{};
-    impl_->submitted_command_context = {};
-    if (!enabled)
-        impl_->command_tracker.InvalidateWorkingDirectory();
-    if (enabled) {
-        const std::weak_ptr<int> lifetime = impl_->window_lifetime;
-        impl_->ProcessPendingFeeds();
+void TerminalControl::EnableClientCompletion(bool bEnabled, std::function<void(std::string)> sSubmitted)
+{
+    m_pImpl->ClearCompletion();
+    m_pImpl->m_tCommandTracker.Suspend();
+    m_pImpl->m_bClientCompletionEnabled = bEnabled;
+    m_pImpl->m_sSubmittedCommand = bEnabled ? std::move(sSubmitted) : std::function<void(std::string)>{};
+    m_pImpl->m_tSubmittedCommandContext = {};
+    if (!bEnabled)
+    {
+        m_pImpl->m_tCommandTracker.InvalidateWorkingDirectory();
+    }
+    if (bEnabled)
+    {
+        const std::weak_ptr<int> lifetime = m_pImpl->m_pWindowLifetime;
+        m_pImpl->ProcessPendingFeeds();
         if (lifetime.expired())
+        {
             return;
-        impl_->model.synchronize_cursor_row();
-        if (!impl_->client_requires_remote_line)
-            try {
-                impl_->command_tracker.Observe(impl_->model.screen(),
-                                               impl_->model.cursor(),
-                                               impl_->State().alternate_screen_active(),
-                                               impl_->State().mouse_mode() !=
-                                                   terminal::MouseMode::None);
-            } catch (...) {
-                impl_->command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+        }
+        m_pImpl->m_tModel.synchronize_cursor_row();
+        if (!m_pImpl->m_bClientRequiresRemoteLine)
+        {
+            try
+            {
+                m_pImpl->m_tCommandTracker.Observe(m_pImpl->m_tModel.screen(),
+                                                   m_pImpl->m_tModel.cursor(),
+                                                   m_pImpl->State().alternate_screen_active(),
+                                                   m_pImpl->State().mouse_mode() != terminal::MouseMode::None);
             }
+            catch (...)
+            {
+                m_pImpl->m_tCommandTracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+            }
+        }
     }
 }
 
 void TerminalControl::EnableClientCompletionWithContext(
-    bool enabled, std::function<void(terminal::SubmittedClientCommand)> submitted) {
-    const std::weak_ptr<int> lifetime = impl_->window_lifetime;
-    EnableClientCompletion(enabled);
-    if (!lifetime.expired() && enabled)
-        impl_->submitted_command_context = std::move(submitted);
+    bool bEnabled, std::function<void(terminal::SubmittedClientCommand)> tSubmitted)
+{
+    const std::weak_ptr<int> lifetime = m_pImpl->m_pWindowLifetime;
+    EnableClientCompletion(bEnabled);
+    if (!lifetime.expired() && bEnabled)
+    {
+        m_pImpl->m_tSubmittedCommandContext = std::move(tSubmitted);
+    }
 }
 
-void TerminalControl::SetCompletionVerifiedHomeDirectory(std::string_view home) {
-    const auto before = impl_->command_tracker.working_directory().revision;
-    if (home.empty())
-        impl_->command_tracker.InvalidateWorkingDirectory();
+void TerminalControl::SetCompletionVerifiedHomeDirectory(std::string_view sHome)
+{
+    const auto tBefore = m_pImpl->m_tCommandTracker.working_directory().revision;
+    if (sHome.empty())
+    {
+        m_pImpl->m_tCommandTracker.InvalidateWorkingDirectory();
+    }
     else
-        impl_->command_tracker.SetVerifiedHomeDirectory(home);
-    if (impl_->command_tracker.working_directory().revision != before) {
-        impl_->ClearCompletion();
-        impl_->ScheduleCompletion();
+    {
+        m_pImpl->m_tCommandTracker.SetVerifiedHomeDirectory(sHome);
+    }
+    if (m_pImpl->m_tCommandTracker.working_directory().revision != tBefore)
+    {
+        m_pImpl->ClearCompletion();
+        m_pImpl->ScheduleCompletion();
     }
 }
 
-terminal::WorkingDirectorySnapshot TerminalControl::completion_working_directory() const {
-    return impl_->command_tracker.working_directory();
+terminal::WorkingDirectorySnapshot TerminalControl::completion_working_directory() const
+{
+    return m_pImpl->m_tCommandTracker.working_directory();
 }
 
-void TerminalControl::ResetClientCompletionSession() {
-    impl_->ClearCompletion();
-    impl_->command_tracker.Reset();
-    impl_->client_requires_remote_line = true;
+void TerminalControl::ResetClientCompletionSession()
+{
+    m_pImpl->ClearCompletion();
+    m_pImpl->m_tCommandTracker.Reset();
+    m_pImpl->m_bClientRequiresRemoteLine = true;
 }
 
-std::optional<TerminalCompletionSnapshot> TerminalControl::CaptureClientCompletion() {
-    const std::weak_ptr<int> lifetime = impl_->window_lifetime;
-    impl_->ProcessPendingFeeds();
+std::optional<TerminalCompletionSnapshot> TerminalControl::CaptureClientCompletion()
+{
+    const std::weak_ptr<int> lifetime = m_pImpl->m_pWindowLifetime;
+    m_pImpl->ProcessPendingFeeds();
     if (lifetime.expired())
-        return std::nullopt;
-    if (!impl_->client_completion_enabled || !impl_->CompletionAllowed())
-        return std::nullopt;
-    auto prefix = impl_->command_tracker.QueryPrefix();
-    if (!prefix || prefix->empty())
-        return std::nullopt;
-    TemporaryTextWiper wipe{*prefix};
-    const auto output = impl_->output.snapshot();
-    if (output.pending) {
-        SecureZeroMemory(prefix->data(), prefix->size() * sizeof(wchar_t));
+    {
         return std::nullopt;
     }
-    TerminalCompletionSnapshot result;
-    result.prefix = *prefix;
-    SecureZeroMemory(prefix->data(), prefix->size() * sizeof(wchar_t));
-    result.input_revision = impl_->completion_revision;
-    result.output_generation = output.output_generation;
-    result.model_generation = impl_->model_generation;
-    result.tracker_revision = impl_->command_tracker.revision();
-    result.transport = {output.encoding, output.transport_generation};
-    result.cursor = impl_->model.cursor();
-    result.directory = impl_->command_tracker.working_directory();
-    result.rows = impl_->RowCount();
-    result.columns = impl_->ColumnCount();
-    return result;
+    if (!m_pImpl->m_bClientCompletionEnabled || !m_pImpl->CompletionAllowed())
+    {
+        return std::nullopt;
+    }
+    auto tPrefix = m_pImpl->m_tCommandTracker.QueryPrefix();
+    if (!tPrefix || tPrefix->empty())
+    {
+        return std::nullopt;
+    }
+    TTemporaryTextWiper tWipe{*tPrefix};
+    const auto tOutput = m_pImpl->m_tOutput.snapshot();
+    if (tOutput.pending)
+    {
+        SecureZeroMemory(tPrefix->data(), tPrefix->size() * sizeof(wchar_t));
+        return std::nullopt;
+    }
+    TerminalCompletionSnapshot tResult;
+    tResult.prefix = *tPrefix;
+    SecureZeroMemory(tPrefix->data(), tPrefix->size() * sizeof(wchar_t));
+    tResult.input_revision = m_pImpl->m_nCompletionRevision;
+    tResult.output_generation = tOutput.output_generation;
+    tResult.model_generation = m_pImpl->m_nModelGeneration;
+    tResult.tracker_revision = m_pImpl->m_tCommandTracker.revision();
+    tResult.transport = {tOutput.encoding, tOutput.transport_generation};
+    tResult.cursor = m_pImpl->m_tModel.cursor();
+    tResult.directory = m_pImpl->m_tCommandTracker.working_directory();
+    tResult.rows = m_pImpl->RowCount();
+    tResult.columns = m_pImpl->ColumnCount();
+    return tResult;
 }
 
-bool TerminalControl::TryAcceptClientCompletion(
-    const TerminalCompletionSnapshot& expected,
-    std::wstring_view suffix,
-    const std::function<bool(std::string_view)>& enqueue) {
-    bool accepted{};
-    const std::weak_ptr<int> lifetime = impl_->window_lifetime;
-    try {
-        const auto current = CaptureClientCompletion();
+bool TerminalControl::TryAcceptClientCompletion(const TerminalCompletionSnapshot &tExpected,
+                                                std::wstring_view sSuffix,
+                                                const std::function<bool(std::string_view)> &sEnqueue)
+{
+    bool bAccepted{};
+    const std::weak_ptr<int> lifetime = m_pImpl->m_pWindowLifetime;
+    try
+    {
+        const auto tCurrent = CaptureClientCompletion();
         if (lifetime.expired())
+        {
             return false;
-        if (!current || !enqueue || !impl_->SuggestionFits(suffix) ||
-            current->prefix != expected.prefix ||
-            current->input_revision != expected.input_revision ||
-            current->output_generation != expected.output_generation ||
-            current->model_generation != expected.model_generation ||
-            current->tracker_revision != expected.tracker_revision ||
-            current->directory != expected.directory ||
-            current->transport.generation != expected.transport.generation ||
-            current->transport.encoding != expected.transport.encoding ||
-            current->cursor.row != expected.cursor.row ||
-            current->cursor.column != expected.cursor.column || current->rows != expected.rows ||
-            current->columns != expected.columns)
-            return false;
-        impl_->input_codec.SetEncoding(current->transport.encoding);
-        auto encoded = impl_->input_codec.EncodeText(suffix);
-        if (!encoded || encoded.value().empty())
-            return false;
-        TemporaryTextWiper wipe{encoded.value()};
-        try {
-            accepted = impl_->output.TryEnqueueInput({expected.transport.encoding,
-                                                      expected.transport.generation,
-                                                      expected.output_generation,
-                                                      false},
-                                                     [&] {
-                                                         return enqueue(encoded.value());
-                                                     });
-        } catch (...) {
-            accepted = false;
         }
-        SecureZeroMemory(encoded.value().data(), encoded.value().size());
-        if (accepted) {
+        if (!tCurrent || !sEnqueue || !m_pImpl->SuggestionFits(sSuffix) || tCurrent->prefix != tExpected.prefix ||
+            tCurrent->input_revision != tExpected.input_revision ||
+            tCurrent->output_generation != tExpected.output_generation ||
+            tCurrent->model_generation != tExpected.model_generation ||
+            tCurrent->tracker_revision != tExpected.tracker_revision || tCurrent->directory != tExpected.directory ||
+            tCurrent->transport.generation != tExpected.transport.generation ||
+            tCurrent->transport.encoding != tExpected.transport.encoding ||
+            tCurrent->cursor.row != tExpected.cursor.row || tCurrent->cursor.column != tExpected.cursor.column ||
+            tCurrent->rows != tExpected.rows || tCurrent->columns != tExpected.columns)
+        {
+            return false;
+        }
+        m_pImpl->m_tInputCodec.SetEncoding(tCurrent->transport.encoding);
+        auto tEncoded = m_pImpl->m_tInputCodec.EncodeText(sSuffix);
+        if (!tEncoded || tEncoded.value().empty())
+        {
+            return false;
+        }
+        TTemporaryTextWiper tWipe{tEncoded.value()};
+        try
+        {
+            bAccepted = m_pImpl->m_tOutput.TryEnqueueInput(
+                {tExpected.transport.encoding, tExpected.transport.generation, tExpected.output_generation, false},
+                [&]
+                {
+                    return sEnqueue(tEncoded.value());
+                });
+        }
+        catch (...)
+        {
+            bAccepted = false;
+        }
+        SecureZeroMemory(tEncoded.value().data(), tEncoded.value().size());
+        if (bAccepted)
+        {
             // 已提交不能再报告失败/补发Right；记账异常只停用当前行并清除敏感暂存。
-            try {
-                impl_->command_tracker.OnInput(terminal::ClientCommandInputKind::Text, suffix);
-            } catch (...) {
-                impl_->command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+            try
+            {
+                m_pImpl->m_tCommandTracker.OnInput(terminal::ClientCommandInputKind::Text, sSuffix);
             }
-            impl_->ClearCompletion();
+            catch (...)
+            {
+                m_pImpl->m_tCommandTracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+            }
+            m_pImpl->ClearCompletion();
         }
-        return accepted;
-    } catch (...) {
+        return bAccepted;
+    }
+    catch (...)
+    {
         if (lifetime.expired())
-            return accepted;
-        impl_->command_tracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
-        impl_->ClearCompletion();
-        return accepted;
+        {
+            return bAccepted;
+        }
+        m_pImpl->m_tCommandTracker.Suspend(terminal::ClientCompletionReason::ResourceFailure);
+        m_pImpl->ClearCompletion();
+        return bAccepted;
     }
 }
 
-bool TerminalControl::SetCompletionSuggestion(std::wstring suffix,
-                                              std::uint64_t expected_revision,
-                                              std::wstring_view expected_prefix,
-                                              CompletionAcceptCallback accept,
-                                              CompletionRejectCallback reject) {
+bool TerminalControl::SetCompletionSuggestion(std::wstring sSuffix,
+                                              std::uint64_t nExpectedRevision,
+                                              std::wstring_view sExpectedPrefix,
+                                              CompletionAcceptCallback tAccept,
+                                              CompletionRejectCallback tReject)
+{
     // 网络输出与查询结果使用不同消息入口；先消费已到达的字节，避免把建议绘制在
     // 旧光标上。输入代次仍必须一致，关闭/切换/继续输入后的旧结果一律丢弃。
-    const std::weak_ptr<int> lifetime = impl_->window_lifetime;
-    impl_->ProcessPendingFeeds();
-    if (lifetime.expired()) {
-        if (!suffix.empty())
-            SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+    const std::weak_ptr<int> lifetime = m_pImpl->m_pWindowLifetime;
+    m_pImpl->ProcessPendingFeeds();
+    if (lifetime.expired())
+    {
+        if (!sSuffix.empty())
+        {
+            SecureZeroMemory(sSuffix.data(), sSuffix.size() * sizeof(wchar_t));
+        }
         return false;
     }
-    if (suffix.empty() || !accept || expected_revision != impl_->completion_revision ||
-        !impl_->CompletionAllowed() || !impl_->SuggestionFits(suffix)) {
-        if (!suffix.empty())
-            SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+    if (sSuffix.empty() || !tAccept || nExpectedRevision != m_pImpl->m_nCompletionRevision ||
+        !m_pImpl->CompletionAllowed() || !m_pImpl->SuggestionFits(sSuffix))
+    {
+        if (!sSuffix.empty())
+        {
+            SecureZeroMemory(sSuffix.data(), sSuffix.size() * sizeof(wchar_t));
+        }
         return false;
     }
-    if (!expected_prefix.empty()) {
+    if (!sExpectedPrefix.empty())
+    {
         // 屏幕是本机命令区的一致性检查；这里不宣称知道远端 Readline 内部状态。
         // 网络回显尚未到齐或后台输出改变了光标所在行时，宁可不显示旧建议。
-        const auto columns = terminal::InlineSuggestionColumns(expected_prefix);
-        const auto cursor = impl_->model.cursor();
-        const auto* line = impl_->LineAt(impl_->ViewStart() + cursor.row);
-        bool matches = columns && *columns <= cursor.column && line;
-        auto column = matches ? cursor.column - *columns : 0;
-        for (const auto ch : expected_prefix) {
-            if (!matches || column >= line->cells.size() || line->cells[column].codepoint != ch) {
-                matches = false;
+        const auto tColumns = terminal::InlineSuggestionColumns(sExpectedPrefix);
+        const auto tCursor = m_pImpl->m_tModel.cursor();
+        const auto *pLine = m_pImpl->LineAt(m_pImpl->ViewStart() + tCursor.row);
+        bool bMatches = tColumns && *tColumns <= tCursor.column && pLine;
+        auto tColumn = bMatches ? tCursor.column - *tColumns : 0;
+        for (const auto tCh : sExpectedPrefix)
+        {
+            if (!bMatches || tColumn >= pLine->cells.size() || pLine->cells[tColumn].codepoint != tCh)
+            {
+                bMatches = false;
                 break;
             }
-            column += *terminal::InlineSuggestionColumns(std::wstring_view(&ch, 1));
+            tColumn += *terminal::InlineSuggestionColumns(std::wstring_view(&tCh, 1));
         }
-        if (!matches) {
-            SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+        if (!bMatches)
+        {
+            SecureZeroMemory(sSuffix.data(), sSuffix.size() * sizeof(wchar_t));
             return false;
         }
     }
-    impl_->input_codec.SetEncoding(transport_encoding());
-    auto encoded = impl_->input_codec.EncodeText(suffix);
-    if (!encoded) {
-        SecureZeroMemory(suffix.data(), suffix.size() * sizeof(wchar_t));
+    m_pImpl->m_tInputCodec.SetEncoding(transport_encoding());
+    auto tEncoded = m_pImpl->m_tInputCodec.EncodeText(sSuffix);
+    if (!tEncoded)
+    {
+        SecureZeroMemory(sSuffix.data(), sSuffix.size() * sizeof(wchar_t));
         return false;
     }
-    SecureZeroMemory(encoded.value().data(), encoded.value().size());
-    impl_->ClearCompletion(false);
-    impl_->completion_sensitive.emplace();
-    impl_->suggestion_revision = expected_revision;
-    impl_->suggestion_cursor = impl_->model.cursor();
-    impl_->completion_suffix = std::move(suffix);
-    impl_->completion_accept = std::move(accept);
-    impl_->completion_reject = std::move(reject);
-    const auto cursor = impl_->suggestion_cursor;
-    RECT row{0,
-             static_cast<LONG>(cursor.row * impl_->cell_height),
-             static_cast<LONG>(impl_->ColumnCount() * impl_->cell_width),
-             static_cast<LONG>((cursor.row + 1) * impl_->cell_height)};
-    InvalidateRect(impl_->hwnd, &row, FALSE);
+    SecureZeroMemory(tEncoded.value().data(), tEncoded.value().size());
+    m_pImpl->ClearCompletion(false);
+    m_pImpl->m_tCompletionSensitive.emplace();
+    m_pImpl->m_nSuggestionRevision = nExpectedRevision;
+    m_pImpl->m_tSuggestionCursor = m_pImpl->m_tModel.cursor();
+    m_pImpl->m_sCompletionSuffix = std::move(sSuffix);
+    m_pImpl->m_tCompletionAccept = std::move(tAccept);
+    m_pImpl->m_tCompletionReject = std::move(tReject);
+    const auto tCursor = m_pImpl->m_tSuggestionCursor;
+    RECT tRow{0,
+              static_cast<LONG>(tCursor.row * m_pImpl->m_nCellHeight),
+              static_cast<LONG>(m_pImpl->ColumnCount() * m_pImpl->m_nCellWidth),
+              static_cast<LONG>((tCursor.row + 1) * m_pImpl->m_nCellHeight)};
+    InvalidateRect(m_pImpl->m_hHwnd, &tRow, FALSE);
     return true;
 }
 
-bool TerminalControl::SetCompletionSuggestions(std::vector<CompletionSuggestion> candidates,
-                                               std::uint64_t expected_revision,
-                                               std::wstring_view expected_prefix) {
-    const std::weak_ptr<int> lifetime = impl_->window_lifetime;
-    impl_->ProcessPendingFeeds();
+bool TerminalControl::SetCompletionSuggestions(std::vector<CompletionSuggestion> arCandidates,
+                                               std::uint64_t nExpectedRevision,
+                                               std::wstring_view sExpectedPrefix)
+{
+    const std::weak_ptr<int> lifetime = m_pImpl->m_pWindowLifetime;
+    m_pImpl->ProcessPendingFeeds();
     if (lifetime.expired())
+    {
         return false;
-    // 迟到批次不得清掉新代次的建议；同代次的新批次则完整替换旧显示（包括空结果）。
-    if (expected_revision != impl_->completion_revision)
-        return false;
-    auto selected_suffix = impl_->completion_suffix;
-    TemporaryTextWiper wipe_selected{selected_suffix};
-    const auto list_open = impl_->completion_list_open;
-    impl_->ClearCompletion(false);
-    std::vector<CompletionSuggestion> valid;
-    valid.reserve((std::min)(candidates.size(), std::size_t{5}));
-    impl_->input_codec.SetEncoding(transport_encoding());
-    for (auto& candidate : candidates) {
-        // 后续校验补位即便挤满前五项，也为用户已选中的候选保留一个位置。
-        if (valid.size() == 5 && candidate.suffix != selected_suffix)
-            continue;
-        if (!candidate.accept || !CanDisplayCompletionSuggestion(candidate.suffix) ||
-            (candidate.expires_at != std::chrono::steady_clock::time_point{} &&
-             std::chrono::steady_clock::now() >= candidate.expires_at))
-            continue;
-        if (std::ranges::any_of(valid, [&](const auto& item) {
-                return item.suffix == candidate.suffix;
-            }))
-            continue;
-        if (valid.size() == 5)
-            valid.back() = std::move(candidate);
-        else
-            valid.push_back(std::move(candidate));
     }
-    if (valid.empty() || !SetCompletionSuggestion(valid.front().suffix,
-                                                  expected_revision,
-                                                  expected_prefix,
-                                                  valid.front().accept,
-                                                  valid.front().reject))
+    // 迟到批次不得清掉新代次的建议；同代次的新批次则完整替换旧显示（包括空结果）。
+    if (nExpectedRevision != m_pImpl->m_nCompletionRevision)
+    {
         return false;
-    impl_->completion_candidates = std::move(valid);
+    }
+    auto tSelectedSuffix = m_pImpl->m_sCompletionSuffix;
+    TTemporaryTextWiper tWipeSelected{tSelectedSuffix};
+    const auto tListOpen = m_pImpl->m_bCompletionListOpen;
+    m_pImpl->ClearCompletion(false);
+    std::vector<CompletionSuggestion> arValid;
+    arValid.reserve((std::min)(arCandidates.size(), std::size_t{5}));
+    m_pImpl->m_tInputCodec.SetEncoding(transport_encoding());
+    for (auto &tCandidate : arCandidates)
+    {
+        // 后续校验补位即便挤满前五项，也为用户已选中的候选保留一个位置。
+        if (arValid.size() == 5 && tCandidate.suffix != tSelectedSuffix)
+        {
+            continue;
+        }
+        if (!tCandidate.accept || !CanDisplayCompletionSuggestion(tCandidate.suffix) ||
+            (tCandidate.expires_at != std::chrono::steady_clock::time_point{} &&
+             std::chrono::steady_clock::now() >= tCandidate.expires_at))
+        {
+            continue;
+        }
+        if (std::ranges::any_of(arValid,
+                                [&](const auto &tItem)
+                                {
+                                    return tItem.suffix == tCandidate.suffix;
+                                }))
+        {
+            continue;
+        }
+        if (arValid.size() == 5)
+        {
+            arValid.back() = std::move(tCandidate);
+        }
+        else
+        {
+            arValid.push_back(std::move(tCandidate));
+        }
+    }
+    if (arValid.empty() ||
+        !SetCompletionSuggestion(
+            arValid.front().suffix, nExpectedRevision, sExpectedPrefix, arValid.front().accept, arValid.front().reject))
+    {
+        return false;
+    }
+    m_pImpl->m_arCompletionCandidates = std::move(arValid);
     // 路径校验完成后补位，不把用户已选中的普通候选跳回第一项。
-    const auto retained = std::ranges::find(
-        impl_->completion_candidates, selected_suffix, &CompletionSuggestion::suffix);
-    impl_->completion_list_open = list_open;
-    if (retained != impl_->completion_candidates.end())
-        impl_->SelectCompletionCandidate(
-            static_cast<std::size_t>(retained - impl_->completion_candidates.begin()));
-    const auto popup = impl_->CompletionPopupBounds();
-    if (popup.bottom > popup.top)
-        InvalidateRect(hwnd(), &popup, FALSE);
-    impl_->ArmCompletionExpiry();
+    const auto tRetained =
+        std::ranges::find(m_pImpl->m_arCompletionCandidates, tSelectedSuffix, &CompletionSuggestion::suffix);
+    m_pImpl->m_bCompletionListOpen = tListOpen;
+    if (tRetained != m_pImpl->m_arCompletionCandidates.end())
+    {
+        m_pImpl->SelectCompletionCandidate(
+            static_cast<std::size_t>(tRetained - m_pImpl->m_arCompletionCandidates.begin()));
+    }
+    const auto tPopup = m_pImpl->CompletionPopupBounds();
+    if (tPopup.bottom > tPopup.top)
+    {
+        InvalidateRect(hwnd(), &tPopup, FALSE);
+    }
+    m_pImpl->ArmCompletionExpiry();
     return true;
 }
 
-bool TerminalControl::CanDisplayCompletionSuggestion(std::wstring_view suffix) const noexcept {
-    try {
-        if (suffix.empty() || !impl_->CompletionAllowed() || !impl_->SuggestionFits(suffix))
+bool TerminalControl::CanDisplayCompletionSuggestion(std::wstring_view sSuffix) const noexcept
+{
+    try
+    {
+        if (sSuffix.empty() || !m_pImpl->CompletionAllowed() || !m_pImpl->SuggestionFits(sSuffix))
+        {
             return false;
-        terminal::TerminalSessionCodec codec;
-        codec.SetEncoding(transport_encoding());
-        auto encoded = codec.EncodeText(suffix);
-        if (!encoded)
+        }
+        terminal::TerminalSessionCodec tCodec;
+        tCodec.SetEncoding(transport_encoding());
+        auto tEncoded = tCodec.EncodeText(sSuffix);
+        if (!tEncoded)
+        {
             return false;
-        TemporaryTextWiper wipe{encoded.value()};
-        return !encoded.value().empty();
-    } catch (...) {
+        }
+        TTemporaryTextWiper tWipe{tEncoded.value()};
+        return !tEncoded.value().empty();
+    }
+    catch (...)
+    {
         return false;
     }
 }
 
-std::size_t TerminalControl::completion_candidate_count() const noexcept {
-    return impl_->completion_candidates.size();
+std::size_t TerminalControl::completion_candidate_count() const noexcept
+{
+    return m_pImpl->m_arCompletionCandidates.size();
 }
 
-bool TerminalControl::completion_candidates_visible() const noexcept {
-    const auto bounds = impl_->CompletionPopupBounds();
-    return impl_->HasVisibleSuggestion() && bounds.bottom > bounds.top;
+bool TerminalControl::completion_candidates_visible() const noexcept
+{
+    const auto tBounds = m_pImpl->CompletionPopupBounds();
+    return m_pImpl->HasVisibleSuggestion() && tBounds.bottom > tBounds.top;
 }
 
-terminal::ClientCompletionReason TerminalControl::client_completion_reason() const noexcept {
-    return impl_->CompletionReason();
+terminal::ClientCompletionReason TerminalControl::client_completion_reason() const noexcept
+{
+    return m_pImpl->CompletionReason();
 }
 
-void TerminalControl::ClearCompletionSuggestion() {
-    impl_->ClearCompletion();
+void TerminalControl::ClearCompletionSuggestion()
+{
+    m_pImpl->ClearCompletion();
 }
 
-void TerminalControl::CopySelection() {
-    impl_->CopySelectionToClipboard();
+void TerminalControl::CopySelection()
+{
+    m_pImpl->CopySelectionToClipboard();
 }
-std::wstring TerminalControl::SelectionText() const {
-    return impl_->SelectedText();
+std::wstring TerminalControl::SelectionText() const
+{
+    return m_pImpl->SelectedText();
 }
-void TerminalControl::PasteClipboard() {
-    impl_->PasteFromClipboard();
+void TerminalControl::PasteClipboard()
+{
+    m_pImpl->PasteFromClipboard();
 }
-bool TerminalControl::FindNext(std::wstring_view query, bool backwards, bool match_case) {
-    return impl_->Find(query, backwards, match_case);
+bool TerminalControl::FindNext(std::wstring_view sQuery, bool bBackwards, bool bMatchCase)
+{
+    return m_pImpl->Find(sQuery, bBackwards, bMatchCase);
 }
-void TerminalControl::ShowFindBar() {
-    impl_->ShowFindBar();
+void TerminalControl::ShowFindBar()
+{
+    m_pImpl->ShowFindBar();
 }
-HWND TerminalControl::hwnd() const noexcept {
-    return impl_->hwnd;
+HWND TerminalControl::hwnd() const noexcept
+{
+    return m_pImpl->m_hHwnd;
 }
-std::size_t TerminalControl::rows() const noexcept {
-    return impl_->RowCount();
+std::size_t TerminalControl::rows() const noexcept
+{
+    return m_pImpl->RowCount();
 }
-std::size_t TerminalControl::columns() const noexcept {
-    return impl_->ColumnCount();
+std::size_t TerminalControl::columns() const noexcept
+{
+    return m_pImpl->ColumnCount();
 }
 
 } // namespace SLink::ui

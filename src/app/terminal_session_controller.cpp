@@ -1,3 +1,4 @@
+#include "core/logging.hpp"
 // SSH 终端会话实现：每个终端窗格建立独立 Reactor、SSH Session 和 Shell Channel，
 // 输入、输出、保活及防抖后的 PTY resize 均在会话线程处理。
 #include "app/terminal_session_controller.hpp"
@@ -34,189 +35,269 @@
 #include <vector>
 #include <ws2tcpip.h>
 
-namespace SLink::app {
-namespace {
+namespace SLink::app
+{
+namespace
+{
 
-constexpr std::size_t kMinimumPtyRows = 2;
-constexpr std::size_t kMinimumPtyColumns = 8;
-constexpr auto kKeepaliveInterval = std::chrono::seconds(60);
-constexpr std::size_t kMaximumQueuedInput = 1U * 1024U * 1024U;
-std::atomic<std::uint64_t> next_completion_pane_id{};
+constexpr std::size_t nKMinimumPtyRows = 2;
+constexpr std::size_t nKMinimumPtyColumns = 8;
+constexpr auto tKKeepaliveInterval = std::chrono::seconds(60);
+constexpr std::size_t nKMaximumQueuedInput = 1U * 1024U * 1024U;
+std::atomic<std::uint64_t> nNextCompletionPaneId{};
 
 // 对实际传给 SSH 的 string 擦除，不依赖另一个已被复制的中间字符串。
-struct SecretTextGuard {
-    std::string& text;
-    ~SecretTextGuard() {
+struct SecretTextGuard
+{
+    std::string &text;
+    ~SecretTextGuard()
+    {
         if (!text.empty())
+        {
             SecureZeroMemory(text.data(), text.size());
+        }
     }
 };
 
-struct HistoryCandidateSuffix {
-    storage::SensitiveDataLease sensitive;
+struct THistoryCandidateSuffix
+{
+    storage::SensitiveDataLease m_tSensitive;
     std::wstring text;
-    explicit HistoryCandidateSuffix(std::wstring_view value) : text(value) {}
-    ~HistoryCandidateSuffix() {
+    explicit THistoryCandidateSuffix(std::wstring_view sValue) : text(sValue)
+    {
+    }
+    ~THistoryCandidateSuffix()
+    {
         if (!text.empty())
+        {
             SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+        }
     }
 };
 
-struct HistorySuggestionReply {
-    storage::SensitiveDataLease sensitive;
-    storage::StorageResult<std::vector<terminal::CommandHistoryItem>> result;
-    explicit HistorySuggestionReply(
-        storage::StorageResult<std::vector<terminal::CommandHistoryItem>> value)
-        : result(std::move(value)) {}
-    ~HistorySuggestionReply() {
-        if (result) {
-            for (auto& item : result.value()) {
-                SecureZeroMemory(item.command.data(), item.command.size());
-                SecureZeroMemory(item.cwd.data(), item.cwd.size());
+struct THistorySuggestionReply
+{
+    storage::SensitiveDataLease m_tSensitive;
+    storage::StorageResult<std::vector<terminal::CommandHistoryItem>> m_arResult;
+    explicit THistorySuggestionReply(storage::StorageResult<std::vector<terminal::CommandHistoryItem>> arValue)
+        : m_arResult(std::move(arValue))
+    {
+    }
+    ~THistorySuggestionReply()
+    {
+        if (m_arResult)
+        {
+            for (auto &tItem : m_arResult.value())
+            {
+                SecureZeroMemory(tItem.command.data(), tItem.command.size());
+                SecureZeroMemory(tItem.cwd.data(), tItem.cwd.size());
             }
         }
     }
 };
 
-struct HistoryResultGuard {
-    storage::StorageResult<std::vector<terminal::CommandHistoryItem>>& result;
-    ~HistoryResultGuard() {
-        if (result)
-            for (auto& item : result.value()) {
-                SecureZeroMemory(item.command.data(), item.command.size());
-                SecureZeroMemory(item.cwd.data(), item.cwd.size());
+struct THistoryResultGuard
+{
+    storage::StorageResult<std::vector<terminal::CommandHistoryItem>> &m_arResult;
+    ~THistoryResultGuard()
+    {
+        if (m_arResult)
+        {
+            for (auto &tItem : m_arResult.value())
+            {
+                SecureZeroMemory(tItem.command.data(), tItem.command.size());
+                SecureZeroMemory(tItem.cwd.data(), tItem.cwd.size());
             }
+        }
     }
 };
 
-struct SecretWideTextGuard {
-    std::wstring& text;
-    ~SecretWideTextGuard() {
+struct TSecretWideTextGuard
+{
+    std::wstring &text;
+    ~TSecretWideTextGuard()
+    {
         if (!text.empty())
+        {
             SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+        }
     }
 };
 
-struct CommandCandidatesGuard {
-    std::vector<std::string>& commands;
-    ~CommandCandidatesGuard() {
-        for (auto& command : commands)
-            if (!command.empty())
-                SecureZeroMemory(command.data(), command.size());
+struct TCommandCandidatesGuard
+{
+    std::vector<std::string> &m_arCommands;
+    ~TCommandCandidatesGuard()
+    {
+        for (auto &tCommand : m_arCommands)
+        {
+            if (!tCommand.empty())
+            {
+                SecureZeroMemory(tCommand.data(), tCommand.size());
+            }
+        }
     }
 };
 
 // 目录候选必须等本轮只读校验通过才能显示；明文跟随请求生命周期擦除。
-struct CompletionCandidateBatch {
-    struct Entry {
-        std::string command;
-        bool from_cache{};
-        std::array<std::optional<std::size_t>, 5> validation_indices{};
-        terminal::CompletionRankingFeedback::Token feedback;
+struct TCompletionCandidateBatch
+{
+    struct TEntry
+    {
+        std::string m_sCommand;
+        bool m_bFromCache{};
+        std::array<std::optional<std::size_t>, 5> m_arValidationIndices{};
+        terminal::CompletionRankingFeedback::Token m_tFeedback;
     };
-    storage::SensitiveDataLease sensitive;
-    std::vector<Entry> entries;
-    std::vector<CompletionValidationTarget> targets;
-    std::uint64_t cache_revision{};
+    storage::SensitiveDataLease m_tSensitive;
+    std::vector<TEntry> m_arEntries;
+    std::vector<CompletionValidationTarget> m_arTargets;
+    std::uint64_t m_nCacheRevision{};
     // 全轮最多32个唯一目标，每次仍只提交5个；无效候选不占后续补足名额。
-    static constexpr std::size_t kMaximumTargets = 32;
-    static constexpr std::size_t kMaximumTargetBytes = 5 * 32768;
-    std::size_t target_bytes{};
-    std::vector<signed char> checked;
-    std::vector<std::chrono::steady_clock::time_point> checked_at;
-    std::chrono::steady_clock::time_point first_checked{}, deadline{};
-    std::vector<std::size_t> NextTargets(bool cache_current = true) {
-        checked.resize(targets.size(), -1);
-        checked_at.resize(targets.size());
-        const auto now = std::chrono::steady_clock::now();
-        for (std::size_t i = 0; i < checked.size(); ++i)
-            if (checked[i] == 1 && checked_at[i] != std::chrono::steady_clock::time_point{} &&
-                now >= checked_at[i] + std::chrono::seconds(2))
-                checked[i] = 0; // 慢批次不能让过期项占据前五名，也不反复验证同一目标。
-        std::vector<std::size_t> next;
-        std::size_t ready{};
-        for (const auto& entry : entries) {
-            if (entry.from_cache && !cache_current)
+    static constexpr std::size_t nKMaximumTargets = 32;
+    static constexpr std::size_t nKMaximumTargetBytes = 5 * 32768;
+    std::size_t m_nTargetBytes{};
+    std::vector<signed char> m_arChecked;
+    std::vector<std::chrono::steady_clock::time_point> m_arCheckedAt;
+    std::chrono::steady_clock::time_point m_tFirstChecked{}, m_tDeadline{};
+    std::vector<std::size_t> NextTargets(bool bCacheCurrent = true)
+    {
+        m_arChecked.resize(m_arTargets.size(), -1);
+        m_arCheckedAt.resize(m_arTargets.size());
+        const auto tNow = std::chrono::steady_clock::now();
+        for (std::size_t nI = 0; nI < m_arChecked.size(); ++nI)
+        {
+            if (m_arChecked[nI] == 1 && m_arCheckedAt[nI] != std::chrono::steady_clock::time_point{} &&
+                tNow >= m_arCheckedAt[nI] + std::chrono::seconds(2))
+            {
+                m_arChecked[nI] = 0; // 慢批次不能让过期项占据前五名，也不反复验证同一目标。
+            }
+        }
+        std::vector<std::size_t> arNext;
+        std::size_t nReady{};
+        for (const auto &tEntry : m_arEntries)
+        {
+            if (tEntry.m_bFromCache && !bCacheCurrent)
+            {
                 continue;
-            if (std::ranges::any_of(entry.validation_indices, [&](auto i) {
-                    return i && checked[*i] == 0;
-                }))
+            }
+            if (std::ranges::any_of(tEntry.m_arValidationIndices,
+                                    [&](auto tI)
+                                    {
+                                        return tI && m_arChecked[*tI] == 0;
+                                    }))
+            {
                 continue;
-            bool complete = true;
-            for (const auto i : entry.validation_indices)
-                if (i && checked[*i] < 0) {
-                    complete = false;
-                    if (std::ranges::find(next, *i) == next.end()) {
-                        next.push_back(*i);
-                        if (next.size() == 5)
-                            return next;
+            }
+            bool bComplete = true;
+            for (const auto tI : tEntry.m_arValidationIndices)
+            {
+                if (tI && m_arChecked[*tI] < 0)
+                {
+                    bComplete = false;
+                    if (std::ranges::find(arNext, *tI) == arNext.end())
+                    {
+                        arNext.push_back(*tI);
+                        if (arNext.size() == 5)
+                        {
+                            return arNext;
+                        }
                     }
                 }
-            if (complete && ++ready == 5)
+            }
+            if (bComplete && ++nReady == 5)
+            {
                 break;
+            }
         }
-        return next;
+        return arNext;
     }
-    std::vector<bool> Validated() const {
-        std::vector<bool> values;
-        values.reserve(checked.size());
-        for (auto value : checked)
-            values.push_back(value == 1);
-        return values;
+    std::vector<bool> Validated() const
+    {
+        std::vector<bool> arValues;
+        arValues.reserve(m_arChecked.size());
+        for (auto tValue : m_arChecked)
+        {
+            arValues.push_back(tValue == 1);
+        }
+        return arValues;
     }
     // 同路径且校验语义相同的候选共用一个本轮结果；配额按唯一目标计算，不跨轮缓存。
     // 配额不足会回滚该候选新增的目标；分配异常由查询入口中止整轮，不继续使用此批次。
-    bool AddTargets(std::span<const terminal::CompletionPathCandidate> paths,
-                    std::array<std::optional<std::size_t>, 5>& indices) {
-        indices = {};
-        if (paths.size() > indices.size())
+    bool AddTargets(std::span<const terminal::CompletionPathCandidate> arPaths,
+                    std::array<std::optional<std::size_t>, 5> &arIndices)
+    {
+        arIndices = {};
+        if (arPaths.size() > arIndices.size())
+        {
             return false;
-        if (targets.empty())
-            targets.reserve(kMaximumTargets); // 仅路径查询分配；避免扩容搬移路径明文。
-        const auto previous_size = targets.size();
-        for (std::size_t index = 0; index < paths.size(); ++index) {
-            const auto& path = paths[index];
-            const bool directory = path.kind == terminal::CompletionPathKind::Directory ||
-                                   (path.kind == terminal::CompletionPathKind::FileArgument &&
-                                    path.path.ends_with('/'));
-            CompletionValidationTarget target{
-                path.path,
-                directory ? transfer::FileKind::Directory : transfer::FileKind::Regular,
-                path.kind == terminal::CompletionPathKind::FileArgument,
-                path.requirement};
-            const auto found = std::find(targets.begin(), targets.end(), target);
-            if (found != targets.end()) {
-                indices[index] = static_cast<std::size_t>(found - targets.begin());
-            } else if (targets.size() < kMaximumTargets &&
-                       target.path.size() <= kMaximumTargetBytes - target_bytes) {
-                indices[index] = targets.size();
-                targets.push_back(std::move(target));
-                target_bytes += targets.back().path.size();
-            } else {
-                while (targets.size() > previous_size) {
-                    auto& text = targets.back().path;
-                    target_bytes -= text.size();
-                    if (!text.empty())
-                        SecureZeroMemory(text.data(), text.size());
-                    targets.pop_back();
+        }
+        if (m_arTargets.empty())
+        {
+            m_arTargets.reserve(nKMaximumTargets); // 仅路径查询分配；避免扩容搬移路径明文。
+        }
+        const auto tPreviousSize = m_arTargets.size();
+        for (std::size_t nIndex = 0; nIndex < arPaths.size(); ++nIndex)
+        {
+            const auto &tPath = arPaths[nIndex];
+            const bool bDirectory =
+                tPath.kind == terminal::CompletionPathKind::Directory ||
+                (tPath.kind == terminal::CompletionPathKind::FileArgument && tPath.path.ends_with('/'));
+            CompletionValidationTarget tTarget{tPath.path,
+                                               bDirectory ? transfer::FileKind::Directory : transfer::FileKind::Regular,
+                                               tPath.kind == terminal::CompletionPathKind::FileArgument,
+                                               tPath.requirement};
+            const auto tFound = std::find(m_arTargets.begin(), m_arTargets.end(), tTarget);
+            if (tFound != m_arTargets.end())
+            {
+                arIndices[nIndex] = static_cast<std::size_t>(tFound - m_arTargets.begin());
+            }
+            else if (m_arTargets.size() < nKMaximumTargets &&
+                     tTarget.path.size() <= nKMaximumTargetBytes - m_nTargetBytes)
+            {
+                arIndices[nIndex] = m_arTargets.size();
+                m_arTargets.push_back(std::move(tTarget));
+                m_nTargetBytes += m_arTargets.back().path.size();
+            }
+            else
+            {
+                while (m_arTargets.size() > tPreviousSize)
+                {
+                    auto &tText = m_arTargets.back().path;
+                    m_nTargetBytes -= tText.size();
+                    if (!tText.empty())
+                    {
+                        SecureZeroMemory(tText.data(), tText.size());
+                    }
+                    m_arTargets.pop_back();
                 }
-                indices = {};
+                arIndices = {};
                 return false;
             }
         }
         return true;
     }
-    ~CompletionCandidateBatch() {
-        for (auto& entry : entries)
-            if (!entry.command.empty())
-                SecureZeroMemory(entry.command.data(), entry.command.size());
-        for (auto& target : targets)
-            if (!target.path.empty())
-                SecureZeroMemory(target.path.data(), target.path.size());
+    ~TCompletionCandidateBatch()
+    {
+        for (auto &tEntry : m_arEntries)
+        {
+            if (!tEntry.m_sCommand.empty())
+            {
+                SecureZeroMemory(tEntry.m_sCommand.data(), tEntry.m_sCommand.size());
+            }
+        }
+        for (auto &tTarget : m_arTargets)
+        {
+            if (!tTarget.path.empty())
+            {
+                SecureZeroMemory(tTarget.path.data(), tTarget.path.size());
+            }
+        }
     }
 };
 
-enum class PaneConnectionState {
+enum class PaneConnectionState
+{
     Connecting,
     Connected,
     DisconnectedReconnectable,
@@ -225,1730 +306,2014 @@ enum class PaneConnectionState {
     Closing,
 };
 
-std::wstring Utf8ToWide(std::string_view input) {
-    if (input.empty()) {
+std::wstring Utf8ToWide(std::string_view sInput)
+{
+    if (sInput.empty())
+    {
         return {};
     }
-    const int length = MultiByteToWideChar(
-        CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), nullptr, 0);
-    if (length <= 0) {
-        return std::wstring(input.begin(), input.end());
+    const int length =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, sInput.data(), static_cast<int>(sInput.size()), nullptr, 0);
+    if (length <= 0)
+    {
+        return std::wstring(sInput.begin(), sInput.end());
     }
-    std::wstring result(static_cast<std::size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8,
-                        MB_ERR_INVALID_CHARS,
-                        input.data(),
-                        static_cast<int>(input.size()),
-                        result.data(),
-                        length);
-    return result;
+    std::wstring sResult(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, sInput.data(), static_cast<int>(sInput.size()), sResult.data(), length);
+    return sResult;
 }
 
-std::string WideToUtf8(std::wstring_view input) {
-    if (input.empty()) {
+std::string WideToUtf8(std::wstring_view sInput)
+{
+    if (sInput.empty())
+    {
         return {};
     }
-    const int length = WideCharToMultiByte(CP_UTF8,
-                                           WC_ERR_INVALID_CHARS,
-                                           input.data(),
-                                           static_cast<int>(input.size()),
-                                           nullptr,
-                                           0,
-                                           nullptr,
-                                           nullptr);
-    if (length <= 0) {
+    const int length = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, sInput.data(), static_cast<int>(sInput.size()), nullptr, 0, nullptr, nullptr);
+    if (length <= 0)
+    {
         return "Unknown error";
     }
-    std::string result(static_cast<std::size_t>(length), '\0');
+    std::string sResult(static_cast<std::size_t>(length), '\0');
     WideCharToMultiByte(CP_UTF8,
                         WC_ERR_INVALID_CHARS,
-                        input.data(),
-                        static_cast<int>(input.size()),
-                        result.data(),
+                        sInput.data(),
+                        static_cast<int>(sInput.size()),
+                        sResult.data(),
                         length,
                         nullptr,
                         nullptr);
-    return result;
+    return sResult;
 }
 
-void FeedStatus(ui::TerminalControl* terminal, std::wstring_view text, bool error = false) {
-    if (!terminal) {
+void FeedStatus(ui::TerminalControl *pTerminal, std::wstring_view sText, bool bError = false)
+{
+    if (!pTerminal)
+    {
         return;
     }
-    std::string line = error ? "\r\n\x1b[31m" : "\r\n\x1b[36m";
-    line += WideToUtf8(text);
-    line += "\x1b[0m\r\n";
-    terminal->FeedUtf8(line);
+    std::string sLine = bError ? "\r\n\x1b[31m" : "\r\n\x1b[36m";
+    sLine += WideToUtf8(sText);
+    sLine += "\x1b[0m\r\n";
+    pTerminal->FeedUtf8(sLine);
 }
 
-struct HostKeyDecision {
+struct THostKeyDecision
+{
     std::mutex mutex;
     std::condition_variable changed;
-    bool ready{};
-    bool approved{};
+    bool m_bReady{};
+    bool m_bApproved{};
 };
 
-struct PaneSession {
-    PaneSession(ui::TerminalControl* value, storage::ServerProfile server_profile)
-        : terminal(value), profile(std::move(server_profile)) {}
-
-    ui::TerminalControl* terminal{};
-    storage::ServerProfile profile;
-    std::atomic<PaneConnectionState> state{PaneConnectionState::Connecting};
-    std::atomic_bool close_requested{};
-    std::uint64_t generation{};
-    // 数组下标、窗口地址和连接代次都可能重用；每个标签另有不可复用的弱生命周期。
-    std::shared_ptr<int> lifetime{std::make_shared<int>(0)};
-    terminal::HistoryContext history_context;
-    bool history_revoked{};
-    bool history_query_pending{};
-    bool has_path_suggestions{};
-    std::shared_ptr<std::atomic_bool> history_query_cancel;
-    std::weak_ptr<int> history_query_lifetime;
-    std::uint64_t history_query_serial{};
-    const std::uint64_t completion_pane_id{
-        next_completion_pane_id.fetch_add(1, std::memory_order_relaxed) + 1};
-    std::uint64_t validation_generation{};
-    std::string completion_home;
-    std::weak_ptr<int> home_query_lifetime;
-    std::shared_ptr<ui::TerminalCompletionSnapshot> history_query_snapshot;
-    std::mutex command_mutex;
-    std::shared_ptr<terminal::TerminalInputQueue> input{
-        std::make_shared<terminal::TerminalInputQueue>(kMaximumQueuedInput)};
-    std::optional<std::pair<std::uint32_t, std::uint32_t>> resize;
-    std::unique_ptr<ssh::NetworkReactor> reactor;
-    ssh::ReactorTaskHandle task;
-
-    void CancelHistoryQuery() noexcept {
-        if (history_query_cancel)
-            history_query_cancel->store(true, std::memory_order_release);
-        history_query_cancel.reset();
-        history_query_pending = false;
-        history_query_snapshot.reset();
+struct PaneSession
+{
+    PaneSession(ui::TerminalControl *pValue, storage::ServerProfile tServerProfile)
+        : m_pTerminal(pValue), m_tProfile(std::move(tServerProfile))
+    {
     }
-    ~PaneSession() {
+
+    ui::TerminalControl *m_pTerminal{};
+    storage::ServerProfile m_tProfile;
+    std::atomic<PaneConnectionState> m_tState{PaneConnectionState::Connecting};
+    std::atomic_bool m_bCloseRequested{};
+    std::uint64_t m_nGeneration{};
+    // 数组下标、窗口地址和连接代次都可能重用；每个标签另有不可复用的弱生命周期。
+    std::shared_ptr<int> m_pLifetime{std::make_shared<int>(0)};
+    terminal::HistoryContext m_tHistoryContext;
+    bool m_bHistoryRevoked{};
+    bool m_bHistoryQueryPending{};
+    bool m_bHasPathSuggestions{};
+    std::shared_ptr<std::atomic_bool> m_pHistoryQueryCancel;
+    std::weak_ptr<int> m_pHistoryQueryLifetime;
+    std::uint64_t m_nHistoryQuerySerial{};
+    const std::uint64_t m_nCompletionPaneId{nNextCompletionPaneId.fetch_add(1, std::memory_order_relaxed) + 1};
+    std::uint64_t m_nValidationGeneration{};
+    std::string m_sCompletionHome;
+    std::weak_ptr<int> m_pHomeQueryLifetime;
+    std::shared_ptr<ui::TerminalCompletionSnapshot> m_pHistoryQuerySnapshot;
+    std::mutex m_tCommandMutex;
+    std::shared_ptr<terminal::TerminalInputQueue> m_pInput{
+        std::make_shared<terminal::TerminalInputQueue>(nKMaximumQueuedInput)};
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> m_nResize;
+    std::unique_ptr<ssh::NetworkReactor> m_pReactor;
+    ssh::ReactorTaskHandle m_tTask;
+
+    void CancelHistoryQuery() noexcept
+    {
+        if (m_pHistoryQueryCancel)
+        {
+            m_pHistoryQueryCancel->store(true, std::memory_order_release);
+        }
+        m_pHistoryQueryCancel.reset();
+        m_bHistoryQueryPending = false;
+        m_pHistoryQuerySnapshot.reset();
+    }
+    ~PaneSession()
+    {
         CancelHistoryQuery();
     }
 };
 
-bool IsNonRetryable(const Status& status) {
-    return status.code() == ErrorCode::authentication_failed ||
-           status.code() == ErrorCode::host_key_rejected ||
-           status.code() == ErrorCode::invalid_argument || status.code() == ErrorCode::not_found;
+bool IsNonRetryable(const Status &tStatus)
+{
+    return tStatus.code() == ErrorCode::authentication_failed || tStatus.code() == ErrorCode::host_key_rejected ||
+           tStatus.code() == ErrorCode::invalid_argument || tStatus.code() == ErrorCode::not_found;
 }
 
-Status CancelledStatus() {
+Status CancelledStatus()
+{
     return {ErrorCode::cancelled, L"SSH terminal connection was cancelled."};
 }
 
 using HistoryReadyCallback = std::function<void(terminal::HistoryContext)>;
 
-Result<std::shared_ptr<ssh::SshSession>>
-ConnectSession(const ssh::SessionConfig& config,
-               ssh::NetworkReactor& reactor,
-               const ssh::CancellationToken& cancellation) {
+Result<std::shared_ptr<ssh::SshSession>> ConnectSession(const ssh::SessionConfig &tConfig,
+                                                        ssh::NetworkReactor &tReactor,
+                                                        const ssh::CancellationToken &tCancellation)
+{
     // 在持有 SOCKET 前完成可分配的配置复制，接管时只做 noexcept 移动。
-    auto adopted_config = config;
+    auto tAdoptedConfig = tConfig;
     // DNS 可能返回 IPv4/IPv6 多个候选；在统一截止时间内依次尝试非阻塞 connect，
     // 每次等待同时监听 Reactor 唤醒事件，使关闭窗格可以立即终止连接尝试。
-    const auto deadline = std::chrono::steady_clock::now() + config.connect_timeout;
-    auto addresses = ssh::ResolveSocketAddresses(config.host, config.port, deadline, [&] {
-        return cancellation.is_cancelled();
-    });
-    if (!addresses)
-        return addresses.status();
-    for (const auto& address : addresses.value()) {
-        if (cancellation.is_cancelled()) {
+    const auto tDeadline = std::chrono::steady_clock::now() + tConfig.connect_timeout;
+    auto tAddresses = ssh::ResolveSocketAddresses(tConfig.host,
+                                                  tConfig.port,
+                                                  tDeadline,
+                                                  [&]
+                                                  {
+                                                      return tCancellation.is_cancelled();
+                                                  });
+    if (!tAddresses)
+    {
+        return tAddresses.status();
+    }
+    for (const auto &tAddress : tAddresses.value())
+    {
+        if (tCancellation.is_cancelled())
+        {
             return CancelledStatus();
         }
-        if (std::chrono::steady_clock::now() >= deadline)
+        if (std::chrono::steady_clock::now() >= tDeadline)
+        {
             break;
-        const SOCKET candidate = socket(address.family, address.socket_type, address.protocol);
-        if (candidate == INVALID_SOCKET) {
+        }
+        const SOCKET hCandidate = socket(tAddress.family, tAddress.socket_type, tAddress.protocol);
+        if (hCandidate == INVALID_SOCKET)
+        {
             continue;
         }
-        u_long nonblocking = 1;
-        if (ioctlsocket(candidate, FIONBIO, &nonblocking) != 0) {
-            closesocket(candidate);
+        u_long tNonblocking = 1;
+        if (ioctlsocket(hCandidate, FIONBIO, &tNonblocking) != 0)
+        {
+            closesocket(hCandidate);
             continue;
         }
-        const int connected =
-            ::connect(candidate, address.native_address(), address.address_length);
-        bool ready = connected == 0;
-        if (!ready && WSAGetLastError() == WSAEWOULDBLOCK) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now());
-            if (remaining > std::chrono::milliseconds::zero()) {
-                ready = reactor.wait_socket(static_cast<std::uintptr_t>(candidate),
-                                            ssh::WaitDirection::write,
-                                            remaining,
-                                            cancellation);
+        const int nConnected = ::connect(hCandidate, tAddress.native_address(), tAddress.address_length);
+        bool bReady = nConnected == 0;
+        if (!bReady && WSAGetLastError() == WSAEWOULDBLOCK)
+        {
+            const auto tRemaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(tDeadline - std::chrono::steady_clock::now());
+            if (tRemaining > std::chrono::milliseconds::zero())
+            {
+                bReady = tReactor.wait_socket(
+                    static_cast<std::uintptr_t>(hCandidate), ssh::WaitDirection::write, tRemaining, tCancellation);
             }
         }
-        if (ready) {
-            int socket_error = 0;
-            int length = sizeof(socket_error);
-            if (getsockopt(candidate,
-                           SOL_SOCKET,
-                           SO_ERROR,
-                           reinterpret_cast<char*>(&socket_error),
-                           &length) == 0 &&
-                socket_error == 0) {
+        if (bReady)
+        {
+            int nSocketError = 0;
+            int length = sizeof(nSocketError);
+            if (getsockopt(hCandidate, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&nSocketError), &length) == 0 &&
+                nSocketError == 0)
+            {
                 return ssh::SshSession::adopt_connected_socket(
-                    static_cast<std::uintptr_t>(candidate), true, std::move(adopted_config));
+                    static_cast<std::uintptr_t>(hCandidate), true, std::move(tAdoptedConfig));
             }
         }
-        closesocket(candidate);
-        if (std::chrono::steady_clock::now() >= deadline) {
+        closesocket(hCandidate);
+        if (std::chrono::steady_clock::now() >= tDeadline)
+        {
             break;
         }
     }
-    return cancellation.is_cancelled()
-               ? Result<std::shared_ptr<ssh::SshSession>>(CancelledStatus())
-               : Result<std::shared_ptr<ssh::SshSession>>(
-                     Status{ErrorCode::network_error, L"在连接超时前无法连接 SSH 服务器。"});
+    return tCancellation.is_cancelled() ? Result<std::shared_ptr<ssh::SshSession>>(CancelledStatus())
+                                        : Result<std::shared_ptr<ssh::SshSession>>(
+                                              Status{ErrorCode::network_error, L"在连接超时前无法连接 SSH 服务器。"});
 }
 
 Status RunTerminalSession(
-    PaneSession& pane,
-    ssh::NetworkReactor& reactor,
-    const ssh::CancellationToken& cancellation,
-    const storage::ServerProfile& profile,
-    const std::filesystem::path& known_hosts,
-    const std::shared_ptr<ssh::IUiDispatcher>& ui_dispatcher,
-    const std::function<bool(const storage::ServerProfile&, const ssh::HostKeyInfo&)>&
-        host_key_approval,
-    TerminalAuthentication authentication,
-    HWND owner,
-    bool reconnecting,
-    std::function<void(ui::ViewPhase)> notify_state,
-    HistoryReadyCallback history_ready,
-    std::function<Result<std::shared_ptr<ssh::SshSession>>()> connect_override = {},
-    std::function<HWND()> current_owner = {}) {
+    PaneSession &tPane,
+    ssh::NetworkReactor &tReactor,
+    const ssh::CancellationToken &tCancellation,
+    const storage::ServerProfile &tProfile,
+    const std::filesystem::path &sKnownHosts,
+    const std::shared_ptr<ssh::IUiDispatcher> &pUiDispatcher,
+    const std::function<bool(const storage::ServerProfile &, const ssh::HostKeyInfo &)> &bHostKeyApproval,
+    TerminalAuthentication tAuthentication,
+    HWND hOwner,
+    bool bReconnecting,
+    std::function<void(ui::ViewPhase)> tNotifyState,
+    HistoryReadyCallback tHistoryReady,
+    std::function<Result<std::shared_ptr<ssh::SshSession>>()> pConnectOverride = {},
+    std::function<HWND()> hCurrentOwner = {})
+{
     // 阶段 1：建立 TCP 并推进非阻塞 SSH 握手。会话一经创建即绑定当前任务的取消等待器，
     // 后续所有 libssh2 EAGAIN 都由同一 Reactor 统一等待。
-    FeedStatus(pane.terminal,
-               (reconnecting ? L"正在重新连接 " : L"正在连接 ") + Utf8ToWide(profile.host) +
-                   L" ...");
+    FeedStatus(tPane.m_pTerminal,
+               (bReconnecting ? L"正在重新连接 " : L"正在连接 ") + Utf8ToWide(tProfile.host) + L" ...");
 
-    ssh::SessionConfig config;
-    config.host = profile.host;
-    config.port = profile.port;
+    ssh::SessionConfig tConfig;
+    tConfig.host = tProfile.host;
+    tConfig.port = tProfile.port;
     // 私有测试接缝只替换TCP创建；生产始终走真实连接，后续鉴权/普通Shell/泵一致。
-    auto connected =
-        connect_override ? connect_override() : ConnectSession(config, reactor, cancellation);
-    if (!connected) {
-        FeedStatus(pane.terminal, connected.status().message(), true);
-        return connected.status();
+    auto tConnected = pConnectOverride ? pConnectOverride() : ConnectSession(tConfig, tReactor, tCancellation);
+    if (!tConnected)
+    {
+        FeedStatus(tPane.m_pTerminal, tConnected.status().message(), true);
+        return tConnected.status();
     }
-    auto session = std::move(connected).value();
-    if (auto status = reactor.bind_session_waiter(session, cancellation); !status) {
-        FeedStatus(pane.terminal, status.message(), true);
-        (void)session->disconnect();
-        session.reset();
-        return status;
+    auto tSession = std::move(tConnected).value();
+    if (auto tStatus = tReactor.bind_session_waiter(tSession, tCancellation); !tStatus)
+    {
+        FeedStatus(tPane.m_pTerminal, tStatus.message(), true);
+        (void)tSession->disconnect();
+        tSession.reset();
+        return tStatus;
     }
 
     // 非阻塞 libssh2 不会替调用方累计 banner/KEX 总超时。每次就绪或收到部分数据
     // 都沿用同一截止时间，防止只接通 TCP 的服务永久占用终端与网络线程。
-    const auto handshake_deadline = std::chrono::steady_clock::now() + session->config().io_timeout;
-    while (!session->handshake_complete()) {
-        if (cancellation.is_cancelled()) {
-            (void)session->abandon();
-            session.reset();
+    const auto tHandshakeDeadline = std::chrono::steady_clock::now() + tSession->config().io_timeout;
+    while (!tSession->handshake_complete())
+    {
+        if (tCancellation.is_cancelled())
+        {
+            (void)tSession->abandon();
+            tSession.reset();
             return CancelledStatus();
         }
-        if (std::chrono::steady_clock::now() >= handshake_deadline) {
-            const Status timeout{ErrorCode::network_error,
-                                 L"SSH 握手超时，未能在截止时间内完成连接。"};
-            FeedStatus(pane.terminal, timeout.message(), true);
+        if (std::chrono::steady_clock::now() >= tHandshakeDeadline)
+        {
+            const Status tTimeout{ErrorCode::network_error, L"SSH 握手超时，未能在截止时间内完成连接。"};
+            FeedStatus(tPane.m_pTerminal, tTimeout.message(), true);
             // 截止后直接关闭传输，不再为尚未完成握手的连接等待一次协议disconnect。
-            (void)session->abandon();
-            session.reset();
-            return timeout;
+            (void)tSession->abandon();
+            tSession.reset();
+            return tTimeout;
         }
-        auto progress = session->advance_handshake();
-        if (!progress) {
-            FeedStatus(pane.terminal, progress.status().message(), true);
-            (void)session->abandon();
-            session.reset();
-            return progress.status();
+        auto tProgress = tSession->advance_handshake();
+        if (!tProgress)
+        {
+            FeedStatus(tPane.m_pTerminal, tProgress.status().message(), true);
+            (void)tSession->abandon();
+            tSession.reset();
+            return tProgress.status();
         }
-        if (progress.value().state == ssh::AsyncState::would_block) {
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-                handshake_deadline - std::chrono::steady_clock::now());
-            if (remaining <= std::chrono::milliseconds::zero())
+        if (tProgress.value().state == ssh::AsyncState::would_block)
+        {
+            const auto tRemaining =
+                std::chrono::ceil<std::chrono::milliseconds>(tHandshakeDeadline - std::chrono::steady_clock::now());
+            if (tRemaining <= std::chrono::milliseconds::zero())
+            {
                 continue;
-            (void)reactor.wait_socket(session->native_socket(),
-                                      progress.value().wait_for,
-                                      (std::min)(std::chrono::milliseconds(100), remaining),
-                                      cancellation);
+            }
+            (void)tReactor.wait_socket(tSession->native_socket(),
+                                       tProgress.value().wait_for,
+                                       (std::min)(std::chrono::milliseconds(100), tRemaining),
+                                       tCancellation);
         }
     }
 
     // 阶段 2：在发送凭据前校验主机密钥。密钥变化立即阻断；首次连接把指纹投递给
     // UI 确认，Reactor 只等待决策对象，不直接创建窗口。
-    auto inspected = session->inspect_known_host(known_hosts);
-    if (!inspected) {
-        FeedStatus(pane.terminal, inspected.status().message(), true);
-        (void)session->disconnect();
-        session.reset();
-        return inspected.status();
+    auto tInspected = tSession->inspect_known_host(sKnownHosts);
+    if (!tInspected)
+    {
+        FeedStatus(tPane.m_pTerminal, tInspected.status().message(), true);
+        (void)tSession->disconnect();
+        tSession.reset();
+        return tInspected.status();
     }
-    if (inspected.value().state == ssh::HostKeyState::mismatch) {
-        const Status changed{ErrorCode::host_key_rejected,
-                             L"主机密钥已经变化，连接已阻止。\r\n服务器当前报告的 "
-                             L"SHA-256 指纹：" +
-                                 Utf8ToWide(inspected.value().sha256_fingerprint) +
-                                 L"\r\n请通过可信渠道人工核对 data\\known_hosts。"};
-        FeedStatus(pane.terminal, changed.message(), true);
-        (void)session->disconnect();
-        session.reset();
-        return changed;
+    if (tInspected.value().state == ssh::HostKeyState::mismatch)
+    {
+        const Status tChanged{ErrorCode::host_key_rejected,
+                              L"主机密钥已经变化，连接已阻止。\r\n服务器当前报告的 "
+                              L"SHA-256 指纹：" +
+                                  Utf8ToWide(tInspected.value().sha256_fingerprint) +
+                                  L"\r\n请通过可信渠道人工核对 data\\known_hosts。"};
+        FeedStatus(tPane.m_pTerminal, tChanged.message(), true);
+        (void)tSession->disconnect();
+        tSession.reset();
+        return tChanged;
     }
-    if (inspected.value().state == ssh::HostKeyState::not_found) {
-        auto decision = std::make_shared<HostKeyDecision>();
-        ui_dispatcher->post([decision,
-                             profile,
-                             host_key = inspected.value(),
-                             host_key_approval,
-                             owner,
-                             current_owner] {
-            bool approved = false;
-            try {
-                // 连接期间标签可能已迁移；只在实际显示确认时于UI线程解析当前宿主。
-                const HWND target = current_owner ? current_owner() : owner;
-                if (IsWindow(target) && host_key_approval)
-                    approved = host_key_approval(profile, host_key);
-            } catch (...) {} // 失败也必须完成决策屏障，不能让网络任务永久等待。
+    if (tInspected.value().state == ssh::HostKeyState::not_found)
+    {
+        auto tDecision = std::make_shared<THostKeyDecision>();
+        pUiDispatcher->post(
+            [tDecision, tProfile, tHostKey = tInspected.value(), bHostKeyApproval, hOwner, hCurrentOwner]
             {
-                std::scoped_lock lock(decision->mutex);
-                decision->approved = approved;
-                decision->ready = true;
-            }
-            decision->changed.notify_all();
-        });
+                bool bApproved = false;
+                try
+                {
+                    // 连接期间标签可能已迁移；只在实际显示确认时于UI线程解析当前宿主。
+                    const HWND hTarget = hCurrentOwner ? hCurrentOwner() : hOwner;
+                    if (IsWindow(hTarget) && bHostKeyApproval)
+                    {
+                        bApproved = bHostKeyApproval(tProfile, tHostKey);
+                    }
+                }
+                catch (...)
+                {
+                } // 失败也必须完成决策屏障，不能让网络任务永久等待。
+                {
+                    std::scoped_lock tLock(tDecision->mutex);
+                    tDecision->m_bApproved = bApproved;
+                    tDecision->m_bReady = true;
+                }
+                tDecision->changed.notify_all();
+            });
 
-        std::unique_lock lock(decision->mutex);
-        while (!decision->ready && !cancellation.is_cancelled()) {
-            decision->changed.wait_for(lock, std::chrono::milliseconds(100));
+        std::unique_lock tLock(tDecision->mutex);
+        while (!tDecision->m_bReady && !tCancellation.is_cancelled())
+        {
+            tDecision->changed.wait_for(tLock, std::chrono::milliseconds(100));
         }
-        const bool approved = decision->ready && decision->approved;
-        lock.unlock();
-        if (!approved || cancellation.is_cancelled()) {
-            const Status rejected{ErrorCode::host_key_rejected,
-                                  L"首次连接的主机密钥未获确认，连接已取消。"};
-            FeedStatus(pane.terminal, rejected.message(), true);
-            (void)session->disconnect();
-            session.reset();
-            return rejected;
+        const bool bApproved = tDecision->m_bReady && tDecision->m_bApproved;
+        tLock.unlock();
+        if (!bApproved || tCancellation.is_cancelled())
+        {
+            const Status tRejected{ErrorCode::host_key_rejected, L"首次连接的主机密钥未获确认，连接已取消。"};
+            FeedStatus(tPane.m_pTerminal, tRejected.message(), true);
+            (void)tSession->disconnect();
+            tSession.reset();
+            return tRejected;
         }
-        if (auto status = session->accept_host_key(known_hosts, false); !status) {
-            FeedStatus(pane.terminal, status.message(), true);
-            (void)session->disconnect();
-            session.reset();
-            return status;
+        if (auto tStatus = tSession->accept_host_key(sKnownHosts, false); !tStatus)
+        {
+            FeedStatus(tPane.m_pTerminal, tStatus.message(), true);
+            (void)tSession->disconnect();
+            tSession.reset();
+            return tStatus;
         }
     }
 
     // 阶段 3：按配置执行单一认证方式。直接填充传给 SSH 的认证对象，避免临时
     // 聚合体再次复制明文；守卫在正常返回或异常展开时都先擦除该对象的秘密字段。
-    Status authentication_status;
-    switch (authentication.mode) {
-    case TerminalAuthentication::Mode::password: {
-        const auto secret_bytes = authentication.secret.bytes();
-        ssh::PasswordAuth request;
-        SecretTextGuard guard{request.password};
-        request.username = authentication.username;
-        request.password.assign(reinterpret_cast<const char*>(secret_bytes.data()),
-                                secret_bytes.size());
-        authentication_status = session->authenticate(request);
+    Status tAuthenticationStatus;
+    switch (tAuthentication.mode)
+    {
+    case TerminalAuthentication::Mode::password:
+    {
+        const auto tSecretBytes = tAuthentication.secret.bytes();
+        ssh::PasswordAuth tRequest;
+        SecretTextGuard tGuard{tRequest.password};
+        tRequest.username = tAuthentication.username;
+        tRequest.password.assign(reinterpret_cast<const char *>(tSecretBytes.data()), tSecretBytes.size());
+        tAuthenticationStatus = tSession->authenticate(tRequest);
         break;
     }
-    case TerminalAuthentication::Mode::private_key: {
-        const auto key_bytes = authentication.private_key.bytes();
-        const auto passphrase_bytes = authentication.private_key_passphrase.bytes();
+    case TerminalAuthentication::Mode::private_key:
+    {
+        const auto tKeyBytes = tAuthentication.private_key.bytes();
+        const auto tPassphraseBytes = tAuthentication.private_key_passphrase.bytes();
         ssh::PrivateKeyAuth request;
         SecretTextGuard key_guard{request.private_key}, passphrase_guard{request.passphrase};
-        request.username = authentication.username;
-        request.private_key.assign(reinterpret_cast<const char*>(key_bytes.data()),
-                                   key_bytes.size());
-        request.passphrase.assign(reinterpret_cast<const char*>(passphrase_bytes.data()),
-                                  passphrase_bytes.size());
-        authentication_status = session->authenticate(request);
+        request.username = tAuthentication.username;
+        request.private_key.assign(reinterpret_cast<const char *>(tKeyBytes.data()), tKeyBytes.size());
+        request.passphrase.assign(reinterpret_cast<const char *>(tPassphraseBytes.data()), tPassphraseBytes.size());
+        tAuthenticationStatus = tSession->authenticate(request);
         break;
     }
     case TerminalAuthentication::Mode::open_ssh_agent:
-        authentication_status = session->authenticate(
-            ssh::AgentAuth{authentication.username}, config.io_timeout, [cancellation] {
-                return cancellation.is_cancelled();
-            });
+        tAuthenticationStatus = tSession->authenticate(ssh::AgentAuth{tAuthentication.username},
+                                                       tConfig.io_timeout,
+                                                       [tCancellation]
+                                                       {
+                                                           return tCancellation.is_cancelled();
+                                                       });
         break;
     case TerminalAuthentication::Mode::keyboard_interactive:
-        authentication_status = session->authenticate(ssh::KeyboardInteractiveAuth{
-            authentication.username, authentication.keyboard_respond, [cancellation] {
-                return cancellation.is_cancelled();
-            }});
+        tAuthenticationStatus =
+            tSession->authenticate(ssh::KeyboardInteractiveAuth{tAuthentication.username,
+                                                                tAuthentication.keyboard_respond,
+                                                                [tCancellation]
+                                                                {
+                                                                    return tCancellation.is_cancelled();
+                                                                }});
         break;
     }
-    authentication.secret.clear();
-    authentication.private_key.clear();
-    authentication.private_key_passphrase.clear();
-    authentication.keyboard_respond = {};
-    if (!authentication_status) {
-        FeedStatus(pane.terminal, authentication_status.message(), true);
-        (void)session->disconnect();
-        session.reset();
-        return authentication_status;
+    tAuthentication.secret.clear();
+    tAuthentication.private_key.clear();
+    tAuthentication.private_key_passphrase.clear();
+    tAuthentication.keyboard_respond = {};
+    if (!tAuthenticationStatus)
+    {
+        FeedStatus(tPane.m_pTerminal, tAuthenticationStatus.message(), true);
+        (void)tSession->disconnect();
+        tSession.reset();
+        return tAuthenticationStatus;
     }
 
-    if (auto status = session->configure_keepalive(kKeepaliveInterval, true); !status) {
-        FeedStatus(pane.terminal, status.message(), true);
-        (void)session->disconnect();
-        session.reset();
-        return status;
+    if (auto tStatus = tSession->configure_keepalive(tKKeepaliveInterval, true); !tStatus)
+    {
+        FeedStatus(tPane.m_pTerminal, tStatus.message(), true);
+        (void)tSession->disconnect();
+        tSession.reset();
+        return tStatus;
     }
 
     // 历史身份只取已认证账户及已校验主机密钥，不执行远端Shell/目录探测。
-    const terminal::HistoryContext history_context{
-        profile.id,
-        profile.host + ":" + std::to_string(profile.port) + "/" + inspected.value().algorithm +
-            "/" + inspected.value().sha256_fingerprint,
-        authentication.username,
-        "client-posix"};
+    const terminal::HistoryContext tHistoryContext{tProfile.id,
+                                                   tProfile.host + ":" + std::to_string(tProfile.port) + "/" +
+                                                       tInspected.value().algorithm + "/" +
+                                                       tInspected.value().sha256_fingerprint,
+                                                   tAuthentication.username,
+                                                   "client-posix"};
 
     // 阶段 4：用 UI 已上报的最新尺寸创建 PTY。
     // 最小行列限制可避免窗口布局瞬间变窄时把 shell 提示符重排成逐字符输出。
-    std::uint32_t initial_rows = 24;
-    std::uint32_t initial_columns = 80;
+    std::uint32_t nInitialRows = 24;
+    std::uint32_t nInitialColumns = 80;
     {
-        std::scoped_lock lock(pane.command_mutex);
-        if (pane.resize) {
-            initial_rows = pane.resize->first;
-            initial_columns = pane.resize->second;
-            pane.resize.reset();
+        std::scoped_lock tLock(tPane.m_tCommandMutex);
+        if (tPane.m_nResize)
+        {
+            nInitialRows = tPane.m_nResize->first;
+            nInitialColumns = tPane.m_nResize->second;
+            tPane.m_nResize.reset();
         }
     }
-    initial_rows =
-        std::max<std::uint32_t>(initial_rows, static_cast<std::uint32_t>(kMinimumPtyRows));
-    initial_columns =
-        std::max<std::uint32_t>(initial_columns, static_cast<std::uint32_t>(kMinimumPtyColumns));
-    auto opened = session->open_shell("xterm-256color", initial_columns, initial_rows);
-    if (!opened) {
-        FeedStatus(pane.terminal, opened.status().message(), true);
-        (void)session->disconnect();
-        return opened.status();
+    nInitialRows = std::max<std::uint32_t>(nInitialRows, static_cast<std::uint32_t>(nKMinimumPtyRows));
+    nInitialColumns = std::max<std::uint32_t>(nInitialColumns, static_cast<std::uint32_t>(nKMinimumPtyColumns));
+    auto tOpened = tSession->open_shell("xterm-256color", nInitialColumns, nInitialRows);
+    if (!tOpened)
+    {
+        FeedStatus(tPane.m_pTerminal, tOpened.status().message(), true);
+        (void)tSession->disconnect();
+        return tOpened.status();
     }
-    auto channel = std::move(opened).value();
-    auto created_backend = ssh::TerminalSshBackend::Create(session);
-    if (!created_backend) {
-        FeedStatus(pane.terminal, created_backend.status().message(), true);
-        channel.reset();
-        (void)session->abandon();
-        return created_backend.status();
+    auto tChannel = std::move(tOpened).value();
+    auto tCreatedBackend = ssh::TerminalSshBackend::Create(tSession);
+    if (!tCreatedBackend)
+    {
+        FeedStatus(tPane.m_pTerminal, tCreatedBackend.status().message(), true);
+        tChannel.reset();
+        (void)tSession->abandon();
+        return tCreatedBackend.status();
     }
-    auto backend = std::move(created_backend).value();
-    if (auto status = backend->AttachPty(1, channel); !status) {
-        FeedStatus(pane.terminal, status.message(), true);
-        channel.reset();
-        (void)backend->Abandon();
-        return status;
+    auto tBackend = std::move(tCreatedBackend).value();
+    if (auto tStatus = tBackend->AttachPty(1, tChannel); !tStatus)
+    {
+        FeedStatus(tPane.m_pTerminal, tStatus.message(), true);
+        tChannel.reset();
+        (void)tBackend->Abandon();
+        return tStatus;
     }
     // 普通输入、辅助流、resize 和保活共用唯一发送门；UI 不操作 native。
-    ssh::TerminalPtyPump io(std::move(backend), session->config().io_timeout);
-    pane.state.store(PaneConnectionState::Connected, std::memory_order_release);
-    notify_state(ui::ViewPhase::Ready);
-    FeedStatus(pane.terminal, reconnecting ? L"重新连接成功。" : L"连接成功。");
-    if (history_ready)
-        history_ready(history_context);
+    ssh::TerminalPtyPump tIo(std::move(tBackend), tSession->config().io_timeout);
+    tPane.m_tState.store(PaneConnectionState::Connected, std::memory_order_release);
+    tNotifyState(ui::ViewPhase::Ready);
+    FeedStatus(tPane.m_pTerminal, bReconnecting ? L"重新连接成功。" : L"连接成功。");
+    if (tHistoryReady)
+    {
+        tHistoryReady(tHistoryContext);
+    }
 
-    terminal::TerminalInputDispatch input_dispatch;
+    terminal::TerminalInputDispatch tInputDispatch;
 
-    Status final_status = Status::ok();
-    while (!cancellation.is_cancelled() && !pane.close_requested.load(std::memory_order_acquire) &&
-           !io.eof()) {
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> resize;
-        (void)input_dispatch.Prepare(*pane.input);
+    Status tFinalStatus = Status::ok();
+    while (!tCancellation.is_cancelled() && !tPane.m_bCloseRequested.load(std::memory_order_acquire) && !tIo.eof())
+    {
+        std::optional<std::pair<std::uint32_t, std::uint32_t>> nResize;
+        (void)tInputDispatch.Prepare(*tPane.m_pInput);
         {
-            std::scoped_lock lock(pane.command_mutex);
-            resize = std::exchange(pane.resize, std::nullopt);
+            std::scoped_lock tLock(tPane.m_tCommandMutex);
+            nResize = std::exchange(tPane.m_nResize, std::nullopt);
         }
 
-        if (resize) {
-            resize->first =
-                std::max<std::uint32_t>(resize->first, static_cast<std::uint32_t>(kMinimumPtyRows));
-            resize->second = std::max<std::uint32_t>(
-                resize->second, static_cast<std::uint32_t>(kMinimumPtyColumns));
-            if (auto status = io.Resize(resize->second, resize->first); !status) {
-                final_status = status;
+        if (nResize)
+        {
+            nResize->first = std::max<std::uint32_t>(nResize->first, static_cast<std::uint32_t>(nKMinimumPtyRows));
+            nResize->second = std::max<std::uint32_t>(nResize->second, static_cast<std::uint32_t>(nKMinimumPtyColumns));
+            if (auto tStatus = tIo.Resize(nResize->second, nResize->first); !tStatus)
+            {
+                tFinalStatus = tStatus;
                 break;
             }
         }
 
-        if (!input_dispatch.empty() && !io.write_pending()) {
+        if (!tInputDispatch.empty() && !tIo.write_pending())
+        {
             // 不替换已交给库重试的缓冲；确认稳定复制后才提交共用调度器的进度。
-            const auto chunk = input_dispatch.Next();
-            if (auto status = io.Write(chunk); !status) {
-                final_status = status;
+            const auto tChunk = tInputDispatch.Next();
+            if (auto tStatus = tIo.Write(tChunk); !tStatus)
+            {
+                tFinalStatus = tStatus;
                 break;
             }
-            input_dispatch.Commit(chunk.size());
+            tInputDispatch.Commit(tChunk.size());
         }
 
-        if (cancellation.is_cancelled() || pane.close_requested.load(std::memory_order_acquire))
-            break;
-        const bool output_paused = pane.terminal->output_backpressured();
-        io.SetOutputPaused(output_paused);
-        const auto progress = io.Pump(std::chrono::steady_clock::now(),
-                                      [&](std::string_view bytes) {
-                                          // Both 4KiB stdout/stderr reads still go only to the
-                                          // canvas. Remote OSC/Ready text cannot create history
-                                          // capabilities or extra input.
-                                          pane.terminal->FeedTransportBytes(bytes);
-                                      },
-                                      {});
-        if (!io.status()) {
-            final_status = io.status(); // Preserve the original native Status.
+        if (tCancellation.is_cancelled() || tPane.m_bCloseRequested.load(std::memory_order_acquire))
+        {
             break;
         }
-        if (cancellation.is_cancelled() || pane.close_requested.load(std::memory_order_acquire) ||
-            io.eof())
+        const bool bOutputPaused = tPane.m_pTerminal->output_backpressured();
+        tIo.SetOutputPaused(bOutputPaused);
+        const auto tProgress = tIo.Pump(std::chrono::steady_clock::now(),
+                                        [&](std::string_view sBytes)
+                                        {
+                                            // Both 4KiB stdout/stderr reads still go only to the
+                                            // canvas. Remote OSC/Ready text cannot create history
+                                            // capabilities or extra input.
+                                            tPane.m_pTerminal->FeedTransportBytes(sBytes);
+                                        },
+                                        {});
+        if (!tIo.status())
+        {
+            tFinalStatus = tIo.status(); // Preserve the original native Status.
             break;
-        auto wait_duration =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(30));
-        if (progress.next_deadline) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                *progress.next_deadline - std::chrono::steady_clock::now());
-            if (remaining <= std::chrono::milliseconds::zero())
+        }
+        if (tCancellation.is_cancelled() || tPane.m_bCloseRequested.load(std::memory_order_acquire) || tIo.eof())
+        {
+            break;
+        }
+        auto tWaitDuration = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(30));
+        if (tProgress.next_deadline)
+        {
+            const auto tRemaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                *tProgress.next_deadline - std::chrono::steady_clock::now());
+            if (tRemaining <= std::chrono::milliseconds::zero())
+            {
                 continue;
-            wait_duration = (std::min)(wait_duration, remaining);
+            }
+            tWaitDuration = (std::min)(tWaitDuration, tRemaining);
         }
-        if (output_paused && !progress.pinned && !progress.retiring) {
+        if (bOutputPaused && !tProgress.pinned && !tProgress.retiring)
+        {
             // 低水位恢复、输入、resize及取消共用Reactor的持久通知队列。等待前再
             // 核对水位；只等通知而不监听持续可读的socket，也不暂停待重试的native。
             // 已入队的粘贴后续片、刚到的输入和未用完预算的短写无需新通知；若在此
             // 睡眠，会把它们错误延迟到下个保活截止时间。
-            if (io.write_pending() || !input_dispatch.empty() || !pane.input->empty())
+            if (tIo.write_pending() || !tInputDispatch.empty() || !tPane.m_pInput->empty())
+            {
                 continue;
-            if (pane.terminal->output_backpressured())
-                (void)reactor.wait_for_notification(wait_duration, cancellation);
+            }
+            if (tPane.m_pTerminal->output_backpressured())
+            {
+                (void)tReactor.wait_for_notification(tWaitDuration, tCancellation);
+            }
             continue;
         }
-        if (progress.made_progress || (!input_dispatch.empty() && !io.write_pending()))
+        if (tProgress.made_progress || (!tInputDispatch.empty() && !tIo.write_pending()))
+        {
             continue;
+        }
         // Do not OR idle-read readiness into an exclusive pending write. Only
         // the coordinator's current owner can be serviced after outbound EAGAIN.
-        (void)reactor.wait_socket(
-            session->native_socket(), progress.wait_for, wait_duration, cancellation, true);
+        (void)tReactor.wait_socket(tSession->native_socket(), tProgress.wait_for, tWaitDuration, tCancellation, true);
     }
 
     // Also runs on exceptions via TerminalPtyPump's RAII boundary. An unresolved
     // native close retains the whole coordinator/backend rather than freeing a
     // buffer that libssh2 may still borrow or touching the ordinary PTY again.
-    const auto closed = io.Close();
-    const bool closing = pane.close_requested.load(std::memory_order_acquire);
-    if (!closed) {
-        if (final_status)
-            final_status = closed;
-        FeedStatus(pane.terminal, final_status.message(), true);
-    } else if (cancellation.is_cancelled()) {
-        final_status = CancelledStatus();
-    } else if (closing) {
-        final_status = Status::ok();
-    } else if (final_status) {
-        final_status = {ErrorCode::network_error, L"远端终端已关闭。"};
-        FeedStatus(pane.terminal, final_status.message(), true);
-    } else {
-        FeedStatus(pane.terminal, final_status.message(), true);
+    const auto tClosed = tIo.Close();
+    const bool bClosing = tPane.m_bCloseRequested.load(std::memory_order_acquire);
+    if (!tClosed)
+    {
+        if (tFinalStatus)
+        {
+            tFinalStatus = tClosed;
+        }
+        FeedStatus(tPane.m_pTerminal, tFinalStatus.message(), true);
     }
-    session.reset();
-    return final_status;
+    else if (tCancellation.is_cancelled())
+    {
+        tFinalStatus = CancelledStatus();
+    }
+    else if (bClosing)
+    {
+        tFinalStatus = Status::ok();
+    }
+    else if (tFinalStatus)
+    {
+        tFinalStatus = {ErrorCode::network_error, L"远端终端已关闭。"};
+        FeedStatus(tPane.m_pTerminal, tFinalStatus.message(), true);
+    }
+    else
+    {
+        FeedStatus(tPane.m_pTerminal, tFinalStatus.message(), true);
+    }
+    tSession.reset();
+    return tFinalStatus;
 }
 
 } // namespace
 
 // 一个远程终端对应一个 SessionState 和独立 Reactor；本地 CMD 另存于 local_sessions。
 // 映射只在 UI 线程修改，网络任务通过弱生命周期标记回传，关闭后到达的输出会被丢弃。
-struct TerminalSessionController::Impl {
-    HWND owner{};
-    std::shared_ptr<ssh::IUiDispatcher> ui_dispatcher;
-    std::filesystem::path known_hosts;
-    AuthenticationProvider authentication_provider;
-    HostKeyApproval host_key_approval;
-    StateCallback state_callback;
-    std::shared_ptr<terminal::CommandHistoryService> command_history;
-    std::function<std::shared_ptr<terminal::CommandHistoryService>()> history_provider;
-    std::shared_ptr<terminal::CachedPathCompletion> cached_paths;
-    std::shared_ptr<CompletionValidationService> completion_validation;
-    terminal::CompletionRankingFeedback completion_feedback;
-    std::shared_ptr<int> callback_lifetime{std::make_shared<int>(0)};
-    std::vector<std::unique_ptr<PaneSession>> sessions;
-    std::vector<std::unique_ptr<LocalTerminalSession>> local_sessions;
+struct TerminalSessionController::Impl
+{
+    HWND m_hOwner{};
+    std::shared_ptr<ssh::IUiDispatcher> m_pUiDispatcher;
+    std::filesystem::path m_sKnownHosts;
+    AuthenticationProvider m_tAuthenticationProvider;
+    HostKeyApproval m_tHostKeyApproval;
+    StateCallback m_tStateCallback;
+    std::shared_ptr<terminal::CommandHistoryService> m_pCommandHistory;
+    std::function<std::shared_ptr<terminal::CommandHistoryService>()> m_pHistoryProvider;
+    std::shared_ptr<terminal::CachedPathCompletion> m_pCachedPaths;
+    std::shared_ptr<CompletionValidationService> m_pCompletionValidation;
+    terminal::CompletionRankingFeedback m_tCompletionFeedback;
+    std::shared_ptr<int> m_pCallbackLifetime{std::make_shared<int>(0)};
+    std::vector<std::unique_ptr<PaneSession>> m_arSessions;
+    std::vector<std::unique_ptr<LocalTerminalSession>> m_arLocalSessions;
 
-    PaneSession* Find(ui::TerminalControl& terminal) const {
-        const auto it =
-            std::find_if(sessions.begin(), sessions.end(), [&terminal](const auto& value) {
-                return value->terminal == &terminal;
-            });
-        return it == sessions.end() ? nullptr : it->get();
+    PaneSession *Find(ui::TerminalControl &tTerminal) const
+    {
+        const auto tIt = std::find_if(m_arSessions.begin(),
+                                      m_arSessions.end(),
+                                      [&tTerminal](const auto &tValue)
+                                      {
+                                          return tValue->m_pTerminal == &tTerminal;
+                                      });
+        return tIt == m_arSessions.end() ? nullptr : tIt->get();
     }
 
     // 补全协调 1/4：绑定当前标签的采集/查询能力；会话重建时撤销上一次的所有代次。
-    void ConfigureClientHistory(PaneSession& pane) {
-        if (!command_history && history_provider && !pane.history_revoked &&
-            !pane.history_context.server_id.empty() &&
-            pane.state.load(std::memory_order_acquire) == PaneConnectionState::Connected) {
-            try {
-                command_history = history_provider();
-            } catch (...) {
+    void ConfigureClientHistory(PaneSession &tPane)
+    {
+        if (!m_pCommandHistory && m_pHistoryProvider && !tPane.m_bHistoryRevoked &&
+            !tPane.m_tHistoryContext.server_id.empty() &&
+            tPane.m_tState.load(std::memory_order_acquire) == PaneConnectionState::Connected)
+        {
+            try
+            {
+                m_pCommandHistory = m_pHistoryProvider();
+            }
+            catch (...)
+            {
                 // 历史初始化失败不能中断已经连接成功的终端；仅停用本轮补全能力。
-                OutputDebugStringW(L"SLink: lazy command history initialization deferred.\n");
+                core::LogWarn(L"SLink: lazy command history initialization deferred.\n");
             }
         }
-        pane.CancelHistoryQuery();
-        if (completion_validation)
-            completion_validation->Cancel(pane.completion_pane_id);
-        pane.history_query_pending = false;
-        pane.history_query_snapshot.reset();
-        pane.home_query_lifetime.reset();
-        ++pane.history_query_serial;
-        const bool enabled =
-            command_history && command_history->preferences().enabled && !pane.history_revoked &&
-            !pane.history_context.server_id.empty() &&
-            pane.state.load(std::memory_order_acquire) == PaneConnectionState::Connected;
-        pane.terminal->SetCompletionQueryCallback({});
-        if (!enabled) {
-            pane.terminal->EnableClientCompletion(false);
+        tPane.CancelHistoryQuery();
+        if (m_pCompletionValidation)
+        {
+            m_pCompletionValidation->Cancel(tPane.m_nCompletionPaneId);
+        }
+        tPane.m_bHistoryQueryPending = false;
+        tPane.m_pHistoryQuerySnapshot.reset();
+        tPane.m_pHomeQueryLifetime.reset();
+        ++tPane.m_nHistoryQuerySerial;
+        const bool bEnabled = m_pCommandHistory && m_pCommandHistory->preferences().enabled &&
+                              !tPane.m_bHistoryRevoked && !tPane.m_tHistoryContext.server_id.empty() &&
+                              tPane.m_tState.load(std::memory_order_acquire) == PaneConnectionState::Connected;
+        tPane.m_pTerminal->SetCompletionQueryCallback({});
+        if (!bEnabled)
+        {
+            tPane.m_pTerminal->EnableClientCompletion(false);
             return;
         }
-        const auto generation = pane.generation;
-        const std::weak_ptr weak_controller = callback_lifetime;
-        const std::weak_ptr weak_pane = pane.lifetime;
-        auto* terminal = pane.terminal;
-        terminal->EnableClientCompletionWithContext(
+        const auto tGeneration = tPane.m_nGeneration;
+        const std::weak_ptr tWeakController = m_pCallbackLifetime;
+        const std::weak_ptr tWeakPane = tPane.m_pLifetime;
+        auto *pTerminal = tPane.m_pTerminal;
+        pTerminal->EnableClientCompletionWithContext(
             true,
-            [this, weak_controller, weak_pane, terminal, generation](
-                terminal::SubmittedClientCommand submitted) {
-                auto& command = submitted.command;
-                if (weak_controller.expired() || weak_pane.expired()) {
-                    SecureZeroMemory(command.data(), command.size());
+            [this, tWeakController, tWeakPane, pTerminal, tGeneration](terminal::SubmittedClientCommand tSubmitted)
+            {
+                auto &tCommand = tSubmitted.command;
+                if (tWeakController.expired() || tWeakPane.expired())
+                {
+                    SecureZeroMemory(tCommand.data(), tCommand.size());
                     return;
                 }
-                auto* current = Find(*terminal);
-                if (current && current->generation == generation && !current->history_revoked &&
-                    command_history && command_history->preferences().enabled &&
-                    current->state.load(std::memory_order_acquire) ==
-                        PaneConnectionState::Connected) {
+                auto *pCurrent = Find(*pTerminal);
+                if (pCurrent && pCurrent->m_nGeneration == tGeneration && !pCurrent->m_bHistoryRevoked &&
+                    m_pCommandHistory && m_pCommandHistory->preferences().enabled &&
+                    pCurrent->m_tState.load(std::memory_order_acquire) == PaneConnectionState::Connected)
+                {
                     // 入队时和新prompt出现时是两个不同边界：rm执行途中，其他标签可能
                     // 再次验证到旧文件；结束时必须再撤销一次，不能把两次通知合并掉。
-                    InvalidateRelatedValidation(current->profile.id, current->terminal);
-                    completion_feedback.Accept(completion_feedback.MakeToken(
-                        current->history_context, submitted.directory.path, command));
-                    (void)command_history->Record(
-                        current->history_context, submitted.directory.path, std::move(command));
+                    InvalidateRelatedValidation(pCurrent->m_tProfile.id, pCurrent->m_pTerminal);
+                    m_tCompletionFeedback.Accept(m_tCompletionFeedback.MakeToken(
+                        pCurrent->m_tHistoryContext, tSubmitted.directory.path, tCommand));
+                    (void)m_pCommandHistory->Record(
+                        pCurrent->m_tHistoryContext, tSubmitted.directory.path, std::move(tCommand));
                 }
-                if (!command.empty())
-                    SecureZeroMemory(command.data(), command.size());
+                if (!tCommand.empty())
+                {
+                    SecureZeroMemory(tCommand.data(), tCommand.size());
+                }
             });
-        terminal->SetCompletionQueryCallback(
-            [this, weak_controller, weak_pane, terminal](std::uint64_t) {
-                if (!weak_controller.expired() && !weak_pane.expired())
-                    if (auto* current = Find(*terminal))
-                        QueryHistory(*current);
+        pTerminal->SetCompletionQueryCallback(
+            [this, tWeakController, tWeakPane, pTerminal](std::uint64_t)
+            {
+                if (!tWeakController.expired() && !tWeakPane.expired())
+                {
+                    if (auto *pCurrent = Find(*pTerminal))
+                    {
+                        QueryHistory(*pCurrent);
+                    }
+                }
             });
     }
 
-    void BindClientHistory(ui::TerminalControl& terminal,
-                           std::uint64_t generation,
-                           terminal::HistoryContext context) {
-        auto* pane = Find(terminal);
-        if (!pane || pane->generation != generation ||
-            pane->state.load(std::memory_order_acquire) != PaneConnectionState::Connected)
+    void BindClientHistory(ui::TerminalControl &tTerminal, std::uint64_t nGeneration, terminal::HistoryContext tContext)
+    {
+        auto *pPane = Find(tTerminal);
+        if (!pPane || pPane->m_nGeneration != nGeneration ||
+            pPane->m_tState.load(std::memory_order_acquire) != PaneConnectionState::Connected)
+        {
             return;
-        pane->history_context = std::move(context);
-        pane->completion_home.clear();
-        ConfigureClientHistory(*pane);
+        }
+        pPane->m_tHistoryContext = std::move(tContext);
+        pPane->m_sCompletionHome.clear();
+        ConfigureClientHistory(*pPane);
     }
 
-    void QueryHistory(PaneSession& pane) noexcept {
-        try {
-            QueryHistoryImpl(pane);
-        } catch (...) {
-            pane.CancelHistoryQuery();
-            pane.history_query_pending = false;
-            pane.history_query_lifetime.reset();
-            ++pane.history_query_serial;
-            pane.terminal->ClearCompletionSuggestion();
-            OutputDebugStringW(L"SLink: completion query was not accepted.\n");
+    void QueryHistory(PaneSession &tPane) noexcept
+    {
+        try
+        {
+            QueryHistoryImpl(tPane);
+        }
+        catch (...)
+        {
+            tPane.CancelHistoryQuery();
+            tPane.m_bHistoryQueryPending = false;
+            tPane.m_pHistoryQueryLifetime.reset();
+            ++tPane.m_nHistoryQuerySerial;
+            tPane.m_pTerminal->ClearCompletionSuggestion();
+            core::LogWarn(L"SLink: completion query was not accepted.\n");
         }
     }
 
-    void InvalidateRelatedValidation(std::string_view server_id,
-                                     ui::TerminalControl* origin = nullptr) {
-        if (completion_validation)
-            completion_validation->InvalidateResults(server_id);
-        for (auto& pane : sessions) {
-            if (pane->profile.id != server_id)
+    void InvalidateRelatedValidation(std::string_view sServerId, ui::TerminalControl *pOrigin = nullptr)
+    {
+        if (m_pCompletionValidation)
+        {
+            m_pCompletionValidation->InvalidateResults(sServerId);
+        }
+        for (auto &tPane : m_arSessions)
+        {
+            if (tPane->m_tProfile.id != sServerId)
+            {
                 continue;
+            }
             // 同服务器的提交仍使路径结果失效，但不能闪掉别的标签已发布的纯命令建议。
             // 历史仍在查询中时尚不知是否含路径，按保守策略撤销；配置/文件事件无origin。
-            if (origin && pane->terminal != origin && !pane->history_query_pending &&
-                !pane->has_path_suggestions)
+            if (pOrigin && tPane->m_pTerminal != pOrigin && !tPane->m_bHistoryQueryPending &&
+                !tPane->m_bHasPathSuggestions)
+            {
                 continue;
-            ++pane->validation_generation;
-            pane->CancelHistoryQuery();
-            ++pane->history_query_serial;
-            pane->history_query_pending = false;
-            pane->history_query_snapshot.reset();
-            pane->terminal->ClearCompletionSuggestion();
-            pane->has_path_suggestions = false;
+            }
+            ++tPane->m_nValidationGeneration;
+            tPane->CancelHistoryQuery();
+            ++tPane->m_nHistoryQuerySerial;
+            tPane->m_bHistoryQueryPending = false;
+            tPane->m_pHistoryQuerySnapshot.reset();
+            tPane->m_pTerminal->ClearCompletionSuggestion();
+            tPane->m_bHasPathSuggestions = false;
         }
     }
 
     // 补全协调 2/4：统一新旧结果判定。异步查询、显示与接受均须通过同一会话边界。
-    bool QueryIsCurrent(PaneSession& pane,
-                        std::uint64_t generation,
-                        std::uint64_t serial,
-                        std::uint64_t history_revision,
-                        std::uint64_t validation_generation,
-                        const ui::TerminalCompletionSnapshot& expected) {
-        if (!command_history || pane.generation != generation ||
-            pane.history_query_serial != serial || pane.history_revoked ||
-            pane.validation_generation != validation_generation ||
-            !command_history->preferences().enabled ||
-            command_history->revision() != history_revision ||
-            pane.state.load(std::memory_order_acquire) != PaneConnectionState::Connected)
+    bool QueryIsCurrent(PaneSession &tPane,
+                        std::uint64_t nGeneration,
+                        std::uint64_t nSerial,
+                        std::uint64_t nHistoryRevision,
+                        std::uint64_t nValidationGeneration,
+                        const ui::TerminalCompletionSnapshot &tExpected)
+    {
+        if (!m_pCommandHistory || tPane.m_nGeneration != nGeneration || tPane.m_nHistoryQuerySerial != nSerial ||
+            tPane.m_bHistoryRevoked || tPane.m_nValidationGeneration != nValidationGeneration ||
+            !m_pCommandHistory->preferences().enabled || m_pCommandHistory->revision() != nHistoryRevision ||
+            tPane.m_tState.load(std::memory_order_acquire) != PaneConnectionState::Connected)
+        {
             return false;
-        const auto now = pane.terminal->CaptureClientCompletion();
-        return now && now->input_revision == expected.input_revision &&
-               now->tracker_revision == expected.tracker_revision &&
-               now->output_generation == expected.output_generation &&
-               now->model_generation == expected.model_generation &&
-               now->transport.generation == expected.transport.generation &&
-               now->prefix == expected.prefix && now->directory == expected.directory;
+        }
+        const auto tNow = tPane.m_pTerminal->CaptureClientCompletion();
+        return tNow && tNow->input_revision == tExpected.input_revision &&
+               tNow->tracker_revision == tExpected.tracker_revision &&
+               tNow->output_generation == tExpected.output_generation &&
+               tNow->model_generation == tExpected.model_generation &&
+               tNow->transport.generation == tExpected.transport.generation && tNow->prefix == tExpected.prefix &&
+               tNow->directory == tExpected.directory;
     }
 
-    void EnsureCompletionHome(PaneSession& pane) {
-        if (!completion_validation || !pane.completion_home.empty() ||
-            !pane.home_query_lifetime.expired())
+    void EnsureCompletionHome(PaneSession &tPane)
+    {
+        if (!m_pCompletionValidation || !tPane.m_sCompletionHome.empty() || !tPane.m_pHomeQueryLifetime.expired())
+        {
             return;
+        }
         // 新Shell/用户上下文已撤销认证home资格时，SFTP仍只能返回原账户home。
         // 不为必然无法用于当前补全的路径额外建连，迟到回调也由tracker资格约束。
-        if (!pane.terminal->completion_working_directory().home_context_trusted)
+        if (!tPane.m_pTerminal->completion_working_directory().home_context_trusted)
+        {
             return;
-        const auto generation = pane.generation;
-        const std::weak_ptr weak_controller = callback_lifetime;
-        const std::weak_ptr weak_pane = pane.lifetime;
-        auto* terminal = pane.terminal;
-        const auto lease = std::make_shared<int>(0);
-        pane.home_query_lifetime = lease;
-        (void)completion_validation->Request(
-            pane.completion_pane_id,
-            {pane.profile, pane.history_context, 0},
+        }
+        const auto tGeneration = tPane.m_nGeneration;
+        const std::weak_ptr tWeakController = m_pCallbackLifetime;
+        const std::weak_ptr tWeakPane = tPane.m_pLifetime;
+        auto *pTerminal = tPane.m_pTerminal;
+        const auto tLease = std::make_shared<int>(0);
+        tPane.m_pHomeQueryLifetime = tLease;
+        (void)m_pCompletionValidation->Request(
+            tPane.m_nCompletionPaneId,
+            {tPane.m_tProfile, tPane.m_tHistoryContext, 0},
             {},
-            [this, weak_controller, weak_pane, terminal, generation, lease](auto result) {
-                if (weak_controller.expired() || weak_pane.expired())
+            [this, tWeakController, tWeakPane, pTerminal, tGeneration, tLease](auto tResult)
+            {
+                if (tWeakController.expired() || tWeakPane.expired())
+                {
                     return;
-                auto* current = Find(*terminal);
-                if (!current || current->generation != generation || current->history_revoked ||
-                    !command_history || !command_history->preferences().enabled)
+                }
+                auto *pCurrent = Find(*pTerminal);
+                if (!pCurrent || pCurrent->m_nGeneration != tGeneration || pCurrent->m_bHistoryRevoked ||
+                    !m_pCommandHistory || !m_pCommandHistory->preferences().enabled)
+                {
                     return;
-                current->home_query_lifetime.reset();
-                if (result.status && !result.verified_home.empty() &&
-                    result.verified_home.front() == '/') {
-                    current->completion_home = std::move(result.verified_home);
-                    terminal->SetCompletionVerifiedHomeDirectory(current->completion_home);
-                    terminal->RequestCompletionQuery();
+                }
+                pCurrent->m_pHomeQueryLifetime.reset();
+                if (tResult.status && !tResult.verified_home.empty() && tResult.verified_home.front() == '/')
+                {
+                    pCurrent->m_sCompletionHome = std::move(tResult.verified_home);
+                    pTerminal->SetCompletionVerifiedHomeDirectory(pCurrent->m_sCompletionHome);
+                    pTerminal->RequestCompletionQuery();
                 }
             });
     }
 
     // 补全协调 3/4：发布只读覆盖层；接受时再核对快照，后缀仍走原有终端输入 FIFO。
-    void PublishCandidates(PaneSession& pane,
-                           std::uint64_t generation,
-                           std::uint64_t serial,
-                           std::uint64_t revision,
-                           std::uint64_t validation_generation,
-                           const std::shared_ptr<ui::TerminalCompletionSnapshot>& snapshot,
-                           const std::shared_ptr<CompletionCandidateBatch>& batch,
-                           const std::vector<bool>& validated,
-                           bool final = true,
-                           std::chrono::steady_clock::time_point validated_at = {}) {
-        if (!QueryIsCurrent(pane, generation, serial, revision, validation_generation, *snapshot)) {
-            if (pane.generation == generation && pane.history_query_serial == serial) {
-                pane.history_query_pending = false;
-                pane.history_query_snapshot.reset();
-                pane.terminal->RequestCompletionQuery();
+    void PublishCandidates(PaneSession &tPane,
+                           std::uint64_t nGeneration,
+                           std::uint64_t nSerial,
+                           std::uint64_t nRevision,
+                           std::uint64_t nValidationGeneration,
+                           const std::shared_ptr<ui::TerminalCompletionSnapshot> &pSnapshot,
+                           const std::shared_ptr<TCompletionCandidateBatch> &pBatch,
+                           const std::vector<bool> &arValidated,
+                           bool bFinal = true,
+                           std::chrono::steady_clock::time_point tValidatedAt = {})
+    {
+        if (!QueryIsCurrent(tPane, nGeneration, nSerial, nRevision, nValidationGeneration, *pSnapshot))
+        {
+            if (tPane.m_nGeneration == nGeneration && tPane.m_nHistoryQuerySerial == nSerial)
+            {
+                tPane.m_bHistoryQueryPending = false;
+                tPane.m_pHistoryQuerySnapshot.reset();
+                tPane.m_pTerminal->RequestCompletionQuery();
             }
             return;
         }
-        if (final) {
-            pane.history_query_pending = false;
-            pane.history_query_snapshot.reset();
+        if (bFinal)
+        {
+            tPane.m_bHistoryQueryPending = false;
+            tPane.m_pHistoryQuerySnapshot.reset();
         }
-        auto prefix = WideToUtf8(snapshot->prefix);
-        SecretTextGuard prefix_guard{prefix};
-        const std::weak_ptr weak_controller = callback_lifetime;
-        const std::weak_ptr weak_pane = pane.lifetime;
-        auto* terminal = pane.terminal;
-        std::vector<ui::TerminalControl::CompletionSuggestion> candidates;
-        bool has_paths{};
-        candidates.reserve(batch->entries.size());
-        for (const auto& entry : batch->entries) {
-            if (std::ranges::any_of(entry.validation_indices, [&](const auto index) {
-                    return index && (*index >= validated.size() || !validated[*index]);
-                }))
+        auto tPrefix = WideToUtf8(pSnapshot->prefix);
+        SecretTextGuard tPrefixGuard{tPrefix};
+        const std::weak_ptr tWeakController = m_pCallbackLifetime;
+        const std::weak_ptr tWeakPane = tPane.m_pLifetime;
+        auto *pTerminal = tPane.m_pTerminal;
+        std::vector<ui::TerminalControl::CompletionSuggestion> arCandidates;
+        bool bHasPaths{};
+        arCandidates.reserve(pBatch->m_arEntries.size());
+        for (const auto &tEntry : pBatch->m_arEntries)
+        {
+            if (std::ranges::any_of(tEntry.m_arValidationIndices,
+                                    [&](const auto tIndex)
+                                    {
+                                        return tIndex && (*tIndex >= arValidated.size() || !arValidated[*tIndex]);
+                                    }))
+            {
                 continue;
-            if (entry.from_cache &&
-                (!cached_paths || cached_paths->revision() != batch->cache_revision))
+            }
+            if (tEntry.m_bFromCache && (!m_pCachedPaths || m_pCachedPaths->revision() != pBatch->m_nCacheRevision))
+            {
                 continue;
-            auto suffix = Utf8ToWide(std::string_view(entry.command).substr(prefix.size()));
-            SecretWideTextGuard suffix_guard{suffix};
-            if (!terminal->CanDisplayCompletionSuggestion(suffix))
+            }
+            auto tSuffix = Utf8ToWide(std::string_view(tEntry.m_sCommand).substr(tPrefix.size()));
+            TSecretWideTextGuard tSuffixGuard{tSuffix};
+            if (!pTerminal->CanDisplayCompletionSuggestion(tSuffix))
+            {
                 continue;
-            auto owned_suffix = std::make_shared<HistoryCandidateSuffix>(suffix);
-            const bool path_candidate =
-                std::ranges::any_of(entry.validation_indices, [](const auto index) {
-                    return index.has_value();
-                });
-            auto entry_checked_at = std::chrono::steady_clock::time_point::max();
-            for (auto i : entry.validation_indices)
-                if (i && *i < batch->checked_at.size())
-                    entry_checked_at = (std::min)(entry_checked_at, batch->checked_at[*i]);
-            if (entry_checked_at == std::chrono::steady_clock::time_point::max())
-                entry_checked_at = validated_at;
-            const auto expires_at = path_candidate ? entry_checked_at + std::chrono::seconds(2)
-                                                   : std::chrono::steady_clock::time_point{};
-            has_paths |= path_candidate;
-            candidates.emplace_back(
-                owned_suffix->text,
+            }
+            auto tOwnedSuffix = std::make_shared<THistoryCandidateSuffix>(tSuffix);
+            const bool bPathCandidate = std::ranges::any_of(tEntry.m_arValidationIndices,
+                                                            [](const auto tIndex)
+                                                            {
+                                                                return tIndex.has_value();
+                                                            });
+            auto tEntryCheckedAt = std::chrono::steady_clock::time_point::max();
+            for (auto tI : tEntry.m_arValidationIndices)
+            {
+                if (tI && *tI < pBatch->m_arCheckedAt.size())
+                {
+                    tEntryCheckedAt = (std::min)(tEntryCheckedAt, pBatch->m_arCheckedAt[*tI]);
+                }
+            }
+            if (tEntryCheckedAt == std::chrono::steady_clock::time_point::max())
+            {
+                tEntryCheckedAt = tValidatedAt;
+            }
+            const auto tExpiresAt =
+                bPathCandidate ? tEntryCheckedAt + std::chrono::seconds(2) : std::chrono::steady_clock::time_point{};
+            bHasPaths |= bPathCandidate;
+            arCandidates.emplace_back(
+                tOwnedSuffix->text,
                 [this,
-                 weak_controller,
-                 weak_pane,
-                 terminal,
-                 generation,
-                 serial,
-                 revision,
-                 validation_generation,
-                 snapshot,
-                 owned_suffix,
-                 expires_at,
-                 from_cache = entry.from_cache,
-                 feedback = entry.feedback,
-                 cache_revision = batch->cache_revision](std::uint64_t) {
-                    if (weak_controller.expired() || weak_pane.expired() ||
-                        (expires_at != std::chrono::steady_clock::time_point{} &&
-                         std::chrono::steady_clock::now() >= expires_at))
+                 tWeakController,
+                 tWeakPane,
+                 pTerminal,
+                 nGeneration,
+                 nSerial,
+                 nRevision,
+                 nValidationGeneration,
+                 pSnapshot,
+                 tOwnedSuffix,
+                 tExpiresAt,
+                 tFromCache = tEntry.m_bFromCache,
+                 tFeedback = tEntry.m_tFeedback,
+                 tCacheRevision = pBatch->m_nCacheRevision](std::uint64_t)
+                {
+                    if (tWeakController.expired() || tWeakPane.expired() ||
+                        (tExpiresAt != std::chrono::steady_clock::time_point{} &&
+                         std::chrono::steady_clock::now() >= tExpiresAt))
+                    {
                         return false;
-                    auto* active = Find(*terminal);
-                    if (!active || active->generation != generation ||
-                        active->history_query_serial != serial || active->history_revoked ||
-                        active->validation_generation != validation_generation ||
-                        !command_history || !command_history->preferences().enabled ||
-                        command_history->revision() != revision ||
-                        (from_cache &&
-                         (!cached_paths || cached_paths->revision() != cache_revision)) ||
-                        active->state.load(std::memory_order_acquire) !=
-                            PaneConnectionState::Connected)
-                        return false;
-                    const bool accepted = terminal->TryAcceptClientCompletion(
-                        *snapshot,
-                        owned_suffix->text,
-                        [input = active->input](std::string_view bytes) {
-                            return input->Push(bytes);
-                        });
-                    if (accepted) {
-                        completion_feedback.Accept(feedback);
-                        active->task.notify(); // 后缀与紧随的Enter仍走同一FIFO，不等待网络。
                     }
-                    return accepted;
+                    auto *pActive = Find(*pTerminal);
+                    if (!pActive || pActive->m_nGeneration != nGeneration ||
+                        pActive->m_nHistoryQuerySerial != nSerial || pActive->m_bHistoryRevoked ||
+                        pActive->m_nValidationGeneration != nValidationGeneration || !m_pCommandHistory ||
+                        !m_pCommandHistory->preferences().enabled || m_pCommandHistory->revision() != nRevision ||
+                        (tFromCache && (!m_pCachedPaths || m_pCachedPaths->revision() != tCacheRevision)) ||
+                        pActive->m_tState.load(std::memory_order_acquire) != PaneConnectionState::Connected)
+                    {
+                        return false;
+                    }
+                    const bool bAccepted =
+                        pTerminal->TryAcceptClientCompletion(*pSnapshot,
+                                                             tOwnedSuffix->text,
+                                                             [tInput = pActive->m_pInput](std::string_view sBytes)
+                                                             {
+                                                                 return tInput->Push(sBytes);
+                                                             });
+                    if (bAccepted)
+                    {
+                        m_tCompletionFeedback.Accept(tFeedback);
+                        pActive->m_tTask.notify(); // 后缀与紧随的Enter仍走同一FIFO，不等待网络。
+                    }
+                    return bAccepted;
                 },
                 [this,
-                 weak_controller,
-                 weak_pane,
-                 terminal,
-                 generation,
-                 serial,
-                 revision,
-                 validation_generation,
-                 snapshot,
-                 feedback = entry.feedback,
-                 from_cache = entry.from_cache,
-                 cache_revision = batch->cache_revision](std::uint64_t offered) {
-                    if (weak_controller.expired() || weak_pane.expired() ||
-                        offered != snapshot->input_revision)
+                 tWeakController,
+                 tWeakPane,
+                 pTerminal,
+                 nGeneration,
+                 nSerial,
+                 nRevision,
+                 nValidationGeneration,
+                 pSnapshot,
+                 tFeedback = tEntry.m_tFeedback,
+                 tFromCache = tEntry.m_bFromCache,
+                 tCacheRevision = pBatch->m_nCacheRevision](std::uint64_t nOffered)
+                {
+                    if (tWeakController.expired() || tWeakPane.expired() || nOffered != pSnapshot->input_revision)
+                    {
                         return;
-                    auto* active = Find(*terminal);
+                    }
+                    auto *pActive = Find(*pTerminal);
                     // Esc 已清覆盖层并递增输入代次，不能再以 QueryIsCurrent 检查旧代次。
                     // 仍必须核对会话、历史/验证代次及目录，迟到或撤销的建议不记拒绝。
-                    if (active && active->generation == generation &&
-                        active->history_query_serial == serial && !active->history_revoked &&
-                        active->validation_generation == validation_generation &&
-                        active->state.load(std::memory_order_acquire) ==
-                            PaneConnectionState::Connected &&
-                        command_history && command_history->preferences().enabled &&
-                        command_history->revision() == revision &&
-                        (!from_cache ||
-                         (cached_paths && cached_paths->revision() == cache_revision)) &&
-                        terminal->completion_working_directory() == snapshot->directory &&
-                        terminal->transport_snapshot().generation == snapshot->transport.generation)
-                        completion_feedback.Reject(feedback);
+                    if (pActive && pActive->m_nGeneration == nGeneration && pActive->m_nHistoryQuerySerial == nSerial &&
+                        !pActive->m_bHistoryRevoked && pActive->m_nValidationGeneration == nValidationGeneration &&
+                        pActive->m_tState.load(std::memory_order_acquire) == PaneConnectionState::Connected &&
+                        m_pCommandHistory && m_pCommandHistory->preferences().enabled &&
+                        m_pCommandHistory->revision() == nRevision &&
+                        (!tFromCache || (m_pCachedPaths && m_pCachedPaths->revision() == tCacheRevision)) &&
+                        pTerminal->completion_working_directory() == pSnapshot->directory &&
+                        pTerminal->transport_snapshot().generation == pSnapshot->transport.generation)
+                    {
+                        m_tCompletionFeedback.Reject(tFeedback);
+                    }
                 });
-            candidates.back().expires_at = expires_at;
+            arCandidates.back().expires_at = tExpiresAt;
         }
-        pane.has_path_suggestions = has_paths;
-        terminal->SetCompletionSuggestions(
-            std::move(candidates), snapshot->input_revision, snapshot->prefix);
+        tPane.m_bHasPathSuggestions = bHasPaths;
+        pTerminal->SetCompletionSuggestions(std::move(arCandidates), pSnapshot->input_revision, pSnapshot->prefix);
     }
 
     // 逐批补足排序靠前的有效候选。每批5目标、整轮32目标，2秒后不再开启新批次。
-    void ContinuePathValidation(PaneSession& pane,
-                                std::uint64_t generation,
-                                std::uint64_t serial,
-                                std::uint64_t revision,
-                                std::uint64_t validation_generation,
-                                std::shared_ptr<ui::TerminalCompletionSnapshot> snapshot,
-                                std::shared_ptr<CompletionCandidateBatch> batch,
-                                std::shared_ptr<int> query_lifetime) {
-        if (!QueryIsCurrent(pane, generation, serial, revision, validation_generation, *snapshot)) {
-            PublishCandidates(pane,
-                              generation,
-                              serial,
-                              revision,
-                              validation_generation,
-                              snapshot,
-                              batch,
-                              {},
-                              true);
+    void ContinuePathValidation(PaneSession &tPane,
+                                std::uint64_t nGeneration,
+                                std::uint64_t nSerial,
+                                std::uint64_t nRevision,
+                                std::uint64_t nValidationGeneration,
+                                std::shared_ptr<ui::TerminalCompletionSnapshot> pSnapshot,
+                                std::shared_ptr<TCompletionCandidateBatch> pBatch,
+                                std::shared_ptr<int> pQueryLifetime)
+    {
+        if (!QueryIsCurrent(tPane, nGeneration, nSerial, nRevision, nValidationGeneration, *pSnapshot))
+        {
+            PublishCandidates(
+                tPane, nGeneration, nSerial, nRevision, nValidationGeneration, pSnapshot, pBatch, {}, true);
             return;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (batch->deadline == std::chrono::steady_clock::time_point{})
-            batch->deadline = now + std::chrono::seconds(2);
-        auto indices =
-            batch->NextTargets(cached_paths && cached_paths->revision() == batch->cache_revision);
-        const bool final = indices.empty() || now >= batch->deadline;
-        PublishCandidates(pane,
-                          generation,
-                          serial,
-                          revision,
-                          validation_generation,
-                          snapshot,
-                          batch,
-                          batch->Validated(),
-                          final,
-                          batch->first_checked);
-        if (final)
+        const auto tNow = std::chrono::steady_clock::now();
+        if (pBatch->m_tDeadline == std::chrono::steady_clock::time_point{})
+        {
+            pBatch->m_tDeadline = tNow + std::chrono::seconds(2);
+        }
+        auto tIndices = pBatch->NextTargets(m_pCachedPaths && m_pCachedPaths->revision() == pBatch->m_nCacheRevision);
+        const bool bFinal = tIndices.empty() || tNow >= pBatch->m_tDeadline;
+        PublishCandidates(tPane,
+                          nGeneration,
+                          nSerial,
+                          nRevision,
+                          nValidationGeneration,
+                          pSnapshot,
+                          pBatch,
+                          pBatch->Validated(),
+                          bFinal,
+                          pBatch->m_tFirstChecked);
+        if (bFinal)
+        {
             return;
-        std::vector<CompletionValidationTarget> targets;
-        for (auto i : indices)
-            targets.push_back(batch->targets[i]);
-        const std::weak_ptr weak_controller = callback_lifetime;
-        const std::weak_ptr weak_pane = pane.lifetime;
-        auto* terminal = pane.terminal;
-        const bool accepted = completion_validation->Request(
-            pane.completion_pane_id,
-            {pane.profile, pane.history_context, 0},
-            std::move(targets),
+        }
+        std::vector<CompletionValidationTarget> arTargets;
+        for (auto tI : tIndices)
+        {
+            arTargets.push_back(pBatch->m_arTargets[tI]);
+        }
+        const std::weak_ptr tWeakController = m_pCallbackLifetime;
+        const std::weak_ptr tWeakPane = tPane.m_pLifetime;
+        auto *pTerminal = tPane.m_pTerminal;
+        const bool bAccepted = m_pCompletionValidation->Request(
+            tPane.m_nCompletionPaneId,
+            {tPane.m_tProfile, tPane.m_tHistoryContext, 0},
+            std::move(arTargets),
             [this,
-             weak_controller,
-             weak_pane,
-             terminal,
-             generation,
-             serial,
-             revision,
-             validation_generation,
-             snapshot,
-             batch,
-             query_lifetime,
-             indices = std::move(indices)](auto result) {
-                if (weak_controller.expired() || weak_pane.expired())
-                    return;
-                auto* active = Find(*terminal);
-                if (!active)
-                    return;
-                if (!QueryIsCurrent(
-                        *active, generation, serial, revision, validation_generation, *snapshot)) {
-                    PublishCandidates(*active,
-                                      generation,
-                                      serial,
-                                      revision,
-                                      validation_generation,
-                                      snapshot,
-                                      batch,
-                                      {},
-                                      true);
+             tWeakController,
+             tWeakPane,
+             pTerminal,
+             nGeneration,
+             nSerial,
+             nRevision,
+             nValidationGeneration,
+             pSnapshot,
+             pBatch,
+             pQueryLifetime,
+             tIndices = std::move(tIndices)](auto tResult)
+            {
+                if (tWeakController.expired() || tWeakPane.expired())
+                {
                     return;
                 }
-                active->home_query_lifetime.reset();
-                if (result.status && result.valid.size() == indices.size()) {
-                    if (batch->first_checked == std::chrono::steady_clock::time_point{})
-                        batch->first_checked = result.validated_at;
+                auto *pActive = Find(*pTerminal);
+                if (!pActive)
+                {
+                    return;
+                }
+                if (!QueryIsCurrent(*pActive, nGeneration, nSerial, nRevision, nValidationGeneration, *pSnapshot))
+                {
+                    PublishCandidates(
+                        *pActive, nGeneration, nSerial, nRevision, nValidationGeneration, pSnapshot, pBatch, {}, true);
+                    return;
+                }
+                pActive->m_pHomeQueryLifetime.reset();
+                if (tResult.status && tResult.valid.size() == tIndices.size())
+                {
+                    if (pBatch->m_tFirstChecked == std::chrono::steady_clock::time_point{})
+                    {
+                        pBatch->m_tFirstChecked = tResult.validated_at;
+                    }
                     else
-                        batch->first_checked =
-                            (std::min)(batch->first_checked, result.validated_at);
-                    for (std::size_t n = 0; n < indices.size(); ++n) {
-                        batch->checked[indices[n]] = result.valid[n] ? 1 : 0;
-                        batch->checked_at[indices[n]] = result.validated_at;
+                    {
+                        pBatch->m_tFirstChecked = (std::min)(pBatch->m_tFirstChecked, tResult.validated_at);
                     }
-                    if (!result.verified_home.empty() && result.verified_home.front() == '/' &&
-                        active->completion_home != result.verified_home) {
-                        active->completion_home = std::move(result.verified_home);
-                        terminal->SetCompletionVerifiedHomeDirectory(active->completion_home);
+                    for (std::size_t nN = 0; nN < tIndices.size(); ++nN)
+                    {
+                        pBatch->m_arChecked[tIndices[nN]] = tResult.valid[nN] ? 1 : 0;
+                        pBatch->m_arCheckedAt[tIndices[nN]] = tResult.validated_at;
                     }
-                    ContinuePathValidation(*active,
-                                           generation,
-                                           serial,
-                                           revision,
-                                           validation_generation,
-                                           snapshot,
-                                           batch,
-                                           query_lifetime);
-                } else {
-                    PublishCandidates(*active,
-                                      generation,
-                                      serial,
-                                      revision,
-                                      validation_generation,
-                                      snapshot,
-                                      batch,
-                                      batch->Validated(),
+                    if (!tResult.verified_home.empty() && tResult.verified_home.front() == '/' &&
+                        pActive->m_sCompletionHome != tResult.verified_home)
+                    {
+                        pActive->m_sCompletionHome = std::move(tResult.verified_home);
+                        pTerminal->SetCompletionVerifiedHomeDirectory(pActive->m_sCompletionHome);
+                    }
+                    ContinuePathValidation(*pActive,
+                                           nGeneration,
+                                           nSerial,
+                                           nRevision,
+                                           nValidationGeneration,
+                                           pSnapshot,
+                                           pBatch,
+                                           pQueryLifetime);
+                }
+                else
+                {
+                    PublishCandidates(*pActive,
+                                      nGeneration,
+                                      nSerial,
+                                      nRevision,
+                                      nValidationGeneration,
+                                      pSnapshot,
+                                      pBatch,
+                                      pBatch->Validated(),
                                       true,
-                                      batch->first_checked);
+                                      pBatch->m_tFirstChecked);
                 }
             });
-        if (!accepted)
-            PublishCandidates(pane,
-                              generation,
-                              serial,
-                              revision,
-                              validation_generation,
-                              snapshot,
-                              batch,
-                              batch->Validated(),
+        if (!bAccepted)
+        {
+            PublishCandidates(tPane,
+                              nGeneration,
+                              nSerial,
+                              nRevision,
+                              nValidationGeneration,
+                              pSnapshot,
+                              pBatch,
+                              pBatch->Validated(),
                               true,
-                              batch->first_checked);
+                              pBatch->m_tFirstChecked);
+        }
     }
 
     // 补全协调 4/4：合并历史/目录缓存/内置命令，排序去重后执行本轮元数据校验。
-    void QueryHistoryImpl(PaneSession& pane) {
-        if (!command_history || !command_history->preferences().enabled || pane.history_revoked ||
-            pane.history_context.server_id.empty() || pane.input->state().activity_exhausted ||
-            pane.state.load(std::memory_order_acquire) != PaneConnectionState::Connected)
-            return;
-        auto captured = pane.terminal->CaptureClientCompletion();
-        if (!captured) {
-            pane.CancelHistoryQuery();
+    void QueryHistoryImpl(PaneSession &tPane)
+    {
+        if (!m_pCommandHistory || !m_pCommandHistory->preferences().enabled || tPane.m_bHistoryRevoked ||
+            tPane.m_tHistoryContext.server_id.empty() || tPane.m_pInput->state().activity_exhausted ||
+            tPane.m_tState.load(std::memory_order_acquire) != PaneConnectionState::Connected)
+        {
             return;
         }
-        if (pane.history_query_pending && !pane.history_query_lifetime.expired() &&
-            pane.history_query_snapshot &&
-            pane.history_query_snapshot->input_revision == captured->input_revision &&
-            pane.history_query_snapshot->directory == captured->directory)
+        auto tCaptured = tPane.m_pTerminal->CaptureClientCompletion();
+        if (!tCaptured)
+        {
+            tPane.CancelHistoryQuery();
             return;
-        pane.CancelHistoryQuery();
-        auto snapshot = std::make_shared<ui::TerminalCompletionSnapshot>(std::move(*captured));
-        auto prefix = WideToUtf8(snapshot->prefix);
-        SecretTextGuard prefix_guard{prefix};
+        }
+        if (tPane.m_bHistoryQueryPending && !tPane.m_pHistoryQueryLifetime.expired() && tPane.m_pHistoryQuerySnapshot &&
+            tPane.m_pHistoryQuerySnapshot->input_revision == tCaptured->input_revision &&
+            tPane.m_pHistoryQuerySnapshot->directory == tCaptured->directory)
+        {
+            return;
+        }
+        tPane.CancelHistoryQuery();
+        auto tSnapshot = std::make_shared<ui::TerminalCompletionSnapshot>(std::move(*tCaptured));
+        auto tPrefix = WideToUtf8(tSnapshot->prefix);
+        SecretTextGuard tPrefixGuard{tPrefix};
         // 只在路径语义确实需要 home 时建元数据连接；普通命令和空提示符不触网。
         // 用虚拟绝对目录做纯语法探测，不执行命令，也不把探测结果用于实际验证。
-        if (pane.completion_home.empty() &&
-            (!snapshot->directory.usable() || prefix.find('~') != std::string::npos)) {
-            auto probe = prefix + "__slink_path_probe__";
-            SecretTextGuard wipe_probe{probe};
-            const auto paths = terminal::AnalyzeCompletionPathTargets(
-                probe,
-                {"/", terminal::WorkingDirectoryConfidence::Explicit, 0},
-                "/__slink_home_a__");
-            const auto alternate = terminal::AnalyzeCompletionPathTargets(
-                probe,
-                {"/", terminal::WorkingDirectoryConfidence::Explicit, 0},
-                "/__slink_home_b__");
-            bool needs_home{};
-            for (std::size_t index = 0; index < paths.size(); ++index)
-                if (paths[index].kind != terminal::CompletionPathKind::Unsupported &&
-                    ((paths[index].relative && !snapshot->directory.usable()) ||
-                     (index < alternate.size() && paths[index].path != alternate[index].path)))
-                    needs_home = true;
-            if (needs_home)
-                EnsureCompletionHome(pane);
+        if (tPane.m_sCompletionHome.empty() &&
+            (!tSnapshot->directory.usable() || tPrefix.find('~') != std::string::npos))
+        {
+            auto tProbe = tPrefix + "__slink_path_probe__";
+            SecretTextGuard tWipeProbe{tProbe};
+            const auto tPaths = terminal::AnalyzeCompletionPathTargets(
+                tProbe, {"/", terminal::WorkingDirectoryConfidence::Explicit, 0}, "/__slink_home_a__");
+            const auto tAlternate = terminal::AnalyzeCompletionPathTargets(
+                tProbe, {"/", terminal::WorkingDirectoryConfidence::Explicit, 0}, "/__slink_home_b__");
+            bool bNeedsHome{};
+            for (std::size_t nIndex = 0; nIndex < tPaths.size(); ++nIndex)
+            {
+                if (tPaths[nIndex].kind != terminal::CompletionPathKind::Unsupported &&
+                    ((tPaths[nIndex].relative && !tSnapshot->directory.usable()) ||
+                     (nIndex < tAlternate.size() && tPaths[nIndex].path != tAlternate[nIndex].path)))
+                {
+                    bNeedsHome = true;
+                }
+            }
+            if (bNeedsHome)
+            {
+                EnsureCompletionHome(tPane);
+            }
         }
-        const auto generation = pane.generation;
-        const auto revision = command_history->revision();
-        const auto validation_generation = pane.validation_generation;
-        const auto serial = ++pane.history_query_serial;
-        const std::weak_ptr weak_controller = callback_lifetime;
-        const std::weak_ptr weak_pane = pane.lifetime;
-        auto* terminal = pane.terminal;
-        const auto query_lifetime = std::make_shared<int>(0);
-        pane.history_query_lifetime = query_lifetime;
-        pane.history_query_snapshot = snapshot;
-        pane.history_query_pending = true;
-        const auto query_cancel = std::make_shared<std::atomic_bool>(false);
-        pane.history_query_cancel = query_cancel;
-        const bool queued = command_history->Suggest(
-            terminal::HistorySuggestionScope{pane.history_context},
-            snapshot->directory.path,
-            prefix,
+        const auto tGeneration = tPane.m_nGeneration;
+        const auto tRevision = m_pCommandHistory->revision();
+        const auto tValidationGeneration = tPane.m_nValidationGeneration;
+        const auto tSerial = ++tPane.m_nHistoryQuerySerial;
+        const std::weak_ptr tWeakController = m_pCallbackLifetime;
+        const std::weak_ptr tWeakPane = tPane.m_pLifetime;
+        auto *pTerminal = tPane.m_pTerminal;
+        const auto tQueryLifetime = std::make_shared<int>(0);
+        tPane.m_pHistoryQueryLifetime = tQueryLifetime;
+        tPane.m_pHistoryQuerySnapshot = tSnapshot;
+        tPane.m_bHistoryQueryPending = true;
+        const auto tQueryCancel = std::make_shared<std::atomic_bool>(false);
+        tPane.m_pHistoryQueryCancel = tQueryCancel;
+        const bool bQueued = m_pCommandHistory->Suggest(
+            terminal::HistorySuggestionScope{tPane.m_tHistoryContext},
+            tSnapshot->directory.path,
+            tPrefix,
             [this,
-             weak_controller,
-             weak_pane,
-             terminal,
-             generation,
-             revision,
-             serial,
-             validation_generation,
-             snapshot,
-             query_cancel,
-             query_lifetime,
-             dispatcher = ui_dispatcher](auto result) mutable {
-                HistoryResultGuard wipe{result};
-                if (weak_controller.expired() || weak_pane.expired() || query_cancel->load())
+             tWeakController,
+             tWeakPane,
+             pTerminal,
+             tGeneration,
+             tRevision,
+             tSerial,
+             tValidationGeneration,
+             tSnapshot,
+             tQueryCancel,
+             tQueryLifetime,
+             tDispatcher = m_pUiDispatcher](auto tResult) mutable
+            {
+                THistoryResultGuard tWipe{tResult};
+                if (tWeakController.expired() || tWeakPane.expired() || tQueryCancel->load())
+                {
                     return;
-                auto reply = std::make_shared<HistorySuggestionReply>(std::move(result));
-                dispatcher->post([this,
-                                  weak_controller,
-                                  weak_pane,
-                                  terminal,
-                                  generation,
-                                  revision,
-                                  serial,
-                                  validation_generation,
-                                  snapshot,
-                                  query_lifetime,
-                                  reply]() {
-                    if (weak_controller.expired() || weak_pane.expired())
-                        return;
-                    auto* current = Find(*terminal);
-                    if (!current || current->generation != generation ||
-                        current->history_query_serial != serial)
-                        return;
-                    if (!QueryIsCurrent(*current,
-                                        generation,
-                                        serial,
-                                        revision,
-                                        validation_generation,
-                                        *snapshot)) {
-                        current->history_query_pending = false;
-                        current->history_query_snapshot.reset();
-                        terminal->RequestCompletionQuery();
-                        return;
-                    }
-                    auto prefix = WideToUtf8(snapshot->prefix);
-                    SecretTextGuard prefix_guard{prefix};
-                    auto batch = std::make_shared<CompletionCandidateBatch>();
-                    // 先确定缓存来源，防止重复历史优先入队后丢失末参数的路径语义。
-                    std::vector<std::string> cached_candidates;
-                    CommandCandidatesGuard wipe_cached{cached_candidates};
-                    if (cached_paths) {
-                        batch->cache_revision = cached_paths->revision();
-                        cached_candidates = cached_paths->Suggest(
-                            current->history_context, prefix, snapshot->directory.path, 32);
-                        if (batch->cache_revision != cached_paths->revision()) {
-                            for (auto& command : cached_candidates)
-                                SecureZeroMemory(command.data(), command.size());
-                            cached_candidates.clear();
+                }
+                auto tReply = std::make_shared<THistorySuggestionReply>(std::move(tResult));
+                tDispatcher->post(
+                    [this,
+                     tWeakController,
+                     tWeakPane,
+                     pTerminal,
+                     tGeneration,
+                     tRevision,
+                     tSerial,
+                     tValidationGeneration,
+                     tSnapshot,
+                     tQueryLifetime,
+                     tReply]()
+                    {
+                        if (tWeakController.expired() || tWeakPane.expired())
+                        {
+                            return;
                         }
-                    }
-                    struct RankedInput {
-                        const std::string* command{};
-                        bool from_cache{}, from_history{}, same_directory{};
-                        std::string_view origin_directory;
-                        terminal::CompletionRankingFeedback::Token feedback;
-                        std::uint8_t penalty{}, frequency{};
-                        std::int64_t last_used{};
-                    };
-                    std::vector<RankedInput> inputs;
-                    inputs.reserve(terminal::CommandHistoryService::kMaximumSuggestionCandidates +
-                                   cached_candidates.size() + 5);
-                    const auto add_input = [&](const std::string& command,
-                                               bool from_cache,
-                                               std::string_view origin,
-                                               bool from_history = false,
-                                               std::uint64_t uses = 1,
-                                               std::int64_t last_used = 0) {
-                        const bool same_directory =
-                            !snapshot->directory.path.empty() && origin == snapshot->directory.path;
-                        const auto existing = std::ranges::find_if(inputs, [&](const auto& item) {
-                            return *item.command == command;
-                        });
-                        // 先合并来源，避免重复命令反复散列/转码。缓存来源仍须保留，
-                        // 不能因另一目录的同名历史排在前面，就丢掉当前目录的有效候选。
-                        if (existing != inputs.end()) {
-                            existing->from_cache |= from_cache;
-                            if (same_directory && !existing->same_directory) {
-                                existing->origin_directory = origin;
-                                existing->from_history = from_history;
+                        auto *pCurrent = Find(*pTerminal);
+                        if (!pCurrent || pCurrent->m_nGeneration != tGeneration ||
+                            pCurrent->m_nHistoryQuerySerial != tSerial)
+                        {
+                            return;
+                        }
+                        if (!QueryIsCurrent(
+                                *pCurrent, tGeneration, tSerial, tRevision, tValidationGeneration, *tSnapshot))
+                        {
+                            pCurrent->m_bHistoryQueryPending = false;
+                            pCurrent->m_pHistoryQuerySnapshot.reset();
+                            pTerminal->RequestCompletionQuery();
+                            return;
+                        }
+                        auto tPrefix = WideToUtf8(tSnapshot->prefix);
+                        SecretTextGuard tPrefixGuard{tPrefix};
+                        auto tBatch = std::make_shared<TCompletionCandidateBatch>();
+                        // 先确定缓存来源，防止重复历史优先入队后丢失末参数的路径语义。
+                        std::vector<std::string> arCachedCandidates;
+                        TCommandCandidatesGuard tWipeCached{arCachedCandidates};
+                        if (m_pCachedPaths)
+                        {
+                            tBatch->m_nCacheRevision = m_pCachedPaths->revision();
+                            arCachedCandidates = m_pCachedPaths->Suggest(
+                                pCurrent->m_tHistoryContext, tPrefix, tSnapshot->directory.path, 32);
+                            if (tBatch->m_nCacheRevision != m_pCachedPaths->revision())
+                            {
+                                for (auto &tCommand : arCachedCandidates)
+                                {
+                                    SecureZeroMemory(tCommand.data(), tCommand.size());
+                                }
+                                arCachedCandidates.clear();
                             }
-                            existing->same_directory |= same_directory;
-                            existing->frequency = std::max(
-                                existing->frequency, terminal::CompletionFrequencyWeight(uses));
-                            existing->last_used = std::max(existing->last_used, last_used);
+                        }
+                        struct RankedInput
+                        {
+                            const std::string *m_pCommand{};
+                            bool m_bFromCache{};
+                            bool m_bFromHistory{};
+                            bool m_bSameDirectory{};
+                            std::string_view m_sOriginDirectory;
+                            terminal::CompletionRankingFeedback::Token m_tFeedback;
+                            std::uint8_t m_nPenalty{};
+                            std::uint8_t m_nFrequency{};
+                            std::int64_t m_nLastUsed{};
+                        };
+                        std::vector<RankedInput> arInputs;
+                        arInputs.reserve(terminal::CommandHistoryService::kMaximumSuggestionCandidates +
+                                         arCachedCandidates.size() + 5);
+                        const auto tAddInput = [&](const std::string &sCommand,
+                                                   bool bFromCache,
+                                                   std::string_view sOrigin,
+                                                   bool bFromHistory = false,
+                                                   std::uint64_t nUses = 1,
+                                                   std::int64_t nLastUsed = 0)
+                        {
+                            const bool bSameDirectory =
+                                !tSnapshot->directory.path.empty() && sOrigin == tSnapshot->directory.path;
+                            const auto tExisting = std::ranges::find_if(arInputs,
+                                                                        [&](const auto &tItem)
+                                                                        {
+                                                                            return *tItem.m_pCommand == sCommand;
+                                                                        });
+                            // 先合并来源，避免重复命令反复散列/转码。缓存来源仍须保留，
+                            // 不能因另一目录的同名历史排在前面，就丢掉当前目录的有效候选。
+                            if (tExisting != arInputs.end())
+                            {
+                                tExisting->m_bFromCache |= bFromCache;
+                                if (bSameDirectory && !tExisting->m_bSameDirectory)
+                                {
+                                    tExisting->m_sOriginDirectory = sOrigin;
+                                    tExisting->m_bFromHistory = bFromHistory;
+                                }
+                                tExisting->m_bSameDirectory |= bSameDirectory;
+                                tExisting->m_nFrequency =
+                                    std::max(tExisting->m_nFrequency, terminal::CompletionFrequencyWeight(nUses));
+                                tExisting->m_nLastUsed = std::max(tExisting->m_nLastUsed, nLastUsed);
+                                return;
+                            }
+                            arInputs.push_back({&sCommand,
+                                                bFromCache,
+                                                bFromHistory,
+                                                bSameDirectory,
+                                                sOrigin,
+                                                {},
+                                                0,
+                                                terminal::CompletionFrequencyWeight(nUses),
+                                                nLastUsed});
+                        };
+                        if (tReply->m_arResult)
+                        {
+                            for (const auto &tItem : tReply->m_arResult.value())
+                            {
+                                tAddInput(tItem.command,
+                                          std::ranges::find(arCachedCandidates, tItem.command) !=
+                                              arCachedCandidates.end(),
+                                          tItem.cwd,
+                                          true,
+                                          tItem.use_count,
+                                          tItem.last_used);
+                            }
+                        }
+                        for (const auto &tItem : arCachedCandidates)
+                        {
+                            tAddInput(tItem, true, {});
+                        }
+                        auto tBuiltins = terminal::CompleteBuiltinCommands(tPrefix, 5);
+                        TCommandCandidatesGuard tWipeBuiltins{tBuiltins};
+                        for (const auto &tItem : tBuiltins)
+                        {
+                            tAddInput(tItem, false, {});
+                        }
+                        std::vector<std::string_view> arRankingCommands;
+                        arRankingCommands.reserve(arInputs.size());
+                        for (const auto &tItem : arInputs)
+                        {
+                            arRankingCommands.emplace_back(*tItem.m_pCommand);
+                        }
+                        const auto tFeedback = m_tCompletionFeedback.EvaluateBatch(
+                            pCurrent->m_tHistoryContext, tSnapshot->directory.path, arRankingCommands);
+                        if (tFeedback.size() == arInputs.size())
+                        {
+                            for (std::size_t nIndex = 0; nIndex < arInputs.size(); ++nIndex)
+                            {
+                                arInputs[nIndex].m_tFeedback = tFeedback[nIndex].token;
+                                arInputs[nIndex].m_nPenalty = tFeedback[nIndex].penalty;
+                            }
+                        }
+                        // 先对全部来源排序，再分配最多五个元数据目标。否则被拒绝的路径可能
+                        // 先耗尽校验预算，导致权重更高的候选根本没有机会参与本轮查询。
+                        std::stable_sort(arInputs.begin(),
+                                         arInputs.end(),
+                                         [](const auto &tA, const auto &tB)
+                                         {
+                                             if (tA.m_nPenalty != tB.m_nPenalty)
+                                             {
+                                                 return tA.m_nPenalty < tB.m_nPenalty;
+                                             }
+                                             if (tA.m_bSameDirectory != tB.m_bSameDirectory)
+                                             {
+                                                 return tA.m_bSameDirectory;
+                                             }
+                                             if (tA.m_nFrequency != tB.m_nFrequency)
+                                             {
+                                                 return tA.m_nFrequency > tB.m_nFrequency;
+                                             }
+                                             return tA.m_nLastUsed > tB.m_nLastUsed;
+                                         });
+                        // 来源已被各自配额限制；一次预留避免增长时反复分配/搬移命令正文。
+                        tBatch->m_arEntries.reserve(arInputs.size());
+                        std::size_t nGenericCount{};
+                        const auto tAppend = [&](const std::string &sCandidate,
+                                                 bool bFromCache,
+                                                 std::string_view sOriginDirectory,
+                                                 bool bFromHistory,
+                                                 const terminal::CompletionRankingFeedback::Token &tFeedback)
+                        {
+                            if (!sCandidate.starts_with(tPrefix) || sCandidate.size() <= tPrefix.size() ||
+                                std::ranges::any_of(tBatch->m_arEntries,
+                                                    [&](const auto &tItem)
+                                                    {
+                                                        return tItem.m_sCommand == sCandidate;
+                                                    }))
+                            {
+                                return;
+                            }
+                            auto tSuffix = Utf8ToWide(std::string_view(sCandidate).substr(tPrefix.size()));
+                            TSecretWideTextGuard tSuffixWipe{tSuffix};
+                            if (!pTerminal->CanDisplayCompletionSuggestion(tSuffix))
+                            {
+                                return;
+                            }
+                            const auto tPaths = terminal::AnalyzeCompletionPathTargets(
+                                sCandidate, tSnapshot->directory, pCurrent->m_sCompletionHome, bFromCache);
+                            // 不完整输入（例如尚未闭合的引号）可能无法作前缀语法探测，
+                            // 此时由完整历史候选确认确实缺 home，再按需发起引导。
+                            if (pCurrent->m_sCompletionHome.empty() &&
+                                std::ranges::any_of(tPaths,
+                                                    [](const auto &tPath)
+                                                    {
+                                                        return tPath.kind !=
+                                                                   terminal::CompletionPathKind::Unsupported &&
+                                                               tPath.kind != terminal::CompletionPathKind::None &&
+                                                               tPath.path.empty();
+                                                    }))
+                            {
+                                EnsureCompletionHome(*pCurrent);
+                            }
+                            if (tPaths.size() > 5 ||
+                                std::ranges::any_of(tPaths,
+                                                    [](const auto &tPath)
+                                                    {
+                                                        return tPath.kind ==
+                                                                   terminal::CompletionPathKind::Unsupported ||
+                                                               tPath.path.empty();
+                                                    }))
+                            {
+                                return;
+                            }
+                            std::array<std::optional<std::size_t>, 5> arValidationIndices{};
+                            if (!tPaths.empty())
+                            {
+                                if (bFromHistory && !bFromCache &&
+                                    std::ranges::any_of(tPaths,
+                                                        [](const auto &tPath)
+                                                        {
+                                                            return tPath.relative;
+                                                        }) &&
+                                    (sOriginDirectory.empty() || sOriginDirectory != tSnapshot->directory.path))
+                                {
+                                    return;
+                                }
+                                if (!tBatch->AddTargets(tPaths, arValidationIndices))
+                                {
+                                    return;
+                                }
+                            }
+                            else if (nGenericCount >= 5)
+                            {
+                                return;
+                            }
+                            else
+                            {
+                                ++nGenericCount;
+                            }
+                            auto &tEntry = tBatch->m_arEntries.emplace_back();
+                            tEntry.m_sCommand = sCandidate;
+                            tEntry.m_bFromCache = bFromCache;
+                            tEntry.m_arValidationIndices = arValidationIndices;
+                            tEntry.m_tFeedback = tFeedback;
+                        };
+                        for (const auto &tItem : arInputs)
+                        {
+                            tAppend(*tItem.m_pCommand,
+                                    tItem.m_bFromCache,
+                                    tItem.m_sOriginDirectory,
+                                    tItem.m_bFromHistory,
+                                    tItem.m_tFeedback);
+                        }
+                        if (tBatch->m_arTargets.empty() || !m_pCompletionValidation)
+                        {
+                            PublishCandidates(*pCurrent,
+                                              tGeneration,
+                                              tSerial,
+                                              tRevision,
+                                              tValidationGeneration,
+                                              tSnapshot,
+                                              tBatch,
+                                              {});
                             return;
                         }
-                        inputs.push_back({&command,
-                                          from_cache,
-                                          from_history,
-                                          same_directory,
-                                          origin,
-                                          {},
-                                          0,
-                                          terminal::CompletionFrequencyWeight(uses),
-                                          last_used});
-                    };
-                    if (reply->result)
-                        for (const auto& item : reply->result.value())
-                            add_input(item.command,
-                                      std::ranges::find(cached_candidates, item.command) !=
-                                          cached_candidates.end(),
-                                      item.cwd,
-                                      true,
-                                      item.use_count,
-                                      item.last_used);
-                    for (const auto& item : cached_candidates)
-                        add_input(item, true, {});
-                    auto builtins = terminal::CompleteBuiltinCommands(prefix, 5);
-                    CommandCandidatesGuard wipe_builtins{builtins};
-                    for (const auto& item : builtins)
-                        add_input(item, false, {});
-                    std::vector<std::string_view> ranking_commands;
-                    ranking_commands.reserve(inputs.size());
-                    for (const auto& item : inputs)
-                        ranking_commands.emplace_back(*item.command);
-                    const auto feedback = completion_feedback.EvaluateBatch(
-                        current->history_context, snapshot->directory.path, ranking_commands);
-                    if (feedback.size() == inputs.size())
-                        for (std::size_t index = 0; index < inputs.size(); ++index) {
-                            inputs[index].feedback = feedback[index].token;
-                            inputs[index].penalty = feedback[index].penalty;
-                        }
-                    // 先对全部来源排序，再分配最多五个元数据目标。否则被拒绝的路径可能
-                    // 先耗尽校验预算，导致权重更高的候选根本没有机会参与本轮查询。
-                    std::stable_sort(
-                        inputs.begin(), inputs.end(), [](const auto& a, const auto& b) {
-                            if (a.penalty != b.penalty)
-                                return a.penalty < b.penalty;
-                            if (a.same_directory != b.same_directory)
-                                return a.same_directory;
-                            if (a.frequency != b.frequency)
-                                return a.frequency > b.frequency;
-                            return a.last_used > b.last_used;
-                        });
-                    // 来源已被各自配额限制；一次预留避免增长时反复分配/搬移命令正文。
-                    batch->entries.reserve(inputs.size());
-                    std::size_t generic_count{};
-                    const auto append = [&](const std::string& candidate,
-                                            bool from_cache,
-                                            std::string_view origin_directory,
-                                            bool from_history,
-                                            const terminal::CompletionRankingFeedback::Token&
-                                                feedback) {
-                        if (!candidate.starts_with(prefix) || candidate.size() <= prefix.size() ||
-                            std::ranges::any_of(batch->entries, [&](const auto& item) {
-                                return item.command == candidate;
-                            }))
-                            return;
-                        auto suffix = Utf8ToWide(std::string_view(candidate).substr(prefix.size()));
-                        SecretWideTextGuard suffix_wipe{suffix};
-                        if (!terminal->CanDisplayCompletionSuggestion(suffix))
-                            return;
-                        const auto paths = terminal::AnalyzeCompletionPathTargets(
-                            candidate, snapshot->directory, current->completion_home, from_cache);
-                        // 不完整输入（例如尚未闭合的引号）可能无法作前缀语法探测，
-                        // 此时由完整历史候选确认确实缺 home，再按需发起引导。
-                        if (current->completion_home.empty() &&
-                            std::ranges::any_of(paths, [](const auto& path) {
-                                return path.kind != terminal::CompletionPathKind::Unsupported &&
-                                       path.kind != terminal::CompletionPathKind::None &&
-                                       path.path.empty();
-                            }))
-                            EnsureCompletionHome(*current);
-                        if (paths.size() > 5 || std::ranges::any_of(paths, [](const auto& path) {
-                                return path.kind == terminal::CompletionPathKind::Unsupported ||
-                                       path.path.empty();
-                            }))
-                            return;
-                        std::array<std::optional<std::size_t>, 5> validation_indices{};
-                        if (!paths.empty()) {
-                            if (from_history && !from_cache &&
-                                std::ranges::any_of(paths,
-                                                    [](const auto& path) {
-                                                        return path.relative;
-                                                    }) &&
-                                (origin_directory.empty() ||
-                                 origin_directory != snapshot->directory.path))
-                                return;
-                            if (!batch->AddTargets(paths, validation_indices))
-                                return;
-                        } else if (generic_count >= 5)
-                            return;
-                        else
-                            ++generic_count;
-                        auto& entry = batch->entries.emplace_back();
-                        entry.command = candidate;
-                        entry.from_cache = from_cache;
-                        entry.validation_indices = validation_indices;
-                        entry.feedback = feedback;
-                    };
-                    for (const auto& item : inputs)
-                        append(*item.command,
-                               item.from_cache,
-                               item.origin_directory,
-                               item.from_history,
-                               item.feedback);
-                    if (batch->targets.empty() || !completion_validation) {
-                        PublishCandidates(*current,
-                                          generation,
-                                          serial,
-                                          revision,
-                                          validation_generation,
-                                          snapshot,
-                                          batch,
-                                          {});
-                        return;
-                    }
-                    ContinuePathValidation(*current,
-                                           generation,
-                                           serial,
-                                           revision,
-                                           validation_generation,
-                                           snapshot,
-                                           batch,
-                                           query_lifetime);
-                });
+                        ContinuePathValidation(*pCurrent,
+                                               tGeneration,
+                                               tSerial,
+                                               tRevision,
+                                               tValidationGeneration,
+                                               tSnapshot,
+                                               tBatch,
+                                               tQueryLifetime);
+                    });
             },
             terminal::CommandHistoryService::kMaximumSuggestionCandidates,
-            query_cancel);
-        if (!queued) {
-            pane.history_query_pending = false;
-            pane.history_query_snapshot.reset();
+            tQueryCancel);
+        if (!bQueued)
+        {
+            tPane.m_bHistoryQueryPending = false;
+            tPane.m_pHistoryQuerySnapshot.reset();
         }
     }
 
-    void NotifyState(PaneSession& pane, const ui::ViewPhase phase, std::wstring message = {}) {
-        if (state_callback) {
-            state_callback(*pane.terminal,
-                           {phase, std::move(message), ui::ViewRecoveryAction::None});
+    void NotifyState(PaneSession &tPane, const ui::ViewPhase tPhase, std::wstring sMessage = {})
+    {
+        if (m_tStateCallback)
+        {
+            m_tStateCallback(*tPane.m_pTerminal, {tPhase, std::move(sMessage), ui::ViewRecoveryAction::None});
         }
     }
 
-    void OnAttemptComplete(ui::TerminalControl* terminal,
-                           const std::uint64_t generation,
-                           ssh::ReactorTaskResult result) {
-        if (!terminal)
-            return;
-        auto* pane = Find(*terminal);
-        if (!pane || pane->generation != generation ||
-            pane->state.load(std::memory_order_acquire) == PaneConnectionState::Closing) {
+    void
+    OnAttemptComplete(ui::TerminalControl *pTerminal, const std::uint64_t nGeneration, ssh::ReactorTaskResult tResult)
+    {
+        if (!pTerminal)
+        {
             return;
         }
-        pane->CancelHistoryQuery();
-        pane->history_query_pending = false;
-        pane->history_query_snapshot.reset();
-        if (completion_validation)
-            completion_validation->Cancel(pane->completion_pane_id);
-        ++pane->history_query_serial;
-        pane->history_context = {};
-        pane->terminal->SetCompletionQueryCallback({});
-        pane->terminal->SetOutputResumeCallback({});
-        pane->terminal->EnableClientCompletion(false);
-        if (result.cancelled)
+        auto *pPane = Find(*pTerminal);
+        if (!pPane || pPane->m_nGeneration != nGeneration ||
+            pPane->m_tState.load(std::memory_order_acquire) == PaneConnectionState::Closing)
+        {
             return;
-        pane->state.store(IsNonRetryable(result.status)
-                              ? PaneConnectionState::FailedNonRetryable
-                              : PaneConnectionState::DisconnectedReconnectable,
-                          std::memory_order_release);
-        NotifyState(*pane,
-                    IsNonRetryable(result.status) ? ui::ViewPhase::Error
-                                                  : ui::ViewPhase::Disconnected,
-                    result.status.message());
+        }
+        pPane->CancelHistoryQuery();
+        pPane->m_bHistoryQueryPending = false;
+        pPane->m_pHistoryQuerySnapshot.reset();
+        if (m_pCompletionValidation)
+        {
+            m_pCompletionValidation->Cancel(pPane->m_nCompletionPaneId);
+        }
+        ++pPane->m_nHistoryQuerySerial;
+        pPane->m_tHistoryContext = {};
+        pPane->m_pTerminal->SetCompletionQueryCallback({});
+        pPane->m_pTerminal->SetOutputResumeCallback({});
+        pPane->m_pTerminal->EnableClientCompletion(false);
+        if (tResult.cancelled)
+        {
+            return;
+        }
+        pPane->m_tState.store(IsNonRetryable(tResult.status) ? PaneConnectionState::FailedNonRetryable
+                                                             : PaneConnectionState::DisconnectedReconnectable,
+                              std::memory_order_release);
+        NotifyState(*pPane,
+                    IsNonRetryable(tResult.status) ? ui::ViewPhase::Error : ui::ViewPhase::Disconnected,
+                    tResult.status.message());
     }
 
-    void StartAttempt(PaneSession& pane, const bool reconnecting) {
-        pane.CancelHistoryQuery();
-        pane.terminal->SetCompletionQueryCallback({});
-        pane.terminal->ResetClientCompletionSession();
-        if (!authentication_provider)
+    void StartAttempt(PaneSession &tPane, const bool bReconnecting)
+    {
+        tPane.CancelHistoryQuery();
+        tPane.m_pTerminal->SetCompletionQueryCallback({});
+        tPane.m_pTerminal->ResetClientCompletionSession();
+        if (!m_tAuthenticationProvider)
+        {
             return;
-        const std::weak_ptr<int> authentication_lifetime = callback_lifetime;
-        const std::weak_ptr<int> authentication_pane = pane.lifetime;
-        auto provider = authentication_provider;
-        const auto authentication_profile = pane.profile;
-        auto authentication = provider(*pane.terminal, authentication_profile);
-        if (authentication_lifetime.expired() || authentication_pane.expired())
+        }
+        const std::weak_ptr<int> pAuthenticationLifetime = m_pCallbackLifetime;
+        const std::weak_ptr<int> pAuthenticationPane = tPane.m_pLifetime;
+        auto tProvider = m_tAuthenticationProvider;
+        const auto tAuthenticationProfile = tPane.m_tProfile;
+        auto tAuthentication = tProvider(*tPane.m_pTerminal, tAuthenticationProfile);
+        if (pAuthenticationLifetime.expired() || pAuthenticationPane.expired())
+        {
             return; // 凭据弹窗的模态消息循环可能已关闭此标签或整个控制器。
-        if (!authentication) {
-            if (authentication.status().code() != ErrorCode::cancelled)
-                FeedStatus(pane.terminal, authentication.status().message(), true);
-            pane.state.store(PaneConnectionState::FailedNonRetryable, std::memory_order_release);
-            NotifyState(pane, ui::ViewPhase::Error, authentication.status().message());
+        }
+        if (!tAuthentication)
+        {
+            if (tAuthentication.status().code() != ErrorCode::cancelled)
+            {
+                FeedStatus(tPane.m_pTerminal, tAuthentication.status().message(), true);
+            }
+            tPane.m_tState.store(PaneConnectionState::FailedNonRetryable, std::memory_order_release);
+            NotifyState(tPane, ui::ViewPhase::Error, tAuthentication.status().message());
             return;
         }
-        pane.terminal->SetOutputResumeCallback({});
-        if (pane.reactor) {
-            pane.reactor->shutdown();
-            pane.reactor.reset();
+        tPane.m_pTerminal->SetOutputResumeCallback({});
+        if (tPane.m_pReactor)
+        {
+            tPane.m_pReactor->shutdown();
+            tPane.m_pReactor.reset();
         }
-        pane.history_context = {};
-        pane.history_query_pending = false;
-        ++pane.history_query_serial;
-        pane.terminal->EnableClientCompletion(false);
-        pane.close_requested.store(false, std::memory_order_release);
-        pane.state.store(reconnecting ? PaneConnectionState::Reconnecting
-                                      : PaneConnectionState::Connecting,
-                         std::memory_order_release);
-        const std::uint64_t generation = ++pane.generation;
-        NotifyState(pane, ui::ViewPhase::Connecting);
-        const std::weak_ptr<int> weak_lifetime = callback_lifetime;
-        const std::weak_ptr<int> weak_pane = pane.lifetime;
-        auto notify_state = [this, weak_lifetime, weak_pane, terminal = pane.terminal, generation](
-                                const ui::ViewPhase phase) {
-            ui_dispatcher->post([this, weak_lifetime, weak_pane, terminal, generation, phase] {
-                if (weak_lifetime.expired() || weak_pane.expired()) {
-                    return;
-                }
-                if (auto* current = Find(*terminal); current && current->generation == generation) {
-                    NotifyState(*current, phase);
-                }
-            });
-        };
-        HistoryReadyCallback history_ready = [this,
-                                              weak_lifetime,
-                                              weak_pane,
-                                              terminal = pane.terminal,
-                                              generation,
-                                              dispatcher =
-                                                  ui_dispatcher](terminal::HistoryContext context) {
-            dispatcher->post([this,
-                              weak_lifetime,
-                              weak_pane,
-                              terminal,
-                              generation,
-                              context = std::move(context)]() mutable {
-                if (!weak_lifetime.expired() && !weak_pane.expired())
-                    BindClientHistory(*terminal, generation, std::move(context));
-            });
-        };
-        try {
-            pane.reactor = std::make_unique<ssh::NetworkReactor>(ui_dispatcher);
-            auto* reactor = pane.reactor.get();
-            // 闭包只保留Reactor的weak引用，不捕获Pane/Terminal；迟到通知安全失效。
-            pane.terminal->SetOutputResumeCallback(reactor->make_waker());
-            auto authentication_data =
-                std::make_shared<TerminalAuthentication>(std::move(authentication).value());
-            auto* pane_pointer = &pane;
-            pane.task = pane.reactor->submit(
-                [pane_pointer,
-                 reactor,
-                 profile = pane.profile,
-                 known_hosts = known_hosts,
-                 dispatcher = ui_dispatcher,
-                 approval =
-                     [approve = host_key_approval,
-                      terminal = pane.terminal,
-                      weak_lifetime,
-                      weak_pane](const storage::ServerProfile& profile,
-                                 const ssh::HostKeyInfo& key) {
-                         return !weak_lifetime.expired() && !weak_pane.expired() && approve &&
-                                approve(*terminal, profile, key);
-                     },
-                 current_owner = [terminal = pane.terminal, weak_lifetime, weak_pane]() -> HWND {
-                     return weak_lifetime.expired() || weak_pane.expired()
-                                ? nullptr
-                                : GetAncestor(terminal->hwnd(), GA_ROOT);
-                 },
-                 authentication = std::move(authentication_data),
-                 owner = owner,
-                 reconnecting,
-                 history_ready = std::move(history_ready),
-                 notify_state =
-                     std::move(notify_state)](const ssh::CancellationToken& cancellation) mutable {
-                    return RunTerminalSession(*pane_pointer,
-                                              *reactor,
-                                              cancellation,
-                                              profile,
-                                              known_hosts,
-                                              dispatcher,
-                                              approval,
-                                              std::move(*authentication),
-                                              owner,
-                                              reconnecting,
-                                              notify_state,
-                                              std::move(history_ready),
-                                              {},
-                                              std::move(current_owner));
-                },
-                [this, weak_lifetime, weak_pane, terminal = pane.terminal, generation](
-                    ssh::ReactorTaskResult result) {
-                    if (weak_lifetime.expired() || weak_pane.expired()) {
+        tPane.m_tHistoryContext = {};
+        tPane.m_bHistoryQueryPending = false;
+        ++tPane.m_nHistoryQuerySerial;
+        tPane.m_pTerminal->EnableClientCompletion(false);
+        tPane.m_bCloseRequested.store(false, std::memory_order_release);
+        tPane.m_tState.store(bReconnecting ? PaneConnectionState::Reconnecting : PaneConnectionState::Connecting,
+                             std::memory_order_release);
+        const std::uint64_t nGeneration = ++tPane.m_nGeneration;
+        NotifyState(tPane, ui::ViewPhase::Connecting);
+        const std::weak_ptr<int> pWeakLifetime = m_pCallbackLifetime;
+        const std::weak_ptr<int> pWeakPane = tPane.m_pLifetime;
+        auto tNotifyState =
+            [this, pWeakLifetime, pWeakPane, tTerminal = tPane.m_pTerminal, nGeneration](const ui::ViewPhase tPhase)
+        {
+            m_pUiDispatcher->post(
+                [this, pWeakLifetime, pWeakPane, tTerminal, nGeneration, tPhase]
+                {
+                    if (pWeakLifetime.expired() || pWeakPane.expired())
+                    {
                         return;
                     }
-                    OnAttemptComplete(terminal, generation, std::move(result));
+                    if (auto *pCurrent = Find(*tTerminal); pCurrent && pCurrent->m_nGeneration == nGeneration)
+                    {
+                        NotifyState(*pCurrent, tPhase);
+                    }
                 });
-        } catch (const std::exception& error) {
-            pane.terminal->SetOutputResumeCallback({});
-            pane.state.store(PaneConnectionState::FailedNonRetryable, std::memory_order_release);
-            NotifyState(pane, ui::ViewPhase::Error, L"无法启动 SSH 网络线程");
-            FeedStatus(pane.terminal,
-                       L"无法启动 SSH 网络线程：" + Utf8ToWide(error.what() ? error.what() : ""),
-                       true);
+        };
+        HistoryReadyCallback tHistoryReady =
+            [this, pWeakLifetime, pWeakPane, tTerminal = tPane.m_pTerminal, nGeneration, tDispatcher = m_pUiDispatcher](
+                terminal::HistoryContext tContext)
+        {
+            tDispatcher->post(
+                [this, pWeakLifetime, pWeakPane, tTerminal, nGeneration, tContext = std::move(tContext)]() mutable
+                {
+                    if (!pWeakLifetime.expired() && !pWeakPane.expired())
+                    {
+                        BindClientHistory(*tTerminal, nGeneration, std::move(tContext));
+                    }
+                });
+        };
+        try
+        {
+            tPane.m_pReactor = std::make_unique<ssh::NetworkReactor>(m_pUiDispatcher);
+            auto *pReactor = tPane.m_pReactor.get();
+            // 闭包只保留Reactor的weak引用，不捕获Pane/Terminal；迟到通知安全失效。
+            tPane.m_pTerminal->SetOutputResumeCallback(pReactor->make_waker());
+            auto tAuthenticationData = std::make_shared<TerminalAuthentication>(std::move(tAuthentication).value());
+            auto *pPanePointer = &tPane;
+            tPane.m_tTask = tPane.m_pReactor->submit(
+                [pPanePointer,
+                 pReactor,
+                 tProfile = tPane.m_tProfile,
+                 tKnownHosts = m_sKnownHosts,
+                 tDispatcher = m_pUiDispatcher,
+                 tApproval =
+                     [tApprove = m_tHostKeyApproval, tTerminal = tPane.m_pTerminal, pWeakLifetime, pWeakPane](
+                         const storage::ServerProfile &tProfile, const ssh::HostKeyInfo &tKey)
+                 {
+                     return !pWeakLifetime.expired() && !pWeakPane.expired() && tApprove &&
+                            tApprove(*tTerminal, tProfile, tKey);
+                 },
+                 tCurrentOwner = [tTerminal = tPane.m_pTerminal, pWeakLifetime, pWeakPane]() -> HWND
+                 {
+                     return pWeakLifetime.expired() || pWeakPane.expired() ? nullptr
+                                                                           : GetAncestor(tTerminal->hwnd(), GA_ROOT);
+                 },
+                 tAuthentication = std::move(tAuthenticationData),
+                 tOwner = m_hOwner,
+                 bReconnecting,
+                 tHistoryReady = std::move(tHistoryReady),
+                 tNotifyState = std::move(tNotifyState)](const ssh::CancellationToken &tCancellation) mutable
+                {
+                    return RunTerminalSession(*pPanePointer,
+                                              *pReactor,
+                                              tCancellation,
+                                              tProfile,
+                                              tKnownHosts,
+                                              tDispatcher,
+                                              tApproval,
+                                              std::move(*tAuthentication),
+                                              tOwner,
+                                              bReconnecting,
+                                              tNotifyState,
+                                              std::move(tHistoryReady),
+                                              {},
+                                              std::move(tCurrentOwner));
+                },
+                [this, pWeakLifetime, pWeakPane, tTerminal = tPane.m_pTerminal, nGeneration](
+                    ssh::ReactorTaskResult tResult)
+                {
+                    if (pWeakLifetime.expired() || pWeakPane.expired())
+                    {
+                        return;
+                    }
+                    OnAttemptComplete(tTerminal, nGeneration, std::move(tResult));
+                });
+        }
+        catch (const std::exception &tError)
+        {
+            tPane.m_pTerminal->SetOutputResumeCallback({});
+            tPane.m_tState.store(PaneConnectionState::FailedNonRetryable, std::memory_order_release);
+            NotifyState(tPane, ui::ViewPhase::Error, L"无法启动 SSH 网络线程");
+            FeedStatus(
+                tPane.m_pTerminal, L"无法启动 SSH 网络线程：" + Utf8ToWide(tError.what() ? tError.what() : ""), true);
         }
     }
 
-    bool AdmitInput(PaneSession& pane, const ui::TerminalInputEvent event) {
-        if (event.bytes.empty())
+    bool AdmitInput(PaneSession &tPane, const ui::TerminalInputEvent tEvent)
+    {
+        if (tEvent.bytes.empty())
+        {
             return false;
-        const auto state = pane.state.load(std::memory_order_acquire);
-        if (state == PaneConnectionState::Closing ||
-            state == PaneConnectionState::FailedNonRetryable ||
-            (event.origin == ui::TerminalInputOrigin::Protocol &&
-             state != PaneConnectionState::Connected))
+        }
+        const auto tState = tPane.m_tState.load(std::memory_order_acquire);
+        if (tState == PaneConnectionState::Closing || tState == PaneConnectionState::FailedNonRetryable ||
+            (tEvent.origin == ui::TerminalInputOrigin::Protocol && tState != PaneConnectionState::Connected))
+        {
             return false;
-        const bool invalidates_prompt = event.origin == ui::TerminalInputOrigin::User &&
-                                        (event.bytes == "\r" || event.bytes == "\n");
-        const bool interrupt =
-            event.origin == ui::TerminalInputOrigin::User && event.bytes == "\x03";
-        if (!(interrupt ? pane.input->PushInterrupt()
-                        : pane.input->Push(event.bytes, invalidates_prompt))) {
-            pane.terminal->EnableClientCompletion(false);
-            FeedStatus(pane.terminal, L"断线输入缓存已达到 1 MiB，后续输入已拒绝。", true);
+        }
+        const bool bInvalidatesPrompt =
+            tEvent.origin == ui::TerminalInputOrigin::User && (tEvent.bytes == "\r" || tEvent.bytes == "\n");
+        const bool bInterrupt = tEvent.origin == ui::TerminalInputOrigin::User && tEvent.bytes == "\x03";
+        if (!(bInterrupt ? tPane.m_pInput->PushInterrupt() : tPane.m_pInput->Push(tEvent.bytes, bInvalidatesPrompt)))
+        {
+            tPane.m_pTerminal->EnableClientCompletion(false);
+            FeedStatus(tPane.m_pTerminal, L"断线输入缓存已达到 1 MiB，后续输入已拒绝。", true);
             return false;
         }
         // 入队成功就是回执边界。先唤醒，后续补全缓存失效即使失败也不能延误中断，
         // 更不能向上报告“未入队”导致调用者重复提交。
-        pane.task.notify();
+        tPane.m_tTask.notify();
         // 在入队成功边界撤销，不等待rm/mv结束或Shell下一次返回提示符。
-        if (event.origin == ui::TerminalInputOrigin::User &&
-            (interrupt || event.bytes.find_first_of("\r\n") != std::string_view::npos)) {
-            try {
-                InvalidateRelatedValidation(pane.profile.id, pane.terminal);
-            } catch (...) {
-                OutputDebugStringW(
-                    L"SLink: input accepted; completion invalidation was deferred.\n");
+        if (tEvent.origin == ui::TerminalInputOrigin::User &&
+            (bInterrupt || tEvent.bytes.find_first_of("\r\n") != std::string_view::npos))
+        {
+            try
+            {
+                InvalidateRelatedValidation(tPane.m_tProfile.id, tPane.m_pTerminal);
+            }
+            catch (...)
+            {
+                core::LogWarn(L"SLink: input accepted; completion invalidation was deferred.\n");
             }
         }
-        if (event.origin == ui::TerminalInputOrigin::User &&
-            state == PaneConnectionState::DisconnectedReconnectable) {
-            auto expected = PaneConnectionState::DisconnectedReconnectable;
-            if (pane.state.compare_exchange_strong(
-                    expected, PaneConnectionState::Reconnecting, std::memory_order_acq_rel)) {
-                StartAttempt(pane, true);
+        if (tEvent.origin == ui::TerminalInputOrigin::User && tState == PaneConnectionState::DisconnectedReconnectable)
+        {
+            auto tExpected = PaneConnectionState::DisconnectedReconnectable;
+            if (tPane.m_tState.compare_exchange_strong(
+                    tExpected, PaneConnectionState::Reconnecting, std::memory_order_acq_rel))
+            {
+                StartAttempt(tPane, true);
                 return true;
             }
         }
-        pane.task.notify();
+        tPane.m_tTask.notify();
         return true;
     }
 
-    void Disconnect(ui::TerminalControl& terminal) {
-        core::PerfScope timing("terminal_disconnect");
-        terminal.SetTransportEncodingCallback({});
-        terminal.EnableClientCompletion(false);
-        terminal.SetCompletionQueryCallback({});
-        const auto local = std::find_if(
-            local_sessions.begin(), local_sessions.end(), [&terminal](const auto& value) {
-                return value->terminal() == &terminal;
-            });
-        if (local != local_sessions.end()) {
-            (*local)->Stop();
-            local_sessions.erase(local);
+    void Disconnect(ui::TerminalControl &tTerminal)
+    {
+        core::PerfScope tTiming("terminal_disconnect");
+        tTerminal.SetTransportEncodingCallback({});
+        tTerminal.EnableClientCompletion(false);
+        tTerminal.SetCompletionQueryCallback({});
+        const auto tLocal = std::find_if(m_arLocalSessions.begin(),
+                                         m_arLocalSessions.end(),
+                                         [&tTerminal](const auto &tValue)
+                                         {
+                                             return tValue->terminal() == &tTerminal;
+                                         });
+        if (tLocal != m_arLocalSessions.end())
+        {
+            (*tLocal)->Stop();
+            m_arLocalSessions.erase(tLocal);
         }
-        const auto it =
-            std::find_if(sessions.begin(), sessions.end(), [&terminal](const auto& value) {
-                return value->terminal == &terminal;
-            });
-        if (it == sessions.end()) {
-            terminal.SetInputCallback({});
-            terminal.SetResizeCallback({});
-            terminal.SetOutputResumeCallback({});
+        const auto tIt = std::find_if(m_arSessions.begin(),
+                                      m_arSessions.end(),
+                                      [&tTerminal](const auto &tValue)
+                                      {
+                                          return tValue->m_pTerminal == &tTerminal;
+                                      });
+        if (tIt == m_arSessions.end())
+        {
+            tTerminal.SetInputCallback({});
+            tTerminal.SetResizeCallback({});
+            tTerminal.SetOutputResumeCallback({});
             return;
         }
-        terminal.SetInputCallback({});
-        terminal.SetResizeCallback({});
-        terminal.SetOutputResumeCallback({});
-        auto& pane = **it;
-        pane.CancelHistoryQuery();
-        if (completion_validation)
-            completion_validation->Cancel(pane.completion_pane_id);
-        pane.state.store(PaneConnectionState::Closing, std::memory_order_release);
-        pane.close_requested.store(true, std::memory_order_release);
+        tTerminal.SetInputCallback({});
+        tTerminal.SetResizeCallback({});
+        tTerminal.SetOutputResumeCallback({});
+        auto &tPane = **tIt;
+        tPane.CancelHistoryQuery();
+        if (m_pCompletionValidation)
         {
-            core::PerfScope cancel_timing("terminal_close_cancel");
-            pane.task.notify();
-            pane.task.cancel();
+            m_pCompletionValidation->Cancel(tPane.m_nCompletionPaneId);
         }
-        if (pane.reactor) {
-            core::PerfScope join_timing("terminal_close_join");
-            pane.reactor->shutdown();
+        tPane.m_tState.store(PaneConnectionState::Closing, std::memory_order_release);
+        tPane.m_bCloseRequested.store(true, std::memory_order_release);
+        {
+            core::PerfScope tCancelTiming("terminal_close_cancel");
+            tPane.m_tTask.notify();
+            tPane.m_tTask.cancel();
         }
-        sessions.erase(it);
+        if (tPane.m_pReactor)
+        {
+            core::PerfScope tJoinTiming("terminal_close_join");
+            tPane.m_pReactor->shutdown();
+        }
+        m_arSessions.erase(tIt);
     }
 
-    void Shutdown() {
-        callback_lifetime.reset();
-        while (!local_sessions.empty()) {
-            auto session = std::move(local_sessions.back());
-            local_sessions.pop_back();
-            session->Stop();
+    void Shutdown()
+    {
+        m_pCallbackLifetime.reset();
+        while (!m_arLocalSessions.empty())
+        {
+            auto tSession = std::move(m_arLocalSessions.back());
+            m_arLocalSessions.pop_back();
+            tSession->Stop();
         }
-        while (!sessions.empty())
-            Disconnect(*sessions.back()->terminal);
+        while (!m_arSessions.empty())
+        {
+            Disconnect(*m_arSessions.back()->m_pTerminal);
+        }
     }
 };
 
-TerminalSessionController::TerminalSessionController(
-    HWND owner,
-    std::shared_ptr<ssh::IUiDispatcher> ui_dispatcher,
-    std::filesystem::path known_hosts,
-    AuthenticationProvider authentication_provider,
-    HostKeyApproval host_key_approval)
-    : impl_(std::make_unique<Impl>()) {
-    impl_->owner = owner;
-    impl_->ui_dispatcher = std::move(ui_dispatcher);
-    impl_->known_hosts = std::move(known_hosts);
-    impl_->authentication_provider = std::move(authentication_provider);
-    impl_->host_key_approval = std::move(host_key_approval);
+TerminalSessionController::TerminalSessionController(HWND hOwner,
+                                                     std::shared_ptr<ssh::IUiDispatcher> pUiDispatcher,
+                                                     std::filesystem::path sKnownHosts,
+                                                     AuthenticationProvider tAuthenticationProvider,
+                                                     HostKeyApproval tHostKeyApproval)
+    : m_pImpl(std::make_unique<Impl>())
+{
+    m_pImpl->m_hOwner = hOwner;
+    m_pImpl->m_pUiDispatcher = std::move(pUiDispatcher);
+    m_pImpl->m_sKnownHosts = std::move(sKnownHosts);
+    m_pImpl->m_tAuthenticationProvider = std::move(tAuthenticationProvider);
+    m_pImpl->m_tHostKeyApproval = std::move(tHostKeyApproval);
 }
 
-TerminalSessionController::~TerminalSessionController() {
+TerminalSessionController::~TerminalSessionController()
+{
     Shutdown();
 }
 
-void TerminalSessionController::Connect(ui::TerminalControl& terminal,
-                                        const storage::ServerProfile& profile) {
-    impl_->Disconnect(terminal);
-    if (!ssh::libssh2_enabled()) {
-        FeedStatus(&terminal, L"此构建未启用 libssh2，无法建立真实 SSH 连接。", true);
-        if (impl_->state_callback) {
-            impl_->state_callback(
-                terminal, {ui::ViewPhase::Error, L"未启用 SSH", ui::ViewRecoveryAction::None});
-        }
-        return;
-    }
-    if (!impl_->authentication_provider) {
-        FeedStatus(&terminal, L"没有可用的安全认证提供器。", true);
-        if (impl_->state_callback) {
-            impl_->state_callback(
-                terminal, {ui::ViewPhase::Error, L"无认证提供器", ui::ViewRecoveryAction::None});
-        }
-        return;
-    }
-    auto pane = std::make_unique<PaneSession>(&terminal, profile);
-    auto* pane_pointer = pane.get();
-    terminal.SetInputEnqueueCallback(
-        [controller = impl_.get(), pane_pointer](const ui::TerminalInputEvent event) {
-            return controller->AdmitInput(*pane_pointer, event);
-        });
-    terminal.SetResizeCallback([pane_pointer](std::size_t rows, std::size_t columns) {
-        {
-            std::scoped_lock lock(pane_pointer->command_mutex);
-            pane_pointer->resize = {
-                static_cast<std::uint32_t>(std::clamp<std::size_t>(rows, kMinimumPtyRows, 4096)),
-                static_cast<std::uint32_t>(
-                    std::clamp<std::size_t>(columns, kMinimumPtyColumns, 4096))};
-        }
-        pane_pointer->task.notify();
-    });
+void TerminalSessionController::Connect(ui::TerminalControl &tTerminal, const storage::ServerProfile &tProfile)
+{
+    m_pImpl->Disconnect(tTerminal);
+    if (!ssh::libssh2_enabled())
     {
-        std::scoped_lock lock(pane_pointer->command_mutex);
-        pane_pointer->resize = {static_cast<std::uint32_t>(std::clamp<std::size_t>(
-                                    terminal.rows(), kMinimumPtyRows, 4096)),
-                                static_cast<std::uint32_t>(std::clamp<std::size_t>(
-                                    terminal.columns(), kMinimumPtyColumns, 4096))};
-    }
-
-    impl_->sessions.push_back(std::move(pane));
-    impl_->StartAttempt(*pane_pointer, false);
-}
-
-void TerminalSessionController::ConnectLocalCmd(ui::TerminalControl& terminal) {
-    impl_->Disconnect(terminal);
-    auto session = std::make_unique<LocalTerminalSession>(terminal);
-    if (const Status status = session->Start(); !status) {
-        FeedStatus(&terminal, status.message(), true);
-        if (impl_->state_callback) {
-            impl_->state_callback(
-                terminal, {ui::ViewPhase::Error, status.message(), ui::ViewRecoveryAction::None});
+        FeedStatus(&tTerminal, L"此构建未启用 libssh2，无法建立真实 SSH 连接。", true);
+        if (m_pImpl->m_tStateCallback)
+        {
+            m_pImpl->m_tStateCallback(tTerminal, {ui::ViewPhase::Error, L"未启用 SSH", ui::ViewRecoveryAction::None});
         }
         return;
     }
-    impl_->local_sessions.push_back(std::move(session));
-    if (impl_->state_callback) {
-        impl_->state_callback(terminal, {ui::ViewPhase::Ready, {}, ui::ViewRecoveryAction::None});
+    if (!m_pImpl->m_tAuthenticationProvider)
+    {
+        FeedStatus(&tTerminal, L"没有可用的安全认证提供器。", true);
+        if (m_pImpl->m_tStateCallback)
+        {
+            m_pImpl->m_tStateCallback(tTerminal, {ui::ViewPhase::Error, L"无认证提供器", ui::ViewRecoveryAction::None});
+        }
+        return;
+    }
+    auto tPane = std::make_unique<PaneSession>(&tTerminal, tProfile);
+    auto *pPanePointer = tPane.get();
+    tTerminal.SetInputEnqueueCallback(
+        [tController = m_pImpl.get(), pPanePointer](const ui::TerminalInputEvent tEvent)
+        {
+            return tController->AdmitInput(*pPanePointer, tEvent);
+        });
+    tTerminal.SetResizeCallback(
+        [pPanePointer](std::size_t nRows, std::size_t nColumns)
+        {
+            {
+                std::scoped_lock tLock(pPanePointer->m_tCommandMutex);
+                pPanePointer->m_nResize = {
+                    static_cast<std::uint32_t>(std::clamp<std::size_t>(nRows, nKMinimumPtyRows, 4096)),
+                    static_cast<std::uint32_t>(std::clamp<std::size_t>(nColumns, nKMinimumPtyColumns, 4096))};
+            }
+            pPanePointer->m_tTask.notify();
+        });
+    {
+        std::scoped_lock tLock(pPanePointer->m_tCommandMutex);
+        pPanePointer->m_nResize = {
+            static_cast<std::uint32_t>(std::clamp<std::size_t>(tTerminal.rows(), nKMinimumPtyRows, 4096)),
+            static_cast<std::uint32_t>(std::clamp<std::size_t>(tTerminal.columns(), nKMinimumPtyColumns, 4096))};
+    }
+
+    m_pImpl->m_arSessions.push_back(std::move(tPane));
+    m_pImpl->StartAttempt(*pPanePointer, false);
+}
+
+void TerminalSessionController::ConnectLocalCmd(ui::TerminalControl &tTerminal)
+{
+    m_pImpl->Disconnect(tTerminal);
+    auto tSession = std::make_unique<LocalTerminalSession>(tTerminal);
+    if (const Status tStatus = tSession->Start(); !tStatus)
+    {
+        FeedStatus(&tTerminal, tStatus.message(), true);
+        if (m_pImpl->m_tStateCallback)
+        {
+            m_pImpl->m_tStateCallback(tTerminal,
+                                      {ui::ViewPhase::Error, tStatus.message(), ui::ViewRecoveryAction::None});
+        }
+        return;
+    }
+    m_pImpl->m_arLocalSessions.push_back(std::move(tSession));
+    if (m_pImpl->m_tStateCallback)
+    {
+        m_pImpl->m_tStateCallback(tTerminal, {ui::ViewPhase::Ready, {}, ui::ViewRecoveryAction::None});
     }
 }
 
-void TerminalSessionController::Disconnect(ui::TerminalControl& terminal) {
-    impl_->Disconnect(terminal);
+void TerminalSessionController::Disconnect(ui::TerminalControl &tTerminal)
+{
+    m_pImpl->Disconnect(tTerminal);
 }
 
-void TerminalSessionController::Shutdown() {
-    if (impl_) {
-        impl_->Shutdown();
+void TerminalSessionController::Shutdown()
+{
+    if (m_pImpl)
+    {
+        m_pImpl->Shutdown();
     }
 }
 
-void TerminalSessionController::SetStateCallback(StateCallback callback) {
-    impl_->state_callback = std::move(callback);
+void TerminalSessionController::SetStateCallback(StateCallback tCallback)
+{
+    m_pImpl->m_tStateCallback = std::move(tCallback);
 }
 
-void TerminalSessionController::SetCommandHistoryService(
-    std::shared_ptr<terminal::CommandHistoryService> history) {
-    impl_->completion_feedback.Clear();
-    impl_->command_history = std::move(history);
+void TerminalSessionController::SetCommandHistoryService(std::shared_ptr<terminal::CommandHistoryService> pHistory)
+{
+    m_pImpl->m_tCompletionFeedback.Clear();
+    m_pImpl->m_pCommandHistory = std::move(pHistory);
     InvalidateCommandSuggestions(true);
 }
 
 void TerminalSessionController::SetCommandHistoryServiceProvider(
-    std::function<std::shared_ptr<terminal::CommandHistoryService>()> provider) {
-    impl_->history_provider = std::move(provider);
+    std::function<std::shared_ptr<terminal::CommandHistoryService>()> pProvider)
+{
+    m_pImpl->m_pHistoryProvider = std::move(pProvider);
     InvalidateCommandSuggestions();
 }
 
-void TerminalSessionController::SetCachedPathCompletion(
-    std::shared_ptr<terminal::CachedPathCompletion> cache) {
-    impl_->cached_paths = std::move(cache);
+void TerminalSessionController::SetCachedPathCompletion(std::shared_ptr<terminal::CachedPathCompletion> pCache)
+{
+    m_pImpl->m_pCachedPaths = std::move(pCache);
     InvalidateCommandSuggestions();
 }
 
-void TerminalSessionController::SetCompletionValidationService(
-    std::shared_ptr<CompletionValidationService> service) {
-    if (impl_->completion_validation)
-        for (const auto& pane : impl_->sessions)
-            impl_->completion_validation->Cancel(pane->completion_pane_id);
-    impl_->completion_validation = std::move(service);
+void TerminalSessionController::SetCompletionValidationService(std::shared_ptr<CompletionValidationService> pService)
+{
+    if (m_pImpl->m_pCompletionValidation)
+    {
+        for (const auto &tPane : m_pImpl->m_arSessions)
+        {
+            m_pImpl->m_pCompletionValidation->Cancel(tPane->m_nCompletionPaneId);
+        }
+    }
+    m_pImpl->m_pCompletionValidation = std::move(pService);
     InvalidateCommandSuggestions();
 }
 
-void TerminalSessionController::InvalidateCompletionValidation(std::string_view server_id) {
-    impl_->completion_feedback.RemoveServer(server_id);
-    impl_->InvalidateRelatedValidation(server_id);
-    for (auto& pane : impl_->sessions) {
-        if (pane->profile.id != server_id)
+void TerminalSessionController::InvalidateCompletionValidation(std::string_view sServerId)
+{
+    m_pImpl->m_tCompletionFeedback.RemoveServer(sServerId);
+    m_pImpl->InvalidateRelatedValidation(sServerId);
+    for (auto &tPane : m_pImpl->m_arSessions)
+    {
+        if (tPane->m_tProfile.id != sServerId)
+        {
             continue;
-        pane->completion_home.clear();
-        pane->home_query_lifetime.reset();
-        pane->terminal->SetCompletionVerifiedHomeDirectory({});
-        if (impl_->completion_validation)
-            impl_->completion_validation->Cancel(pane->completion_pane_id);
+        }
+        tPane->m_sCompletionHome.clear();
+        tPane->m_pHomeQueryLifetime.reset();
+        tPane->m_pTerminal->SetCompletionVerifiedHomeDirectory({});
+        if (m_pImpl->m_pCompletionValidation)
+        {
+            m_pImpl->m_pCompletionValidation->Cancel(tPane->m_nCompletionPaneId);
+        }
     }
 }
 
-void TerminalSessionController::InvalidateCommandSuggestions(bool history_changed) {
-    if (history_changed || !impl_->command_history ||
-        !impl_->command_history->preferences().enabled)
-        impl_->completion_feedback.Clear();
-    for (auto& pane : impl_->sessions)
-        impl_->ConfigureClientHistory(*pane);
+void TerminalSessionController::InvalidateCommandSuggestions(bool bHistoryChanged)
+{
+    if (bHistoryChanged || !m_pImpl->m_pCommandHistory || !m_pImpl->m_pCommandHistory->preferences().enabled)
+    {
+        m_pImpl->m_tCompletionFeedback.Clear();
+    }
+    for (auto &tPane : m_pImpl->m_arSessions)
+    {
+        m_pImpl->ConfigureClientHistory(*tPane);
+    }
 }
 
-void TerminalSessionController::RevokeCommandHistory(std::string_view server_id) {
-    impl_->completion_feedback.RemoveServer(server_id);
-    for (auto& pane : impl_->sessions) {
-        if (pane->profile.id != server_id)
+void TerminalSessionController::RevokeCommandHistory(std::string_view sServerId)
+{
+    m_pImpl->m_tCompletionFeedback.RemoveServer(sServerId);
+    for (auto &tPane : m_pImpl->m_arSessions)
+    {
+        if (tPane->m_tProfile.id != sServerId)
+        {
             continue;
-        pane->history_revoked = true;
-        impl_->ConfigureClientHistory(*pane);
+        }
+        tPane->m_bHistoryRevoked = true;
+        m_pImpl->ConfigureClientHistory(*tPane);
     }
 }
 

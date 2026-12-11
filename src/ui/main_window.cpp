@@ -1,3 +1,4 @@
+#include "core/logging.hpp"
 // 无传统标题栏的主窗口、顶层菜单、自绘导航、页面切换、DPI/主题变化和 UI 任务消息
 // 分发实现。
 #include "ui/main_window.hpp"
@@ -28,819 +29,986 @@
 #include <utility>
 #include <windowsx.h>
 
-namespace SLink::ui {
-namespace {
+namespace SLink::ui
+{
+namespace
+{
 
-constexpr wchar_t kMainWindowClass[] = L"SLink.MainWindow";
-constexpr int kNavigationFirstId = 1100;
-constexpr int kManageServersId = 1200;
-constexpr int kAccountPasswordsId = 1208;
-constexpr int kToggleServersId = 1201;
-constexpr int kDarkThemeId = 1202;
-constexpr int kLightThemeId = 1203;
-constexpr int kSharedServerSearchId = 1204;
-constexpr int kSharedServerListId = 1205;
-constexpr int kServerUngroupedId = 1206;
-constexpr int kEditorWordWrapId = 1207;
-constexpr int kHistorySuggestionsId = 1220;
-constexpr int kHistoryPersistenceId = 1221;
-constexpr int kHistoryManagerId = 1222;
+constexpr wchar_t chKMainWindowClass[] = L"SLink.MainWindow";
+constexpr int nKNavigationFirstId = 1100;
+constexpr int nKManageServersId = 1200;
+constexpr int nKAccountPasswordsId = 1208;
+constexpr int nKToggleServersId = 1201;
+constexpr int nKDarkThemeId = 1202;
+constexpr int nKLightThemeId = 1203;
+constexpr int nKSharedServerSearchId = 1204;
+constexpr int nKSharedServerListId = 1205;
+constexpr int nKServerUngroupedId = 1206;
+constexpr int nKEditorWordWrapId = 1207;
+constexpr int nKHistorySuggestionsId = 1220;
+constexpr int nKHistoryPersistenceId = 1221;
+constexpr int nKHistoryManagerId = 1222;
 // 分组 ID 只允许字母、数字和 -_.；该保留值可安全表示未分组标题的折叠状态。
-constexpr std::string_view kUngroupedCollapseKey = "@ungrouped";
-constexpr int kMinimizeWindowId = 1210;
-constexpr int kMaximizeWindowId = 1211;
-constexpr int kCloseWindowId = 1212;
-constexpr UINT kUiTaskMessage = WM_APP + 0x51;
-constexpr UINT_PTR kLayoutTimerId = 1;
-constexpr UINT_PTR kMotionTimerId = 2;
-constexpr UINT_PTR kIdleMaintenanceTimerId = 3;
-constexpr UINT kLayoutIntervalMs = 16;
-constexpr ULONGLONG kNavigationMotionMs = 120;
-constexpr ULONGLONG kSidebarMotionMs = 100;
-constexpr wchar_t kSidebarResizeGuideClass[] = L"SLink.SharedSidebarResizeGuide";
-constexpr COLORREF kResizeGuideTransparentColor = RGB(1, 2, 3);
+constexpr std::string_view sKUngroupedCollapseKey = "@ungrouped";
+constexpr int nKMinimizeWindowId = 1210;
+constexpr int nKMaximizeWindowId = 1211;
+constexpr int nKCloseWindowId = 1212;
+constexpr UINT nKUiTaskMessage = WM_APP + 0x51;
+constexpr UINT_PTR tKLayoutTimerId = 1;
+constexpr UINT_PTR tKMotionTimerId = 2;
+constexpr UINT_PTR tKIdleMaintenanceTimerId = 3;
+constexpr UINT nKLayoutIntervalMs = 16;
+constexpr ULONGLONG tKNavigationMotionMs = 120;
+constexpr ULONGLONG tKSidebarMotionMs = 100;
+constexpr wchar_t chKSidebarResizeGuideClass[] = L"SLink.SharedSidebarResizeGuide";
+constexpr COLORREF tKResizeGuideTransparentColor = RGB(1, 2, 3);
 
-bool ClientAnimationsEnabled() noexcept {
-    BOOL enabled = TRUE;
-    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) == FALSE ||
-           enabled != FALSE;
+bool ClientAnimationsEnabled() noexcept
+{
+    BOOL bEnabled = TRUE;
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &bEnabled, 0) == FALSE || bEnabled != FALSE;
 }
 
-LRESULT CALLBACK SidebarResizeGuideProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (message == WM_PAINT) {
-        PAINTSTRUCT paint{};
-        const HDC dc = BeginPaint(window, &paint);
-        RECT client{};
-        GetClientRect(window, &client);
-        const HBRUSH transparent = CreateSolidBrush(kResizeGuideTransparentColor);
-        FillRect(dc, &client, transparent);
-        DeleteObject(transparent);
-        const HBRUSH dash = CreateSolidBrush(detail::kMutedTextColor);
-        const int dash_height = std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(window)));
-        const int step =
-            dash_height + std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(window)));
-        for (int y = 0; y < client.bottom; y += step) {
-            RECT mark{
-                0, y, client.right, std::min(static_cast<int>(client.bottom), y + dash_height)};
-            FillRect(dc, &mark, dash);
+LRESULT CALLBACK SidebarResizeGuideProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+{
+    if (nMessage == WM_PAINT)
+    {
+        PAINTSTRUCT tPaint{};
+        const HDC hDc = BeginPaint(hWindow, &tPaint);
+        RECT tClient{};
+        GetClientRect(hWindow, &tClient);
+        const HBRUSH hTransparent = CreateSolidBrush(tKResizeGuideTransparentColor);
+        FillRect(hDc, &tClient, hTransparent);
+        DeleteObject(hTransparent);
+        const HBRUSH hDash = CreateSolidBrush(detail::kMutedTextColor);
+        const int nDashHeight = std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(hWindow)));
+        const int nStep = nDashHeight + std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(hWindow)));
+        for (int nY = 0; nY < tClient.bottom; nY += nStep)
+        {
+            RECT tMark{0, nY, tClient.right, std::min(static_cast<int>(tClient.bottom), nY + nDashHeight)};
+            FillRect(hDc, &tMark, hDash);
         }
-        DeleteObject(dash);
-        EndPaint(window, &paint);
+        DeleteObject(hDash);
+        EndPaint(hWindow, &tPaint);
         return 0;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
 }
 
-struct NavigationItem {
-    MainPage page;
-    const wchar_t* label;
+struct TNavigationItem
+{
+    MainPage m_tPage;
+    const wchar_t *m_pLabel;
 };
 
-constexpr std::array kNavigationItems{
-    NavigationItem{MainPage::Terminal, L"终端"},
-    NavigationItem{MainPage::Transfer, L"传输"},
-    NavigationItem{MainPage::Editor, L"编辑"},
-    NavigationItem{MainPage::PortForward, L"转发"},
-    NavigationItem{MainPage::Settings, L"设置"},
+constexpr std::array arKNavigationItems{
+    TNavigationItem{MainPage::Terminal, L"终端"},
+    TNavigationItem{MainPage::Transfer, L"传输"},
+    TNavigationItem{MainPage::Editor, L"编辑"},
+    TNavigationItem{MainPage::PortForward, L"转发"},
+    TNavigationItem{MainPage::Settings, L"设置"},
 };
-constexpr int kNavigationCount = static_cast<int>(kNavigationItems.size());
+constexpr int nKNavigationCount = static_cast<int>(arKNavigationItems.size());
 
-void EnablePerMonitorDpi() {
-    using SetDpiAwarenessFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-    const auto set_awareness = reinterpret_cast<SetDpiAwarenessFn>(
+void EnablePerMonitorDpi()
+{
+    using SetDpiAwarenessFn = BOOL(WINAPI *)(DPI_AWARENESS_CONTEXT);
+    const auto tSetAwareness = reinterpret_cast<SetDpiAwarenessFn>(
         GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"));
-    if (set_awareness) {
-        set_awareness(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (tSetAwareness)
+    {
+        tSetAwareness(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
 
 } // namespace
 
-struct MainWindow::Impl {
-    HINSTANCE instance{};
-    HWND hwnd{};
-    MainPage active_page{MainPage::Terminal};
-    bool navigation_initialized{};
-    int settings_scroll_dip{};
-    int settings_scroll_max_dip{};
-    detail::UiSurface surface;
-    std::unique_ptr<TerminalPage> terminal = std::make_unique<TerminalPage>();
-    std::unique_ptr<TransferPage> transfer = std::make_unique<TransferPage>();
-    std::unique_ptr<EditorPage> editor = std::make_unique<EditorPage>();
-    std::unique_ptr<PortForwardPage> port_forward = std::make_unique<PortForwardPage>();
-    HWND server_search{};
-    HWND server_list{};
-    HWND sidebar_resize_guide{};
-    HFONT server_font{};
-    HFONT search_font{};
-    struct VisibleServerRow {
-        std::optional<std::size_t> server_index;
-        std::string group_id;
+struct MainWindow::Impl
+{
+    HINSTANCE m_hInstance{};
+    HWND m_hHwnd{};
+    MainPage m_tActivePage{MainPage::Terminal};
+    bool m_bNavigationInitialized{};
+    int m_nSettingsScrollDip{};
+    int m_nSettingsScrollMaxDip{};
+    detail::UiSurface m_tSurface;
+    std::unique_ptr<TerminalPage> m_pTerminal = std::make_unique<TerminalPage>();
+    std::unique_ptr<TransferPage> m_pTransfer = std::make_unique<TransferPage>();
+    std::unique_ptr<EditorPage> m_pEditor = std::make_unique<EditorPage>();
+    std::unique_ptr<PortForwardPage> m_pPortForward = std::make_unique<PortForwardPage>();
+    HWND m_hServerSearch{};
+    HWND m_hServerList{};
+    HWND m_hSidebarResizeGuide{};
+    HFONT m_hServerFont{};
+    HFONT m_hSearchFont{};
+    struct TVisibleServerRow
+    {
+        std::optional<std::size_t> m_nServerIndex;
+        std::string m_sGroupId;
     };
-    std::vector<ServerSidebarGroup> server_groups;
-    std::vector<ServerSidebarItem> server_items;
-    std::vector<VisibleServerRow> visible_server_rows;
-    std::unordered_set<std::string> collapsed_server_groups;
-    std::function<bool(const std::vector<std::string>&)> collapsed_groups_changed;
-    std::function<bool(bool)> server_ungrouped_changed;
-    bool server_ungrouped{};
-    bool editor_word_wrap{};
-    std::function<bool(bool)> editor_word_wrap_changed;
-    std::string selected_server_id;
-    std::size_t visible_server_count{};
-    bool rebuilding_server_list{};
-    std::mutex ui_task_mutex;
-    std::deque<std::function<void()>> ui_tasks;
-    std::function<void()> server_manager_callback;
-    std::function<void()> account_passwords_callback;
-    std::function<void()> command_history_manager_callback;
-    std::function<bool(bool, bool)> command_history_changed;
-    bool command_history_enabled{true};
-    bool command_history_persist{true};
-    std::function<void(std::function<void(bool)>)> close_request_callback;
-    bool close_pending{};
-    std::function<std::optional<std::chrono::steady_clock::time_point>()> idle_maintenance;
-    std::optional<std::chrono::steady_clock::time_point> idle_maintenance_deadline;
-    std::function<bool(theme::Mode)> theme_changed_callback;
-    theme::Mode selected_theme{theme::CurrentMode()};
-    int title_bar_height{};
-    SIZE pending_layout_size{};
-    bool layout_timer_pending{};
-    bool minimized{};
-    bool motion_enabled{ClientAnimationsEnabled()};
-    bool nav_motion_active{};
-    bool sidebar_motion_active{};
-    ULONGLONG nav_motion_start{};
-    ULONGLONG sidebar_motion_start{};
-    float nav_indicator_x{-1.0F};
-    float nav_motion_from{};
-    float nav_motion_target{};
-    float sidebar_indicator_width{-1.0F};
-    float sidebar_motion_from{};
-    float sidebar_motion_target{};
-    bool server_sidebar_visible{true};
-    int server_sidebar_width_dip{theme::kServerSidebarWidth};
-    RECT server_search_frame{};
-    RECT server_manager_button{};
-    RECT server_list_frame{};
-    SIZE server_search_region{};
-    bool resizing_server_sidebar{};
-    int sidebar_resize_start{};
-    int sidebar_resize_preview{-1};
+    std::vector<ServerSidebarGroup> m_arServerGroups;
+    std::vector<ServerSidebarItem> m_arServerItems;
+    std::vector<TVisibleServerRow> m_arVisibleServerRows;
+    std::unordered_set<std::string> m_arCollapsedServerGroups;
+    std::function<bool(const std::vector<std::string> &)> m_arCollapsedGroupsChanged;
+    std::function<bool(bool)> m_bServerUngroupedChanged;
+    bool m_bServerUngrouped{};
+    bool m_bEditorWordWrap{};
+    std::function<bool(bool)> m_bEditorWordWrapChanged;
+    std::string m_sSelectedServerId;
+    std::size_t m_nVisibleServerCount{};
+    bool m_bRebuildingServerList{};
+    std::mutex m_tUiTaskMutex;
+    std::deque<std::function<void()>> m_arUiTasks;
+    std::function<void()> m_tServerManagerCallback;
+    std::function<void()> m_tAccountPasswordsCallback;
+    std::function<void()> m_tCommandHistoryManagerCallback;
+    std::function<bool(bool, bool)> m_bCommandHistoryChanged;
+    bool m_bCommandHistoryEnabled{true};
+    bool m_bCommandHistoryPersist{true};
+    std::function<void(std::function<void(bool)>)> m_bCloseRequestCallback;
+    bool m_bClosePending{};
+    std::function<std::optional<std::chrono::steady_clock::time_point>()> m_tIdleMaintenance;
+    std::optional<std::chrono::steady_clock::time_point> m_tIdleMaintenanceDeadline;
+    std::function<bool(theme::Mode)> m_bThemeChangedCallback;
+    theme::Mode m_tSelectedTheme{theme::CurrentMode()};
+    int m_nTitleBarHeight{};
+    SIZE m_tPendingLayoutSize{};
+    bool m_bLayoutTimerPending{};
+    bool m_bMinimized{};
+    bool m_bMotionEnabled{ClientAnimationsEnabled()};
+    bool m_bNavMotionActive{};
+    bool m_bSidebarMotionActive{};
+    ULONGLONG m_tNavMotionStart{};
+    ULONGLONG m_tSidebarMotionStart{};
+    float m_fNavIndicatorX{-1.0F};
+    float m_fNavMotionFrom{};
+    float m_fNavMotionTarget{};
+    float m_fSidebarIndicatorWidth{-1.0F};
+    float m_fSidebarMotionFrom{};
+    float m_fSidebarMotionTarget{};
+    bool m_bServerSidebarVisible{true};
+    int m_nServerSidebarWidthDip{theme::kServerSidebarWidth};
+    RECT m_tServerSearchFrame{};
+    RECT m_tServerManagerButton{};
+    RECT m_tServerListFrame{};
+    SIZE m_tServerSearchRegion{};
+    bool m_bResizingServerSidebar{};
+    int m_nSidebarResizeStart{};
+    int m_nSidebarResizePreview{-1};
 
-    ~Impl() {
-        if (sidebar_resize_guide && IsWindow(sidebar_resize_guide)) {
-            DestroyWindow(sidebar_resize_guide);
+    ~Impl()
+    {
+        if (m_hSidebarResizeGuide && IsWindow(m_hSidebarResizeGuide))
+        {
+            DestroyWindow(m_hSidebarResizeGuide);
         }
-        if (hwnd && IsWindow(hwnd)) {
-            DestroyWindow(hwnd);
+        if (m_hHwnd && IsWindow(m_hHwnd))
+        {
+            DestroyWindow(m_hHwnd);
         }
-        if (server_font) {
-            DeleteObject(server_font);
+        if (m_hServerFont)
+        {
+            DeleteObject(m_hServerFont);
         }
-        if (search_font) {
-            DeleteObject(search_font);
+        if (m_hSearchFont)
+        {
+            DeleteObject(m_hSearchFont);
         }
     }
 
-    static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-        auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-        if (message == WM_NCCREATE) {
-            const auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
-            self = static_cast<Impl*>(create->lpCreateParams);
-            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-            self->hwnd = window;
+    static LRESULT CALLBACK WindowProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+    {
+        auto *pSelf = reinterpret_cast<Impl *>(GetWindowLongPtrW(hWindow, GWLP_USERDATA));
+        if (nMessage == WM_NCCREATE)
+        {
+            const auto *pCreate = reinterpret_cast<CREATESTRUCTW *>(nLparam);
+            pSelf = static_cast<Impl *>(pCreate->lpCreateParams);
+            SetWindowLongPtrW(hWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pSelf));
+            pSelf->m_hHwnd = hWindow;
         }
-        if (!self) {
-            return DefWindowProcW(window, message, wparam, lparam);
+        if (!pSelf)
+        {
+            return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
         }
 
-        switch (message) {
-        case WM_NCCALCSIZE: {
+        switch (nMessage)
+        {
+        case WM_NCCALCSIZE:
+        {
             // 主窗口的顶栏和边缘都由 surface 绘制。保留 WS_THICKFRAME 供系统缩放/
             // 贴靠使用，但不能再给默认非客户区预留一圈没有被自绘覆盖的浅色外框。
-            auto* client = wparam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0]
-                                  : reinterpret_cast<RECT*>(lparam);
-            if (client && IsZoomed(window)) {
-                MONITORINFO monitor{sizeof(monitor)};
-                if (GetMonitorInfoW(MonitorFromRect(client, MONITOR_DEFAULTTONEAREST), &monitor)) {
-                    client->left = std::max(client->left, monitor.rcWork.left);
-                    client->top = std::max(client->top, monitor.rcWork.top);
-                    client->right = std::min(client->right, monitor.rcWork.right);
-                    client->bottom = std::min(client->bottom, monitor.rcWork.bottom);
+            auto *pClient =
+                nWparam ? &reinterpret_cast<NCCALCSIZE_PARAMS *>(nLparam)->rgrc[0] : reinterpret_cast<RECT *>(nLparam);
+            if (pClient && IsZoomed(hWindow))
+            {
+                MONITORINFO tMonitor{sizeof(tMonitor)};
+                if (GetMonitorInfoW(MonitorFromRect(pClient, MONITOR_DEFAULTTONEAREST), &tMonitor))
+                {
+                    pClient->left = std::max(pClient->left, tMonitor.rcWork.left);
+                    pClient->top = std::max(pClient->top, tMonitor.rcWork.top);
+                    pClient->right = std::min(pClient->right, tMonitor.rcWork.right);
+                    pClient->bottom = std::min(pClient->bottom, tMonitor.rcWork.bottom);
                 }
             }
             return 0;
         }
         case WM_NCACTIVATE:
-            if (!IsIconic(window)) {
+            if (!IsIconic(hWindow))
+            {
                 // 弹窗禁用/激活 owner 时，默认处理仍会按 WS_THICKFRAME 重画系统边框。
                 // 保留系统激活状态更新，但用 -1 禁止覆盖已自绘的窗口边缘。
-                return DefWindowProcW(window, message, wparam, -1);
+                return DefWindowProcW(hWindow, nMessage, nWparam, -1);
             }
             break;
         case WM_NCPAINT:
-            if (!IsIconic(window))
+            if (!IsIconic(hWindow))
+            {
                 return 0; // 全窗口已是客户区；普通及失活边框都由 surface 负责。
+            }
             break;
-        case kUiTaskMessage:
-            self->DrainUiTasks();
+        case nKUiTaskMessage:
+            pSelf->DrainUiTasks();
             return 0;
         case WM_CREATE:
-            return self->CreateChildren() ? 0 : -1;
-        case WM_SIZE: {
-            if (wparam == SIZE_MINIMIZED) {
-                self->minimized = true;
+            return pSelf->CreateChildren() ? 0 : -1;
+        case WM_SIZE:
+        {
+            if (nWparam == SIZE_MINIMIZED)
+            {
+                pSelf->m_bMinimized = true;
                 // 最小化不是内容布局：保留最后有效尺寸，并撤销尚未提交的缩放计时器。
                 // 否则零尺寸或图标尺寸会破坏绘制资源/终端网格，恢复后又没有子窗口重绘。
-                self->CancelScheduledLayout();
+                pSelf->CancelScheduledLayout();
                 table::ReleaseSharedBackBuffer();
                 return 0;
             }
             // MAXHIDE/MAXSHOW 是其他窗口最大化/还原时的广播，不是本窗口恢复。
             // 仅自身的有效尺寸通知、且确实不再最小化时，才能消费恢复标记。
-            if ((wparam != SIZE_RESTORED && wparam != SIZE_MAXIMIZED) || IsIconic(window))
+            if ((nWparam != SIZE_RESTORED && nWparam != SIZE_MAXIMIZED) || IsIconic(hWindow))
+            {
                 return 0;
-            const bool restoring = std::exchange(self->minimized, false);
-            if (restoring) {
+            }
+            const bool bRestoring = std::exchange(pSelf->m_bMinimized, false);
+            if (bRestoring)
+            {
                 // 恢复不走普通缩放的延迟提交。页面 SetBounds 使用 SWP_NOREDRAW，
                 // 即使恢复前后尺寸相同，也必须显式使可见子控件失效，而不是只画顶栏。
-                self->CommitLayoutNow();
-                if (self->active_page == MainPage::Editor)
-                    self->editor->RefreshLayout();
-                RedrawWindow(
-                    window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
-            } else {
-                self->ScheduleLayout(LOWORD(lparam), HIWORD(lparam));
+                pSelf->CommitLayoutNow();
+                if (pSelf->m_tActivePage == MainPage::Editor)
+                {
+                    pSelf->m_pEditor->RefreshLayout();
+                }
+                RedrawWindow(hWindow, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+            }
+            else
+            {
+                pSelf->ScheduleLayout(LOWORD(nLparam), HIWORD(nLparam));
             }
             return 0;
         }
         case WM_TIMER:
-            if (wparam == kIdleMaintenanceTimerId) {
-                KillTimer(window, kIdleMaintenanceTimerId);
-                const auto due = std::exchange(self->idle_maintenance_deadline, std::nullopt);
-                if (!due)
+            if (nWparam == tKIdleMaintenanceTimerId)
+            {
+                KillTimer(hWindow, tKIdleMaintenanceTimerId);
+                const auto tDue = std::exchange(pSelf->m_tIdleMaintenanceDeadline, std::nullopt);
+                if (!tDue)
+                {
                     return 0; // 已排队的旧消息不应唤醒已经取消的维护。
-                if (std::chrono::steady_clock::now() < *due) {
-                    self->ScheduleIdleMaintenance(*due);
+                }
+                if (std::chrono::steady_clock::now() < *tDue)
+                {
+                    pSelf->ScheduleIdleMaintenance(*tDue);
                     return 0;
                 }
-                if (self->idle_maintenance) {
-                    try {
-                        if (const auto next = self->idle_maintenance())
-                            self->ScheduleIdleMaintenance(*next);
-                    } catch (...) {
-                        OutputDebugStringW(L"SLink: idle resource maintenance deferred.\n");
+                if (pSelf->m_tIdleMaintenance)
+                {
+                    try
+                    {
+                        if (const auto tNext = pSelf->m_tIdleMaintenance())
+                        {
+                            pSelf->ScheduleIdleMaintenance(*tNext);
+                        }
+                    }
+                    catch (...)
+                    {
+                        core::LogWarn(L"SLink: idle resource maintenance deferred.\n");
                     }
                 }
                 return 0;
             }
-            if (wparam == kLayoutTimerId) {
-                self->CommitScheduledLayout();
+            if (nWparam == tKLayoutTimerId)
+            {
+                pSelf->CommitScheduledLayout();
                 return 0;
             }
-            if (wparam == kMotionTimerId) {
-                self->TickMotion();
+            if (nWparam == tKMotionTimerId)
+            {
+                pSelf->TickMotion();
                 return 0;
             }
             break;
         case WM_SETTINGCHANGE:
-            self->motion_enabled = ClientAnimationsEnabled();
+            pSelf->m_bMotionEnabled = ClientAnimationsEnabled();
             // 顶层窗口收到系统动画偏好变化后同步给子页面；子页面各自停止标签计时器。
-            if (self->terminal->hwnd()) {
-                SendMessageW(self->terminal->hwnd(), message, wparam, lparam);
+            if (pSelf->m_pTerminal->hwnd())
+            {
+                SendMessageW(pSelf->m_pTerminal->hwnd(), nMessage, nWparam, nLparam);
             }
-            if (self->transfer->hwnd()) {
-                SendMessageW(self->transfer->hwnd(), message, wparam, lparam);
+            if (pSelf->m_pTransfer->hwnd())
+            {
+                SendMessageW(pSelf->m_pTransfer->hwnd(), nMessage, nWparam, nLparam);
             }
-            if (self->editor->hwnd()) {
-                SendMessageW(self->editor->hwnd(), message, wparam, lparam);
+            if (pSelf->m_pEditor->hwnd())
+            {
+                SendMessageW(pSelf->m_pEditor->hwnd(), nMessage, nWparam, nLparam);
             }
-            if (!self->motion_enabled) {
-                self->nav_motion_active = false;
-                self->sidebar_motion_active = false;
-                self->nav_indicator_x = self->nav_motion_target;
-                self->sidebar_indicator_width = self->sidebar_motion_target;
-                KillTimer(window, kMotionTimerId);
-                self->CommitLayoutNow();
+            if (!pSelf->m_bMotionEnabled)
+            {
+                pSelf->m_bNavMotionActive = false;
+                pSelf->m_bSidebarMotionActive = false;
+                pSelf->m_fNavIndicatorX = pSelf->m_fNavMotionTarget;
+                pSelf->m_fSidebarIndicatorWidth = pSelf->m_fSidebarMotionTarget;
+                KillTimer(hWindow, tKMotionTimerId);
+                pSelf->CommitLayoutNow();
             }
             break;
         case WM_COMMAND:
-            if (LOWORD(wparam) == kSharedServerSearchId && HIWORD(wparam) == EN_CHANGE) {
-                self->PopulateServerList();
+            if (LOWORD(nWparam) == nKSharedServerSearchId && HIWORD(nWparam) == EN_CHANGE)
+            {
+                pSelf->PopulateServerList();
                 return 0;
             }
             break;
-        case WM_NOTIFY: {
-            const auto* header = reinterpret_cast<const NMHDR*>(lparam);
-            if (header && header->hwndFrom == self->server_list) {
-                if (header->code == TVN_SELCHANGEDW && !self->rebuilding_server_list) {
-                    if (const auto selected = self->SelectedServerIndex()) {
-                        self->selected_server_id = self->server_items[*selected].id;
+        case WM_NOTIFY:
+        {
+            const auto *pHeader = reinterpret_cast<const NMHDR *>(nLparam);
+            if (pHeader && pHeader->hwndFrom == pSelf->m_hServerList)
+            {
+                if (pHeader->code == TVN_SELCHANGEDW && !pSelf->m_bRebuildingServerList)
+                {
+                    if (const auto tSelected = pSelf->SelectedServerIndex())
+                    {
+                        pSelf->m_sSelectedServerId = pSelf->m_arServerItems[*tSelected].id;
                     }
                 }
-                if (header->code == NM_CLICK) {
-                    self->ToggleSelectedGroup();
+                if (pHeader->code == NM_CLICK)
+                {
+                    pSelf->ToggleSelectedGroup();
                 }
-                if (header->code == NM_RETURN) {
-                    self->ToggleSelectedGroup();
+                if (pHeader->code == NM_RETURN)
+                {
+                    pSelf->ToggleSelectedGroup();
                 }
-                if (header->code == NM_DBLCLK) {
-                    if (self->SelectedServerIndex()) {
-                        self->ActivateSelectedServer();
+                if (pHeader->code == NM_DBLCLK)
+                {
+                    if (pSelf->SelectedServerIndex())
+                    {
+                        pSelf->ActivateSelectedServer();
                     }
                 }
                 return 0;
             }
             break;
         }
-        case WM_DPICHANGED: {
-            const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
-            SetWindowPos(window,
+        case WM_DPICHANGED:
+        {
+            const RECT *pSuggested = reinterpret_cast<const RECT *>(nLparam);
+            SetWindowPos(hWindow,
                          nullptr,
-                         suggested->left,
-                         suggested->top,
-                         suggested->right - suggested->left,
-                         suggested->bottom - suggested->top,
+                         pSuggested->left,
+                         pSuggested->top,
+                         pSuggested->right - pSuggested->left,
+                         pSuggested->bottom - pSuggested->top,
                          SWP_NOACTIVATE | SWP_NOZORDER);
-            self->surface.DpiChanged();
-            self->RecreateSidebarFonts();
-            self->CommitLayoutNow();
+            pSelf->m_tSurface.DpiChanged();
+            pSelf->RecreateSidebarFonts();
+            pSelf->CommitLayoutNow();
             return 0;
         }
         case WM_MOUSEMOVE:
-            if (self->resizing_server_sidebar) {
-                self->UpdateSidebarResize({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            if (pSelf->m_bResizingServerSidebar)
+            {
+                pSelf->UpdateSidebarResize({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
                 return 0;
             }
-            self->surface.PointerMove({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            pSelf->m_tSurface.PointerMove({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
             return 0;
         case WM_MOUSELEAVE:
-            self->surface.PointerLeave();
+            pSelf->m_tSurface.PointerLeave();
             return 0;
         case WM_MOUSEWHEEL:
-            if (self->active_page == MainPage::Settings) {
-                self->ScrollSettings(-MulDiv(GET_WHEEL_DELTA_WPARAM(wparam), 48, WHEEL_DELTA));
+            if (pSelf->m_tActivePage == MainPage::Settings)
+            {
+                pSelf->ScrollSettings(-MulDiv(GET_WHEEL_DELTA_WPARAM(nWparam), 48, WHEEL_DELTA));
                 return 0;
             }
             break;
         case WM_KEYDOWN:
-            if (self->active_page == MainPage::Settings) {
-                switch (wparam) {
+            if (pSelf->m_tActivePage == MainPage::Settings)
+            {
+                switch (nWparam)
+                {
                 case VK_NEXT:
-                    self->ScrollSettings(180);
+                    pSelf->ScrollSettings(180);
                     return 0;
                 case VK_PRIOR:
-                    self->ScrollSettings(-180);
+                    pSelf->ScrollSettings(-180);
                     return 0;
                 case VK_HOME:
-                    self->ScrollSettings(-self->settings_scroll_max_dip);
+                    pSelf->ScrollSettings(-pSelf->m_nSettingsScrollMaxDip);
                     return 0;
                 case VK_END:
-                    self->ScrollSettings(self->settings_scroll_max_dip);
+                    pSelf->ScrollSettings(pSelf->m_nSettingsScrollMaxDip);
                     return 0;
                 }
             }
             break;
         case WM_LBUTTONDOWN:
-            if (self->BeginSidebarResize({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)})) {
+            if (pSelf->BeginSidebarResize({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)}))
+            {
                 return 0;
             }
-            if (self->surface.PointerDown({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)})) {
+            if (pSelf->m_tSurface.PointerDown({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)}))
+            {
                 return 0;
             }
-            if (self->IsTitleBarDragPoint({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)})) {
-                POINT screen{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-                ClientToScreen(window, &screen);
+            if (pSelf->IsTitleBarDragPoint({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)}))
+            {
+                POINT tScreen{GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)};
+                ClientToScreen(hWindow, &tScreen);
                 ReleaseCapture();
-                SendMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(screen.x, screen.y));
+                SendMessageW(hWindow, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(tScreen.x, tScreen.y));
                 return 0;
             }
             break;
         case WM_LBUTTONDBLCLK:
-            if (self->IsTitleBarDragPoint({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)})) {
-                self->ToggleMaximize();
+            if (pSelf->IsTitleBarDragPoint({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)}))
+            {
+                pSelf->ToggleMaximize();
                 return 0;
             }
             break;
-        case WM_LBUTTONUP: {
-            if (self->resizing_server_sidebar) {
-                self->EndSidebarResize(true);
+        case WM_LBUTTONUP:
+        {
+            if (pSelf->m_bResizingServerSidebar)
+            {
+                pSelf->EndSidebarResize(true);
                 return 0;
             }
-            const auto clicked =
-                self->surface.PointerUp({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
-            if (clicked) {
-                self->HandleClick(*clicked);
+            const auto tClicked = pSelf->m_tSurface.PointerUp({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
+            if (tClicked)
+            {
+                pSelf->HandleClick(*tClicked);
                 return 0;
             }
             break;
         }
         case WM_CAPTURECHANGED:
-            if (self->resizing_server_sidebar) {
-                self->EndSidebarResize(false);
+            if (pSelf->m_bResizingServerSidebar)
+            {
+                pSelf->EndSidebarResize(false);
             }
-            self->surface.CancelPointer();
+            pSelf->m_tSurface.CancelPointer();
             return 0;
         case WM_SETCURSOR:
             // 非客户区交回系统设置缩放光标，不能被导航/侧栏残留的悬停状态覆盖。
-            if (LOWORD(lparam) != HTCLIENT)
+            if (LOWORD(nLparam) != HTCLIENT)
+            {
                 break;
-            if (self->SetSidebarResizeCursor()) {
+            }
+            if (pSelf->SetSidebarResizeCursor())
+            {
                 return TRUE;
             }
-            if (self->surface.hovered_id() != 0) {
+            if (pSelf->m_tSurface.hovered_id() != 0)
+            {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
             break;
-        case WM_CTLCOLOREDIT: {
-            const HDC dc = reinterpret_cast<HDC>(wparam);
-            if (reinterpret_cast<HWND>(lparam) == self->server_search) {
-                SetTextColor(dc, detail::kTextColor);
-                SetBkColor(dc, detail::kPanelAltColor);
+        case WM_CTLCOLOREDIT:
+        {
+            const HDC hDc = reinterpret_cast<HDC>(nWparam);
+            if (reinterpret_cast<HWND>(nLparam) == pSelf->m_hServerSearch)
+            {
+                SetTextColor(hDc, detail::kTextColor);
+                SetBkColor(hDc, detail::kPanelAltColor);
                 return reinterpret_cast<LRESULT>(detail::PanelAltThemeBrush());
             }
             break;
         }
         case WM_NCHITTEST:
-            return self->NonClientHitTest({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            return pSelf->NonClientHitTest({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
         case WM_PAINT:
-            self->surface.Paint(detail::UiColor(detail::kWindowColor));
+            pSelf->m_tSurface.Paint(detail::UiColor(detail::kWindowColor));
             return 0;
-        case WM_PRINTCLIENT: {
-            RECT bounds{};
-            GetClientRect(window, &bounds);
-            self->surface.PaintTo(
-                reinterpret_cast<HDC>(wparam), bounds, detail::UiColor(detail::kWindowColor));
+        case WM_PRINTCLIENT:
+        {
+            RECT tBounds{};
+            GetClientRect(hWindow, &tBounds);
+            pSelf->m_tSurface.PaintTo(reinterpret_cast<HDC>(nWparam), tBounds, detail::UiColor(detail::kWindowColor));
             return 0;
         }
         case WM_ERASEBKGND:
             return 1;
         case WM_CLOSE:
-            if (self->close_pending)
+            if (pSelf->m_bClosePending)
+            {
                 return 0;
-            if (self->close_request_callback) {
-                self->close_pending = true;
-                self->terminal->workspace().SetEnabled(false);
+            }
+            if (pSelf->m_bCloseRequestCallback)
+            {
+                pSelf->m_bClosePending = true;
+                pSelf->m_pTerminal->workspace().SetEnabled(false);
                 // 检查期间冻结交互，但继续泵消息，后台保存/认证及 UI 完成事件可正常结束。
-                EnableWindow(window, FALSE);
-                try {
-                    self->close_request_callback([self, window](bool allowed) {
-                        if (!self->close_pending)
-                            return;
-                        self->close_pending = false;
-                        EnableWindow(window, TRUE);
-                        if (!allowed)
-                            self->terminal->workspace().SetEnabled(true);
-                        if (allowed) {
-                            ShowWindow(window, SW_HIDE);
-                            PostQuitMessage(0);
-                        }
-                    });
-                } catch (...) {
-                    self->close_pending = false;
-                    EnableWindow(window, TRUE);
-                    self->terminal->workspace().SetEnabled(true);
-                    ::SLink::ui::ShowMessageDialog(window,
-                                                   L"无法保存退出快照，窗口已保留，请重试。",
-                                                   L"SLink",
-                                                   MB_OK | MB_ICONERROR);
+                EnableWindow(hWindow, FALSE);
+                try
+                {
+                    pSelf->m_bCloseRequestCallback(
+                        [pSelf, hWindow](bool bAllowed)
+                        {
+                            if (!pSelf->m_bClosePending)
+                            {
+                                return;
+                            }
+                            pSelf->m_bClosePending = false;
+                            EnableWindow(hWindow, TRUE);
+                            if (!bAllowed)
+                            {
+                                pSelf->m_pTerminal->workspace().SetEnabled(true);
+                            }
+                            if (bAllowed)
+                            {
+                                ShowWindow(hWindow, SW_HIDE);
+                                PostQuitMessage(0);
+                            }
+                        });
+                }
+                catch (...)
+                {
+                    pSelf->m_bClosePending = false;
+                    EnableWindow(hWindow, TRUE);
+                    pSelf->m_pTerminal->workspace().SetEnabled(true);
+                    ::SLink::ui::ShowMessageDialog(
+                        hWindow, L"无法保存退出快照，窗口已保留，请重试。", L"SLink", MB_OK | MB_ICONERROR);
                 }
                 return 0;
             }
             // 先结束消息循环，让 Application 按依赖顺序保存编辑缓冲、停止网络任务。
             // HWND 由 MainWindow 析构最后销毁，不能在正文快照之前销毁 Scintilla。
-            ShowWindow(window, SW_HIDE);
-            self->terminal->workspace().SetEnabled(false);
+            ShowWindow(hWindow, SW_HIDE);
+            pSelf->m_pTerminal->workspace().SetEnabled(false);
             PostQuitMessage(0);
             return 0;
         case WM_DESTROY:
-            KillTimer(window, kLayoutTimerId);
-            self->layout_timer_pending = false;
+            KillTimer(hWindow, tKLayoutTimerId);
+            pSelf->m_bLayoutTimerPending = false;
             return 0;
         default:
             break;
         }
-        return DefWindowProcW(window, message, wparam, lparam);
+        return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     }
 
-    bool IsTitleBarDragPoint(const POINT point) const noexcept {
-        if (point.y < 0 || point.y >= title_bar_height) {
+    bool IsTitleBarDragPoint(const POINT tPoint) const noexcept
+    {
+        if (tPoint.y < 0 || tPoint.y >= m_nTitleBarHeight)
+        {
             return false;
         }
-        for (const detail::UiElement& element : surface.elements()) {
-            if (element.id == 0 || !element.visible || !element.enabled) {
+        for (const detail::UiElement &tElement : m_tSurface.elements())
+        {
+            if (tElement.id == 0 || !tElement.visible || !tElement.enabled)
+            {
                 continue;
             }
-            if (point.x >= element.bounds.left && point.x < element.bounds.right &&
-                point.y >= element.bounds.top && point.y < element.bounds.bottom) {
+            if (tPoint.x >= tElement.bounds.left && tPoint.x < tElement.bounds.right &&
+                tPoint.y >= tElement.bounds.top && tPoint.y < tElement.bounds.bottom)
+            {
                 return false;
             }
         }
         return true;
     }
 
-    int ResizeBorder() const noexcept {
-        if (!hwnd || IsZoomed(hwnd))
+    int ResizeBorder() const noexcept
+    {
+        if (!m_hHwnd || IsZoomed(m_hHwnd))
+        {
             return 0;
-        const UINT dpi = detail::WindowDpi(hwnd);
-        return GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) +
-               GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        }
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        return GetSystemMetricsForDpi(SM_CXSIZEFRAME, nDpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, nDpi);
     }
 
-    LRESULT NonClientHitTest(const POINT screen) const noexcept {
-        if (!hwnd || IsZoomed(hwnd)) {
+    LRESULT NonClientHitTest(const POINT tScreen) const noexcept
+    {
+        if (!m_hHwnd || IsZoomed(m_hHwnd))
+        {
             return HTCLIENT;
         }
-        RECT window_rect{};
-        GetWindowRect(hwnd, &window_rect);
-        const int frame = ResizeBorder();
-        const bool left = screen.x < window_rect.left + frame;
-        const bool right = screen.x >= window_rect.right - frame;
-        const bool top = screen.y < window_rect.top + frame;
-        const bool bottom = screen.y >= window_rect.bottom - frame;
-        if (top && left)
+        RECT tWindowRect{};
+        GetWindowRect(m_hHwnd, &tWindowRect);
+        const int nFrame = ResizeBorder();
+        const bool bLeft = tScreen.x < tWindowRect.left + nFrame;
+        const bool bRight = tScreen.x >= tWindowRect.right - nFrame;
+        const bool bTop = tScreen.y < tWindowRect.top + nFrame;
+        const bool bBottom = tScreen.y >= tWindowRect.bottom - nFrame;
+        if (bTop && bLeft)
+        {
             return HTTOPLEFT;
-        if (top && right)
+        }
+        if (bTop && bRight)
+        {
             return HTTOPRIGHT;
-        if (bottom && left)
+        }
+        if (bBottom && bLeft)
+        {
             return HTBOTTOMLEFT;
-        if (bottom && right)
+        }
+        if (bBottom && bRight)
+        {
             return HTBOTTOMRIGHT;
-        if (left)
+        }
+        if (bLeft)
+        {
             return HTLEFT;
-        if (right)
+        }
+        if (bRight)
+        {
             return HTRIGHT;
-        if (top)
+        }
+        if (bTop)
+        {
             return HTTOP;
-        if (bottom)
+        }
+        if (bBottom)
+        {
             return HTBOTTOM;
+        }
         return HTCLIENT;
     }
 
-    void ToggleMaximize() const {
-        ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+    void ToggleMaximize() const
+    {
+        ShowWindow(m_hHwnd, IsZoomed(m_hHwnd) ? SW_RESTORE : SW_MAXIMIZE);
     }
 
-    bool RegisterWindowClass() const {
-        WNDCLASSEXW wc{sizeof(wc)};
-        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-        wc.lpfnWndProc = &WindowProc;
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hIcon = static_cast<HICON>(LoadImageW(instance,
-                                                 MAKEINTRESOURCEW(IDI_SLINK),
-                                                 IMAGE_ICON,
-                                                 GetSystemMetrics(SM_CXICON),
-                                                 GetSystemMetrics(SM_CYICON),
-                                                 LR_DEFAULTCOLOR));
-        wc.hIconSm = static_cast<HICON>(LoadImageW(instance,
-                                                   MAKEINTRESOURCEW(IDI_SLINK),
-                                                   IMAGE_ICON,
-                                                   GetSystemMetrics(SM_CXSMICON),
-                                                   GetSystemMetrics(SM_CYSMICON),
-                                                   LR_DEFAULTCOLOR));
-        wc.lpszClassName = kMainWindowClass;
-        const ATOM atom = RegisterClassExW(&wc);
-        if (atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    bool RegisterWindowClass() const
+    {
+        WNDCLASSEXW tWc{sizeof(tWc)};
+        tWc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        tWc.lpfnWndProc = &WindowProc;
+        tWc.hInstance = m_hInstance;
+        tWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        tWc.hIcon = static_cast<HICON>(LoadImageW(m_hInstance,
+                                                  MAKEINTRESOURCEW(IDI_SLINK),
+                                                  IMAGE_ICON,
+                                                  GetSystemMetrics(SM_CXICON),
+                                                  GetSystemMetrics(SM_CYICON),
+                                                  LR_DEFAULTCOLOR));
+        tWc.hIconSm = static_cast<HICON>(LoadImageW(m_hInstance,
+                                                    MAKEINTRESOURCEW(IDI_SLINK),
+                                                    IMAGE_ICON,
+                                                    GetSystemMetrics(SM_CXSMICON),
+                                                    GetSystemMetrics(SM_CYSMICON),
+                                                    LR_DEFAULTCOLOR));
+        tWc.lpszClassName = chKMainWindowClass;
+        const ATOM tAtom = RegisterClassExW(&tWc);
+        if (tAtom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        {
             return false;
         }
-        WNDCLASSEXW guide{sizeof(guide)};
-        guide.lpfnWndProc = &SidebarResizeGuideProc;
-        guide.hInstance = instance;
-        guide.hCursor = LoadCursorW(nullptr, IDC_SIZEWE);
-        guide.lpszClassName = kSidebarResizeGuideClass;
-        const ATOM guide_atom = RegisterClassExW(&guide);
-        return guide_atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        WNDCLASSEXW tGuide{sizeof(tGuide)};
+        tGuide.lpfnWndProc = &SidebarResizeGuideProc;
+        tGuide.hInstance = m_hInstance;
+        tGuide.hCursor = LoadCursorW(nullptr, IDC_SIZEWE);
+        tGuide.lpszClassName = chKSidebarResizeGuideClass;
+        const ATOM tGuideAtom = RegisterClassExW(&tGuide);
+        return tGuideAtom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }
 
-    void DrainUiTasks() {
-        std::deque<std::function<void()>> pending;
+    void DrainUiTasks()
+    {
+        std::deque<std::function<void()>> arPending;
         {
-            std::scoped_lock lock(ui_task_mutex);
-            pending.swap(ui_tasks);
+            std::scoped_lock tLock(m_tUiTaskMutex);
+            arPending.swap(m_arUiTasks);
         }
-        for (auto& callback : pending) {
-            if (!callback) {
+        for (auto &tCallback : arPending)
+        {
+            if (!tCallback)
+            {
                 continue;
             }
-            try {
-                callback();
-            } catch (...) {
+            try
+            {
+                tCallback();
+            }
+            catch (...)
+            {
                 ::SLink::ui::ShowMessageDialog(
-                    hwnd, L"后台任务的界面回调执行失败。", L"SLink", MB_OK | MB_ICONERROR);
+                    m_hHwnd, L"后台任务的界面回调执行失败。", L"SLink", MB_OK | MB_ICONERROR);
             }
         }
     }
 
-    [[nodiscard]] bool UsesSharedServerSidebar() const noexcept {
-        return server_sidebar_visible &&
-               (active_page == MainPage::Terminal || active_page == MainPage::Transfer ||
-                active_page == MainPage::Editor);
+    [[nodiscard]] bool UsesSharedServerSidebar() const noexcept
+    {
+        return m_bServerSidebarVisible && (m_tActivePage == MainPage::Terminal || m_tActivePage == MainPage::Transfer ||
+                                           m_tActivePage == MainPage::Editor);
     }
 
-    [[nodiscard]] std::optional<std::size_t> SelectedServerIndex() const {
-        const HTREEITEM selected = server_list ? TreeView_GetSelection(server_list) : nullptr;
-        if (!selected) {
+    [[nodiscard]] std::optional<std::size_t> SelectedServerIndex() const
+    {
+        const HTREEITEM hSelected = m_hServerList ? TreeView_GetSelection(m_hServerList) : nullptr;
+        if (!hSelected)
+        {
             return std::nullopt;
         }
-        const auto row = static_cast<std::size_t>(reinterpret_cast<INT_PTR>(selected) - 1);
-        if (row >= visible_server_rows.size()) {
+        const auto tRow = static_cast<std::size_t>(reinterpret_cast<INT_PTR>(hSelected) - 1);
+        if (tRow >= m_arVisibleServerRows.size())
+        {
             return std::nullopt;
         }
-        return visible_server_rows[row].server_index;
+        return m_arVisibleServerRows[tRow].m_nServerIndex;
     }
 
-    bool NotifyCollapsedGroupsChanged() {
-        if (!collapsed_groups_changed) {
+    bool NotifyCollapsedGroupsChanged()
+    {
+        if (!m_arCollapsedGroupsChanged)
+        {
             return true;
         }
-        std::vector<std::string> ids;
-        ids.reserve(collapsed_server_groups.size());
-        for (const auto& id : collapsed_server_groups) {
-            ids.push_back(id.empty() ? std::string(kUngroupedCollapseKey) : id);
+        std::vector<std::string> arIds;
+        arIds.reserve(m_arCollapsedServerGroups.size());
+        for (const auto &tId : m_arCollapsedServerGroups)
+        {
+            arIds.push_back(tId.empty() ? std::string(sKUngroupedCollapseKey) : tId);
         }
-        std::ranges::sort(ids);
-        return collapsed_groups_changed(ids);
+        std::ranges::sort(arIds);
+        return m_arCollapsedGroupsChanged(arIds);
     }
 
-    void ToggleSelectedGroup() {
-        if (rebuilding_server_list || !server_list || GetWindowTextLengthW(server_search) != 0) {
+    void ToggleSelectedGroup()
+    {
+        if (m_bRebuildingServerList || !m_hServerList || GetWindowTextLengthW(m_hServerSearch) != 0)
+        {
             return;
         }
-        const auto selected = TreeView_GetSelection(server_list);
-        if (!selected) {
+        const auto tSelected = TreeView_GetSelection(m_hServerList);
+        if (!tSelected)
+        {
             return;
         }
-        const auto row = static_cast<std::size_t>(reinterpret_cast<INT_PTR>(selected) - 1);
-        if (row >= visible_server_rows.size() || visible_server_rows[row].server_index) {
+        const auto tRow = static_cast<std::size_t>(reinterpret_cast<INT_PTR>(tSelected) - 1);
+        if (tRow >= m_arVisibleServerRows.size() || m_arVisibleServerRows[tRow].m_nServerIndex)
+        {
             return;
         }
-        const auto id = visible_server_rows[row].group_id;
-        if (!collapsed_server_groups.erase(id)) {
-            collapsed_server_groups.insert(id);
+        const auto tId = m_arVisibleServerRows[tRow].m_sGroupId;
+        if (!m_arCollapsedServerGroups.erase(tId))
+        {
+            m_arCollapsedServerGroups.insert(tId);
         }
-        if (!NotifyCollapsedGroupsChanged()) {
-            if (!collapsed_server_groups.erase(id)) {
-                collapsed_server_groups.insert(id);
+        if (!NotifyCollapsedGroupsChanged())
+        {
+            if (!m_arCollapsedServerGroups.erase(tId))
+            {
+                m_arCollapsedServerGroups.insert(tId);
             }
             return;
         }
         PopulateServerList(true);
     }
 
-    void PopulateServerList(bool preserve_scroll = false) {
-        if (!server_list) {
+    void PopulateServerList(bool bPreserveScroll = false)
+    {
+        if (!m_hServerList)
+        {
             return;
         }
-        const int previous_scroll = preserve_scroll ? sidebar::ScrollOffset(server_list) : 0;
-        const int query_length = server_search ? GetWindowTextLengthW(server_search) : 0;
-        std::wstring query(static_cast<std::size_t>(std::max(0, query_length)) + 1, L'\0');
-        if (query_length > 0) {
-            GetWindowTextW(server_search, query.data(), query_length + 1);
+        const int nPreviousScroll = bPreserveScroll ? sidebar::ScrollOffset(m_hServerList) : 0;
+        const int nQueryLength = m_hServerSearch ? GetWindowTextLengthW(m_hServerSearch) : 0;
+        std::wstring sQuery(static_cast<std::size_t>(std::max(0, nQueryLength)) + 1, L'\0');
+        if (nQueryLength > 0)
+        {
+            GetWindowTextW(m_hServerSearch, sQuery.data(), nQueryLength + 1);
         }
-        query.resize(static_cast<std::size_t>(std::max(0, query_length)));
-        std::ranges::transform(query, query.begin(), [](const wchar_t value) {
-            return static_cast<wchar_t>(std::towlower(value));
-        });
+        sQuery.resize(static_cast<std::size_t>(std::max(0, nQueryLength)));
+        std::ranges::transform(sQuery,
+                               sQuery.begin(),
+                               [](const wchar_t chValue)
+                               {
+                                   return static_cast<wchar_t>(std::towlower(chValue));
+                               });
 
-        rebuilding_server_list = true;
-        SendMessageW(server_list, WM_SETREDRAW, FALSE, 0);
-        TreeView_DeleteAllItems(server_list);
-        visible_server_rows.clear();
-        HTREEITEM selected_item{};
-        visible_server_count = 0;
-        const auto contains_query = [&](std::wstring candidate) {
-            std::ranges::transform(candidate, candidate.begin(), [](const wchar_t value) {
-                return static_cast<wchar_t>(std::towlower(value));
-            });
-            return query.empty() || candidate.find(query) != std::wstring::npos;
+        m_bRebuildingServerList = true;
+        SendMessageW(m_hServerList, WM_SETREDRAW, FALSE, 0);
+        TreeView_DeleteAllItems(m_hServerList);
+        m_arVisibleServerRows.clear();
+        HTREEITEM hSelectedItem{};
+        m_nVisibleServerCount = 0;
+        const auto tContainsQuery = [&](std::wstring sCandidate)
+        {
+            std::ranges::transform(sCandidate,
+                                   sCandidate.begin(),
+                                   [](const wchar_t chValue)
+                                   {
+                                       return static_cast<wchar_t>(std::towlower(chValue));
+                                   });
+            return sQuery.empty() || sCandidate.find(sQuery) != std::wstring::npos;
         };
-        std::unordered_set<std::string> known_groups;
-        for (const auto& group : server_groups) {
-            known_groups.insert(group.id);
+        std::unordered_set<std::string> arKnownGroups;
+        for (const auto &tGroup : m_arServerGroups)
+        {
+            arKnownGroups.insert(tGroup.id);
         }
-        const auto append_group = [&](const std::string& id, const std::wstring& label) {
-            std::vector<std::size_t> members;
-            std::vector<std::size_t> matches;
-            const bool group_match = !query.empty() && contains_query(label);
-            for (std::size_t index = 0; index < server_items.size(); ++index) {
-                const auto& item = server_items[index];
-                const bool belongs =
-                    id.empty() ? (!item.group_id || !known_groups.contains(*item.group_id))
-                               : item.group_id == id;
-                if (!belongs) {
+        const auto tAppendGroup = [&](const std::string &sId, const std::wstring &sLabel)
+        {
+            std::vector<std::size_t> arMembers;
+            std::vector<std::size_t> arMatches;
+            const bool bGroupMatch = !sQuery.empty() && tContainsQuery(sLabel);
+            for (std::size_t nIndex = 0; nIndex < m_arServerItems.size(); ++nIndex)
+            {
+                const auto &tItem = m_arServerItems[nIndex];
+                const bool bBelongs =
+                    sId.empty() ? (!tItem.group_id || !arKnownGroups.contains(*tItem.group_id)) : tItem.group_id == sId;
+                if (!bBelongs)
+                {
                     continue;
                 }
-                members.push_back(index);
-                if (query.empty() || group_match || contains_query(item.label)) {
-                    matches.push_back(index);
+                arMembers.push_back(nIndex);
+                if (sQuery.empty() || bGroupMatch || tContainsQuery(tItem.label))
+                {
+                    arMatches.push_back(nIndex);
                 }
             }
-            if (id.empty() && members.empty()) {
+            if (sId.empty() && arMembers.empty())
+            {
                 return;
             }
-            if (!query.empty() && !group_match && matches.empty()) {
+            if (!sQuery.empty() && !bGroupMatch && arMatches.empty())
+            {
                 return;
             }
-            const bool expanded = !query.empty() || !collapsed_server_groups.contains(id);
-            std::wstring heading = expanded ? L"▾  " : L"▸  ";
-            heading += label + L" (" + std::to_wstring(members.size()) + L")";
-            TVINSERTSTRUCTW group_insert{};
-            group_insert.hParent = TVI_ROOT;
-            group_insert.hInsertAfter = TVI_LAST;
-            group_insert.item.mask = TVIF_TEXT | TVIF_PARAM;
-            group_insert.item.pszText = heading.data();
-            group_insert.item.lParam = 0;
-            TreeView_InsertItem(server_list, &group_insert);
-            visible_server_rows.push_back({std::nullopt, id});
-            ++visible_server_count;
-            if (!expanded) {
+            const bool bExpanded = !sQuery.empty() || !m_arCollapsedServerGroups.contains(sId);
+            std::wstring sHeading = bExpanded ? L"▾  " : L"▸  ";
+            sHeading += sLabel + L" (" + std::to_wstring(arMembers.size()) + L")";
+            TVINSERTSTRUCTW tGroupInsert{};
+            tGroupInsert.hParent = TVI_ROOT;
+            tGroupInsert.hInsertAfter = TVI_LAST;
+            tGroupInsert.item.mask = TVIF_TEXT | TVIF_PARAM;
+            tGroupInsert.item.pszText = sHeading.data();
+            tGroupInsert.item.lParam = 0;
+            TreeView_InsertItem(m_hServerList, &tGroupInsert);
+            m_arVisibleServerRows.push_back({std::nullopt, sId});
+            ++m_nVisibleServerCount;
+            if (!bExpanded)
+            {
                 return;
             }
-            for (const auto index : matches) {
-                std::wstring text = L"    " + server_items[index].label;
-                TVINSERTSTRUCTW insert{};
-                insert.hParent = TVI_ROOT;
-                insert.hInsertAfter = TVI_LAST;
-                insert.item.mask = TVIF_TEXT | TVIF_PARAM;
-                insert.item.pszText = text.data();
-                insert.item.lParam = static_cast<LPARAM>(index + 1);
-                const HTREEITEM inserted = TreeView_InsertItem(server_list, &insert);
-                visible_server_rows.push_back({index, id});
-                ++visible_server_count;
-                if (server_items[index].id == selected_server_id) {
-                    selected_item = inserted;
+            for (const auto tIndex : arMatches)
+            {
+                std::wstring sText = L"    " + m_arServerItems[tIndex].label;
+                TVINSERTSTRUCTW tInsert{};
+                tInsert.hParent = TVI_ROOT;
+                tInsert.hInsertAfter = TVI_LAST;
+                tInsert.item.mask = TVIF_TEXT | TVIF_PARAM;
+                tInsert.item.pszText = sText.data();
+                tInsert.item.lParam = static_cast<LPARAM>(tIndex + 1);
+                const HTREEITEM hInserted = TreeView_InsertItem(m_hServerList, &tInsert);
+                m_arVisibleServerRows.push_back({tIndex, sId});
+                ++m_nVisibleServerCount;
+                if (m_arServerItems[tIndex].id == m_sSelectedServerId)
+                {
+                    hSelectedItem = hInserted;
                 }
             }
         };
-        if (server_ungrouped) {
-            for (std::size_t index = 0; index < server_items.size(); ++index) {
-                if (!contains_query(server_items[index].label)) {
+        if (m_bServerUngrouped)
+        {
+            for (std::size_t nIndex = 0; nIndex < m_arServerItems.size(); ++nIndex)
+            {
+                if (!tContainsQuery(m_arServerItems[nIndex].label))
+                {
                     continue;
                 }
-                std::wstring text = server_items[index].label;
-                TVINSERTSTRUCTW insert{};
-                insert.hParent = TVI_ROOT;
-                insert.hInsertAfter = TVI_LAST;
-                insert.item.mask = TVIF_TEXT | TVIF_PARAM;
-                insert.item.pszText = text.data();
-                insert.item.lParam = static_cast<LPARAM>(index + 1);
-                const HTREEITEM inserted = TreeView_InsertItem(server_list, &insert);
-                visible_server_rows.push_back({index, {}});
-                ++visible_server_count;
-                if (server_items[index].id == selected_server_id) {
-                    selected_item = inserted;
+                std::wstring sText = m_arServerItems[nIndex].label;
+                TVINSERTSTRUCTW tInsert{};
+                tInsert.hParent = TVI_ROOT;
+                tInsert.hInsertAfter = TVI_LAST;
+                tInsert.item.mask = TVIF_TEXT | TVIF_PARAM;
+                tInsert.item.pszText = sText.data();
+                tInsert.item.lParam = static_cast<LPARAM>(nIndex + 1);
+                const HTREEITEM hInserted = TreeView_InsertItem(m_hServerList, &tInsert);
+                m_arVisibleServerRows.push_back({nIndex, {}});
+                ++m_nVisibleServerCount;
+                if (m_arServerItems[nIndex].id == m_sSelectedServerId)
+                {
+                    hSelectedItem = hInserted;
                 }
             }
-        } else {
-            append_group({}, L"未分组");
-            for (const auto& group : server_groups) {
-                append_group(group.id, group.label);
+        }
+        else
+        {
+            tAppendGroup({}, L"未分组");
+            for (const auto &tGroup : m_arServerGroups)
+            {
+                tAppendGroup(tGroup.id, tGroup.label);
             }
         }
-        TreeView_SelectItem(server_list, selected_item);
-        if (preserve_scroll) {
+        TreeView_SelectItem(m_hServerList, hSelectedItem);
+        if (bPreserveScroll)
+        {
             // SelectItem 会自动滚到旧服务器；分组操作应以用户正在看的位置为准。
-            sidebar::SetScrollOffset(server_list, previous_scroll);
+            sidebar::SetScrollOffset(m_hServerList, nPreviousScroll);
         }
-        SendMessageW(server_list, WM_SETREDRAW, TRUE, 0);
-        rebuilding_server_list = false;
-        if (UsesSharedServerSidebar()) {
-            ShowWindow(server_list, visible_server_count == 0 ? SW_HIDE : SW_SHOWNOACTIVATE);
+        SendMessageW(m_hServerList, WM_SETREDRAW, TRUE, 0);
+        m_bRebuildingServerList = false;
+        if (UsesSharedServerSidebar())
+        {
+            ShowWindow(m_hServerList, m_nVisibleServerCount == 0 ? SW_HIDE : SW_SHOWNOACTIVATE);
         }
-        InvalidateRect(server_list, nullptr, FALSE);
-        InvalidateRect(hwnd, &server_list_frame, FALSE);
+        InvalidateRect(m_hServerList, nullptr, FALSE);
+        InvalidateRect(m_hHwnd, &m_tServerListFrame, FALSE);
     }
 
-    bool SelectServer(std::string_view server_id) {
-        const auto found = std::ranges::find(server_items, server_id, &ServerSidebarItem::id);
-        if (found == server_items.end()) {
+    bool SelectServer(std::string_view sServerId)
+    {
+        const auto tFound = std::ranges::find(m_arServerItems, sServerId, &ServerSidebarItem::id);
+        if (tFound == m_arServerItems.end())
+        {
             return false;
         }
-        selected_server_id.assign(server_id);
-        const std::size_t target =
-            static_cast<std::size_t>(std::distance(server_items.begin(), found));
-        if (!server_ungrouped && server_search && GetWindowTextLengthW(server_search) == 0) {
-            const std::string group = found->group_id.value_or(std::string{});
-            if (collapsed_server_groups.erase(group) != 0) {
-                if (NotifyCollapsedGroupsChanged()) {
+        m_sSelectedServerId.assign(sServerId);
+        const std::size_t nTarget = static_cast<std::size_t>(std::distance(m_arServerItems.begin(), tFound));
+        if (!m_bServerUngrouped && m_hServerSearch && GetWindowTextLengthW(m_hServerSearch) == 0)
+        {
+            const std::string sGroup = tFound->group_id.value_or(std::string{});
+            if (m_arCollapsedServerGroups.erase(sGroup) != 0)
+            {
+                if (NotifyCollapsedGroupsChanged())
+                {
                     PopulateServerList();
-                } else {
-                    collapsed_server_groups.insert(group);
+                }
+                else
+                {
+                    m_arCollapsedServerGroups.insert(sGroup);
                 }
             }
         }
-        for (HTREEITEM item = TreeView_GetRoot(server_list); item;
-             item = TreeView_GetNextSibling(server_list, item)) {
-            TVITEMW value{};
-            value.mask = TVIF_PARAM;
-            value.hItem = item;
-            if (TreeView_GetItem(server_list, &value) &&
-                value.lParam == static_cast<LPARAM>(target + 1)) {
-                TreeView_SelectItem(server_list, item);
-                TreeView_EnsureVisible(server_list, item);
+        for (HTREEITEM item = TreeView_GetRoot(m_hServerList); item;
+             item = TreeView_GetNextSibling(m_hServerList, item))
+        {
+            TVITEMW tValue{};
+            tValue.mask = TVIF_PARAM;
+            tValue.hItem = item;
+            if (TreeView_GetItem(m_hServerList, &tValue) && tValue.lParam == static_cast<LPARAM>(nTarget + 1))
+            {
+                TreeView_SelectItem(m_hServerList, item);
+                TreeView_EnsureVisible(m_hServerList, item);
                 return true;
             }
         }
@@ -848,21 +1016,24 @@ struct MainWindow::Impl {
         return true;
     }
 
-    void ActivateSelectedServer() {
-        const auto selected = SelectedServerIndex();
-        if (!selected) {
+    void ActivateSelectedServer()
+    {
+        const auto tSelected = SelectedServerIndex();
+        if (!tSelected)
+        {
             return;
         }
-        const std::string_view server_id = server_items[*selected].id;
-        switch (active_page) {
+        const std::string_view sServerId = m_arServerItems[*tSelected].id;
+        switch (m_tActivePage)
+        {
         case MainPage::Terminal:
-            terminal->ActivateServer(server_id);
+            m_pTerminal->ActivateServer(sServerId);
             break;
         case MainPage::Transfer:
-            transfer->ActivateServer(server_id);
+            m_pTransfer->ActivateServer(sServerId);
             break;
         case MainPage::Editor:
-            editor->ActivateServer(server_id);
+            m_pEditor->ActivateServer(sServerId);
             break;
         case MainPage::PortForward:
         case MainPage::Settings:
@@ -870,1207 +1041,1317 @@ struct MainWindow::Impl {
         }
     }
 
-    [[nodiscard]] bool SidebarResizeHandleAt(const POINT point) const noexcept {
-        if (!UsesSharedServerSidebar()) {
+    [[nodiscard]] bool SidebarResizeHandleAt(const POINT tPoint) const noexcept
+    {
+        if (!UsesSharedServerSidebar())
+        {
             return false;
         }
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const int edge = detail::ScaleForDpi(server_sidebar_width_dip, dpi);
-        const int hit = detail::ScaleForDpi(6, dpi);
-        return point.y >= title_bar_height && std::abs(point.x - edge) <= hit;
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        const int nEdge = detail::ScaleForDpi(m_nServerSidebarWidthDip, nDpi);
+        const int nHit = detail::ScaleForDpi(6, nDpi);
+        return tPoint.y >= m_nTitleBarHeight && std::abs(tPoint.x - nEdge) <= nHit;
     }
 
-    bool BeginSidebarResize(const POINT point) {
-        if (!SidebarResizeHandleAt(point)) {
+    bool BeginSidebarResize(const POINT tPoint)
+    {
+        if (!SidebarResizeHandleAt(tPoint))
+        {
             return false;
         }
-        resizing_server_sidebar = true;
-        sidebar_resize_start =
-            detail::ScaleForDpi(server_sidebar_width_dip, detail::WindowDpi(hwnd));
-        sidebar_resize_preview = sidebar_resize_start;
-        SetCapture(hwnd);
+        m_bResizingServerSidebar = true;
+        m_nSidebarResizeStart = detail::ScaleForDpi(m_nServerSidebarWidthDip, detail::WindowDpi(m_hHwnd));
+        m_nSidebarResizePreview = m_nSidebarResizeStart;
+        SetCapture(m_hHwnd);
         (void)SetSidebarResizeCursor();
         UpdateSidebarResizeGuide();
         return true;
     }
 
-    void UpdateSidebarResize(const POINT point) {
-        if (!resizing_server_sidebar) {
+    void UpdateSidebarResize(const POINT tPoint)
+    {
+        if (!m_bResizingServerSidebar)
+        {
             return;
         }
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const int preferred_maximum = detail::ScaleForDpi(theme::kServerSidebarMaximumWidth, dpi);
-        const int content_minimum =
-            detail::ScaleForDpi(theme::kServerSidebarContentMinimumWidth, dpi);
-        const int maximum = std::max(
-            0, std::min(preferred_maximum, static_cast<int>(client.right) - content_minimum));
-        const int next = std::clamp(static_cast<int>(point.x), 0, maximum);
-        if (next != sidebar_resize_preview) {
-            sidebar_resize_preview = next;
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        const int nPreferredMaximum = detail::ScaleForDpi(theme::kServerSidebarMaximumWidth, nDpi);
+        const int nContentMinimum = detail::ScaleForDpi(theme::kServerSidebarContentMinimumWidth, nDpi);
+        const int nMaximum =
+            std::max(0, std::min(nPreferredMaximum, static_cast<int>(tClient.right) - nContentMinimum));
+        const int nNext = std::clamp(static_cast<int>(tPoint.x), 0, nMaximum);
+        if (nNext != m_nSidebarResizePreview)
+        {
+            m_nSidebarResizePreview = nNext;
             UpdateSidebarResizeGuide();
         }
     }
 
-    void UpdateSidebarResizeGuide() const {
-        if (!sidebar_resize_guide || !resizing_server_sidebar || sidebar_resize_preview < 0) {
-            if (sidebar_resize_guide) {
-                ShowWindow(sidebar_resize_guide, SW_HIDE);
+    void UpdateSidebarResizeGuide() const
+    {
+        if (!m_hSidebarResizeGuide || !m_bResizingServerSidebar || m_nSidebarResizePreview < 0)
+        {
+            if (m_hSidebarResizeGuide)
+            {
+                ShowWindow(m_hSidebarResizeGuide, SW_HIDE);
             }
             return;
         }
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const int thickness = std::max(1, detail::ScaleForDpi(2, detail::WindowDpi(hwnd)));
-        POINT origin{std::max(0, sidebar_resize_preview - thickness / 2), title_bar_height};
-        ClientToScreen(hwnd, &origin);
-        SetWindowPos(sidebar_resize_guide,
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        const int nThickness = std::max(1, detail::ScaleForDpi(2, detail::WindowDpi(m_hHwnd)));
+        POINT tOrigin{std::max(0, m_nSidebarResizePreview - nThickness / 2), m_nTitleBarHeight};
+        ClientToScreen(m_hHwnd, &tOrigin);
+        SetWindowPos(m_hSidebarResizeGuide,
                      HWND_TOPMOST,
-                     origin.x,
-                     origin.y,
-                     thickness,
-                     std::max(1, static_cast<int>(client.bottom) - title_bar_height),
+                     tOrigin.x,
+                     tOrigin.y,
+                     nThickness,
+                     std::max(1, static_cast<int>(tClient.bottom) - m_nTitleBarHeight),
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(sidebar_resize_guide, nullptr, FALSE);
-        UpdateWindow(sidebar_resize_guide);
+        InvalidateRect(m_hSidebarResizeGuide, nullptr, FALSE);
+        UpdateWindow(m_hSidebarResizeGuide);
     }
 
-    void EndSidebarResize(const bool commit) {
-        if (!resizing_server_sidebar) {
+    void EndSidebarResize(const bool bCommit)
+    {
+        if (!m_bResizingServerSidebar)
+        {
             return;
         }
-        ShowWindow(sidebar_resize_guide, SW_HIDE);
-        if (commit && sidebar_resize_preview >= 0) {
+        ShowWindow(m_hSidebarResizeGuide, SW_HIDE);
+        if (bCommit && m_nSidebarResizePreview >= 0)
+        {
             // 靠近窗口左边缘即折叠；保留先前宽度，点图标时可按原宽度展开。
-            if (sidebar_resize_preview <= detail::ScaleForDpi(24, detail::WindowDpi(hwnd))) {
-                server_sidebar_visible = false;
+            if (m_nSidebarResizePreview <= detail::ScaleForDpi(24, detail::WindowDpi(m_hHwnd)))
+            {
+                m_bServerSidebarVisible = false;
                 StartSidebarMotion();
-            } else {
-                server_sidebar_width_dip =
-                    MulDiv(sidebar_resize_preview, 96, detail::WindowDpi(hwnd));
+            }
+            else
+            {
+                m_nServerSidebarWidthDip = MulDiv(m_nSidebarResizePreview, 96, detail::WindowDpi(m_hHwnd));
             }
         }
-        resizing_server_sidebar = false;
-        sidebar_resize_preview = -1;
-        if (GetCapture() == hwnd) {
+        m_bResizingServerSidebar = false;
+        m_nSidebarResizePreview = -1;
+        if (GetCapture() == m_hHwnd)
+        {
             ReleaseCapture();
         }
-        if (commit) {
+        if (bCommit)
+        {
             CommitLayoutNow();
-            if (active_page == MainPage::Editor) {
-                editor->RefreshLayout();
+            if (m_tActivePage == MainPage::Editor)
+            {
+                m_pEditor->RefreshLayout();
             }
         }
     }
 
-    [[nodiscard]] bool SetSidebarResizeCursor() const {
-        POINT point{};
-        GetCursorPos(&point);
-        ScreenToClient(hwnd, &point);
-        if (resizing_server_sidebar || SidebarResizeHandleAt(point)) {
+    [[nodiscard]] bool SetSidebarResizeCursor() const
+    {
+        POINT tPoint{};
+        GetCursorPos(&tPoint);
+        ScreenToClient(m_hHwnd, &tPoint);
+        if (m_bResizingServerSidebar || SidebarResizeHandleAt(tPoint))
+        {
             SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             return true;
         }
         return false;
     }
 
-    bool CreateChildren() {
-        if (!surface.Initialize(hwnd) || !sidebar::RegisterClass(instance)) {
+    bool CreateChildren()
+    {
+        if (!m_tSurface.Initialize(m_hHwnd) || !sidebar::RegisterClass(m_hInstance))
+        {
             return false;
         }
-        server_list = CreateWindowExW(
-            0,
-            sidebar::kClassName,
-            L"",
-            WS_CHILD | WS_TABSTOP | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NONEVENHEIGHT,
-            0,
-            0,
-            0,
-            0,
-            hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSharedServerListId)),
-            instance,
-            nullptr);
-        server_search =
+        m_hServerList =
             CreateWindowExW(0,
-                            L"EDIT",
+                            sidebar::kClassName,
                             L"",
-                            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+                            WS_CHILD | WS_TABSTOP | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NONEVENHEIGHT,
                             0,
                             0,
                             0,
                             0,
-                            hwnd,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSharedServerSearchId)),
-                            instance,
+                            m_hHwnd,
+                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKSharedServerListId)),
+                            m_hInstance,
                             nullptr);
-        sidebar_resize_guide =
-            CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                            kSidebarResizeGuideClass,
-                            L"",
-                            WS_POPUP,
-                            0,
-                            0,
-                            0,
-                            0,
-                            hwnd,
-                            nullptr,
-                            instance,
-                            nullptr);
-        if (!server_list || !server_search || !sidebar_resize_guide) {
+        m_hServerSearch = CreateWindowExW(0,
+                                          L"EDIT",
+                                          L"",
+                                          WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          m_hHwnd,
+                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(nKSharedServerSearchId)),
+                                          m_hInstance,
+                                          nullptr);
+        m_hSidebarResizeGuide = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                                chKSidebarResizeGuideClass,
+                                                L"",
+                                                WS_POPUP,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                m_hHwnd,
+                                                nullptr,
+                                                m_hInstance,
+                                                nullptr);
+        if (!m_hServerList || !m_hServerSearch || !m_hSidebarResizeGuide)
+        {
             return false;
         }
-        SetLayeredWindowAttributes(
-            sidebar_resize_guide, kResizeGuideTransparentColor, 0, LWA_COLORKEY);
+        SetLayeredWindowAttributes(m_hSidebarResizeGuide, tKResizeGuideTransparentColor, 0, LWA_COLORKEY);
         RecreateSidebarFonts();
-        detail::ApplySelfDrawnTheme(server_list);
-        detail::ApplySelfDrawnTheme(server_search);
-        if (!terminal->Create(hwnd, instance) || !transfer->Create(hwnd, instance) ||
-            !editor->Create(hwnd, instance) || !port_forward->Create(hwnd, instance)) {
+        detail::ApplySelfDrawnTheme(m_hServerList);
+        detail::ApplySelfDrawnTheme(m_hServerSearch);
+        if (!m_pTerminal->Create(m_hHwnd, m_hInstance) || !m_pTransfer->Create(m_hHwnd, m_hInstance) ||
+            !m_pEditor->Create(m_hHwnd, m_hInstance) || !m_pPortForward->Create(m_hHwnd, m_hInstance))
+        {
             return false;
         }
-        terminal->ClearServers();
+        m_pTerminal->ClearServers();
         Navigate(MainPage::Terminal);
         return true;
     }
 
-    void RecreateSidebarFonts() {
-        if (!hwnd || !server_list || !server_search) {
+    void RecreateSidebarFonts()
+    {
+        if (!m_hHwnd || !m_hServerList || !m_hServerSearch)
+        {
             return;
         }
-        const UINT dpi = detail::WindowDpi(hwnd);
-        HFONT next_server_font = detail::CreateUiFont(dpi, 10, false);
-        HFONT next_search_font = detail::CreateUiFont(dpi, 10, false);
-        detail::SetControlFont(server_list, next_server_font);
-        detail::SetControlFont(server_search, next_search_font);
-        TreeView_SetItemHeight(server_list, detail::ScaleForDpi(theme::kServerListItemHeight, dpi));
-        SendMessageW(server_search,
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        HFONT hNextServerFont = detail::CreateUiFont(nDpi, 10, false);
+        HFONT hNextSearchFont = detail::CreateUiFont(nDpi, 10, false);
+        detail::SetControlFont(m_hServerList, hNextServerFont);
+        detail::SetControlFont(m_hServerSearch, hNextSearchFont);
+        TreeView_SetItemHeight(m_hServerList, detail::ScaleForDpi(theme::kServerListItemHeight, nDpi));
+        SendMessageW(m_hServerSearch,
                      EM_SETMARGINS,
                      EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                     MAKELPARAM(detail::ScaleForDpi(6, dpi), detail::ScaleForDpi(6, dpi)));
-        if (server_font) {
-            DeleteObject(server_font);
+                     MAKELPARAM(detail::ScaleForDpi(6, nDpi), detail::ScaleForDpi(6, nDpi)));
+        if (m_hServerFont)
+        {
+            DeleteObject(m_hServerFont);
         }
-        if (search_font) {
-            DeleteObject(search_font);
+        if (m_hSearchFont)
+        {
+            DeleteObject(m_hSearchFont);
         }
-        server_font = next_server_font;
-        search_font = next_search_font;
+        m_hServerFont = hNextServerFont;
+        m_hSearchFont = hNextSearchFont;
     }
 
-    void HandleClick(int id) {
-        if (id == kMinimizeWindowId) {
-            ShowWindow(hwnd, SW_MINIMIZE);
+    void HandleClick(int nId)
+    {
+        if (nId == nKMinimizeWindowId)
+        {
+            ShowWindow(m_hHwnd, SW_MINIMIZE);
             return;
         }
-        if (id == kMaximizeWindowId) {
+        if (nId == nKMaximizeWindowId)
+        {
             ToggleMaximize();
             return;
         }
-        if (id == kCloseWindowId) {
-            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        if (nId == nKCloseWindowId)
+        {
+            SendMessageW(m_hHwnd, WM_CLOSE, 0, 0);
             return;
         }
-        if (id >= kNavigationFirstId && id < kNavigationFirstId + kNavigationCount) {
-            Navigate(kNavigationItems[static_cast<std::size_t>(id - kNavigationFirstId)].page);
+        if (nId >= nKNavigationFirstId && nId < nKNavigationFirstId + nKNavigationCount)
+        {
+            Navigate(arKNavigationItems[static_cast<std::size_t>(nId - nKNavigationFirstId)].m_tPage);
             return;
         }
-        if (id == kToggleServersId) {
-            server_sidebar_visible = !server_sidebar_visible;
+        if (nId == nKToggleServersId)
+        {
+            m_bServerSidebarVisible = !m_bServerSidebarVisible;
             StartSidebarMotion();
             CommitLayoutNow();
             // 页面边界为了窗口缩放性能使用 SWP_NOREDRAW。侧栏是一次离散切换，
             // 因此在新边界提交后立即刷新当前编辑页，确保文件列表不会保留旧剪裁区。
-            if (active_page == MainPage::Editor) {
-                editor->RefreshLayout();
+            if (m_tActivePage == MainPage::Editor)
+            {
+                m_pEditor->RefreshLayout();
             }
             return;
         }
-        if (id == kManageServersId && server_manager_callback) {
-            try {
-                server_manager_callback();
-            } catch (...) {
-                ::SLink::ui::ShowMessageDialog(
-                    hwnd, L"无法打开服务器管理界面。", L"SLink", MB_OK | MB_ICONERROR);
+        if (nId == nKManageServersId && m_tServerManagerCallback)
+        {
+            try
+            {
+                m_tServerManagerCallback();
+            }
+            catch (...)
+            {
+                ::SLink::ui::ShowMessageDialog(m_hHwnd, L"无法打开服务器管理界面。", L"SLink", MB_OK | MB_ICONERROR);
             }
             return;
         }
-        if (id == kAccountPasswordsId && account_passwords_callback) {
-            account_passwords_callback();
+        if (nId == nKAccountPasswordsId && m_tAccountPasswordsCallback)
+        {
+            m_tAccountPasswordsCallback();
             return;
         }
-        if (id == kHistoryManagerId && command_history_manager_callback) {
-            command_history_manager_callback();
+        if (nId == nKHistoryManagerId && m_tCommandHistoryManagerCallback)
+        {
+            m_tCommandHistoryManagerCallback();
             return;
         }
-        if (id == kHistorySuggestionsId || id == kHistoryPersistenceId) {
-            const bool next_enabled =
-                id == kHistorySuggestionsId ? !command_history_enabled : command_history_enabled;
-            const bool next_persist =
-                id == kHistoryPersistenceId ? !command_history_persist : command_history_persist;
-            if (command_history_changed && !command_history_changed(next_enabled, next_persist))
+        if (nId == nKHistorySuggestionsId || nId == nKHistoryPersistenceId)
+        {
+            const bool bNextEnabled =
+                nId == nKHistorySuggestionsId ? !m_bCommandHistoryEnabled : m_bCommandHistoryEnabled;
+            const bool bNextPersist =
+                nId == nKHistoryPersistenceId ? !m_bCommandHistoryPersist : m_bCommandHistoryPersist;
+            if (m_bCommandHistoryChanged && !m_bCommandHistoryChanged(bNextEnabled, bNextPersist))
+            {
                 return;
-            command_history_enabled = next_enabled;
-            command_history_persist = next_persist;
+            }
+            m_bCommandHistoryEnabled = bNextEnabled;
+            m_bCommandHistoryPersist = bNextPersist;
             CommitLayoutNow();
             return;
         }
-        if (id == kDarkThemeId || id == kLightThemeId) {
-            const theme::Mode next = id == kLightThemeId ? theme::Mode::Light : theme::Mode::Dark;
-            if (next == selected_theme) {
+        if (nId == nKDarkThemeId || nId == nKLightThemeId)
+        {
+            const theme::Mode tNext = nId == nKLightThemeId ? theme::Mode::Light : theme::Mode::Dark;
+            if (tNext == m_tSelectedTheme)
+            {
                 return;
             }
-            if (theme_changed_callback && !theme_changed_callback(next)) {
+            if (m_bThemeChangedCallback && !m_bThemeChangedCallback(tNext))
+            {
                 return;
             }
-            selected_theme = next;
-            ApplyThemeNow(next);
+            m_tSelectedTheme = tNext;
+            ApplyThemeNow(tNext);
             return;
         }
-        if (id == kServerUngroupedId) {
-            const bool next = !server_ungrouped;
-            if (server_ungrouped_changed && !server_ungrouped_changed(next)) {
+        if (nId == nKServerUngroupedId)
+        {
+            const bool bNext = !m_bServerUngrouped;
+            if (m_bServerUngroupedChanged && !m_bServerUngroupedChanged(bNext))
+            {
                 return;
             }
-            server_ungrouped = next;
+            m_bServerUngrouped = bNext;
             PopulateServerList(true);
             CommitLayoutNow();
             return;
         }
-        if (id == kEditorWordWrapId) {
-            const bool next = !editor_word_wrap;
-            if (editor_word_wrap_changed && !editor_word_wrap_changed(next))
+        if (nId == nKEditorWordWrapId)
+        {
+            const bool bNext = !m_bEditorWordWrap;
+            if (m_bEditorWordWrapChanged && !m_bEditorWordWrapChanged(bNext))
+            {
                 return;
-            editor_word_wrap = next;
-            editor->SetWordWrap(next);
+            }
+            m_bEditorWordWrap = bNext;
+            m_pEditor->SetWordWrap(bNext);
             CommitLayoutNow();
             return;
         }
     }
 
-    void ApplyThemeNow(const theme::Mode mode) {
-        theme::SetMode(mode);
-        detail::EnableDarkTitleBar(hwnd);
-        detail::ApplyThemeToWindowTree(hwnd);
-        terminal->ApplyTheme();
-        terminal->workspace().ApplyTheme();
-        transfer->ApplyTheme();
-        editor->ApplyTheme();
-        port_forward->ApplyTheme();
+    void ApplyThemeNow(const theme::Mode tMode)
+    {
+        theme::SetMode(tMode);
+        detail::EnableDarkTitleBar(m_hHwnd);
+        detail::ApplyThemeToWindowTree(m_hHwnd);
+        m_pTerminal->ApplyTheme();
+        m_pTerminal->workspace().ApplyTheme();
+        m_pTransfer->ApplyTheme();
+        m_pEditor->ApplyTheme();
+        m_pPortForward->ApplyTheme();
         // 改动快照等是拥有者窗口而非子窗口，EnumChildWindows 不会覆盖它们。
         EnumThreadWindows(
             GetCurrentThreadId(),
-            +[](HWND window, LPARAM owner) -> BOOL {
-                if (window == reinterpret_cast<HWND>(owner) ||
-                    GetAncestor(window, GA_ROOTOWNER) != reinterpret_cast<HWND>(owner))
+            +[](HWND hWindow, LPARAM nOwner) -> BOOL
+            {
+                if (hWindow == reinterpret_cast<HWND>(nOwner) ||
+                    GetAncestor(hWindow, GA_ROOTOWNER) != reinterpret_cast<HWND>(nOwner))
+                {
                     return TRUE;
-                wchar_t name[128]{};
-                GetClassNameW(window, name, 128);
-                if (std::wstring_view(name).starts_with(L"SLink.")) {
-                    detail::ApplyPopupWindowTheme(window);
-                    SendMessageW(window, WM_THEMECHANGED, 0, 0);
-                    RedrawWindow(
-                        window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
+                }
+                wchar_t chName[128]{};
+                GetClassNameW(hWindow, chName, 128);
+                if (std::wstring_view(chName).starts_with(L"SLink."))
+                {
+                    detail::ApplyPopupWindowTheme(hWindow);
+                    SendMessageW(hWindow, WM_THEMECHANGED, 0, 0);
+                    RedrawWindow(hWindow, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
                 }
                 return TRUE;
             },
-            reinterpret_cast<LPARAM>(hwnd));
+            reinterpret_cast<LPARAM>(m_hHwnd));
         CommitLayoutNow();
-        RedrawWindow(hwnd,
-                     nullptr,
-                     nullptr,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        RedrawWindow(
+            m_hHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
-    void Navigate(MainPage page) {
-        if (navigation_initialized && page == active_page) {
+    void Navigate(MainPage tPage)
+    {
+        if (m_bNavigationInitialized && tPage == m_tActivePage)
+        {
             // 同页不重建，但窗口刚缩放时仍须提交待处理尺寸，不能丢掉这次布局。
-            if (layout_timer_pending)
+            if (m_bLayoutTimerPending)
+            {
                 CommitScheduledLayout();
+            }
             return;
         }
-        if (page != active_page)
-            StartNavigationMotion(page);
-        if (!navigation_initialized) {
-            terminal->Show(false);
-            transfer->Show(false);
-            editor->Show(false);
-            port_forward->Show(false);
-            navigation_initialized = true;
-        } else {
+        if (tPage != m_tActivePage)
+        {
+            StartNavigationMotion(tPage);
+        }
+        if (!m_bNavigationInitialized)
+        {
+            m_pTerminal->Show(false);
+            m_pTransfer->Show(false);
+            m_pEditor->Show(false);
+            m_pPortForward->Show(false);
+            m_bNavigationInitialized = true;
+        }
+        else
+        {
             // 只隐藏离开的页面。反复隐藏未参与切换的页面会重复清理画布、拖拽与布局状态。
-            switch (active_page) {
+            switch (m_tActivePage)
+            {
             case MainPage::Terminal:
-                terminal->Show(false);
+                m_pTerminal->Show(false);
                 break;
             case MainPage::Transfer:
-                transfer->Show(false);
+                m_pTransfer->Show(false);
                 break;
             case MainPage::Editor:
-                editor->Show(false);
+                m_pEditor->Show(false);
                 break;
             case MainPage::PortForward:
-                port_forward->Show(false);
+                m_pPortForward->Show(false);
                 break;
             case MainPage::Settings:
                 break;
             }
         }
-        active_page = page;
-        if (page == MainPage::Terminal || page == MainPage::Settings)
+        m_tActivePage = tPage;
+        if (tPage == MainPage::Terminal || tPage == MainPage::Settings)
+        {
             table::ReleaseSharedBackBuffer();
+        }
         // Size the destination while it is still hidden. Showing a
         // page before its new bounds were committed left newly exposed areas
         // unpainted, so sibling terminal pixels could remain visible beneath
         // the editor page until the next full repaint.
         CommitLayoutNow();
-        switch (page) {
+        switch (tPage)
+        {
         case MainPage::Terminal:
-            terminal->Show(true);
+            m_pTerminal->Show(true);
             break;
         case MainPage::Transfer:
-            transfer->Show(true);
+            m_pTransfer->Show(true);
             break;
         case MainPage::Editor:
-            editor->Show(true);
+            m_pEditor->Show(true);
             break;
         case MainPage::PortForward:
-            port_forward->Show(true);
+            m_pPortForward->Show(true);
             break;
         case MainPage::Settings:
-            SetFocus(hwnd);
+            SetFocus(m_hHwnd);
             break;
         }
     }
 
-    void ScheduleIdleMaintenance(std::chrono::steady_clock::time_point deadline) {
-        if (!idle_maintenance || deadline == std::chrono::steady_clock::time_point::max())
+    void ScheduleIdleMaintenance(std::chrono::steady_clock::time_point tDeadline)
+    {
+        if (!m_tIdleMaintenance || tDeadline == std::chrono::steady_clock::time_point::max())
+        {
             return;
+        }
         // 不同后台会话可先后发布快照；迟到的较晚期限不能推迟较早资源的回收。
-        if (idle_maintenance_deadline && *idle_maintenance_deadline <= deadline)
+        if (m_tIdleMaintenanceDeadline && *m_tIdleMaintenanceDeadline <= tDeadline)
+        {
             return;
-        KillTimer(hwnd, kIdleMaintenanceTimerId);
-        idle_maintenance_deadline = deadline;
-        const auto delay = std::chrono::ceil<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-        if (!SetTimer(hwnd,
-                      kIdleMaintenanceTimerId,
-                      static_cast<UINT>((std::clamp)(delay.count(), 1LL, 0x7fffffffLL)),
-                      nullptr)) {
-            idle_maintenance_deadline.reset();
-            OutputDebugStringW(
-                L"SLink: idle maintenance timer unavailable; retry on next cache update.\n");
+        }
+        KillTimer(m_hHwnd, tKIdleMaintenanceTimerId);
+        m_tIdleMaintenanceDeadline = tDeadline;
+        const auto tDelay = std::chrono::ceil<std::chrono::milliseconds>(tDeadline - std::chrono::steady_clock::now());
+        if (!SetTimer(m_hHwnd,
+                      tKIdleMaintenanceTimerId,
+                      static_cast<UINT>((std::clamp)(tDelay.count(), 1LL, 0x7fffffffLL)),
+                      nullptr))
+        {
+            m_tIdleMaintenanceDeadline.reset();
+            core::LogWarn(L"SLink: idle maintenance timer unavailable; retry on next cache update.\n");
         }
     }
 
-    void ScheduleLayout(const int width, const int height) {
-        if (minimized || IsIconic(hwnd) || width <= 0 || height <= 0)
-            return;
-        pending_layout_size = {width, height};
-        if (layout_timer_pending) {
-            return;
-        }
-        if (SetTimer(hwnd, kLayoutTimerId, kLayoutIntervalMs, nullptr) != 0) {
-            layout_timer_pending = true;
+    void ScheduleLayout(const int nWidth, const int nHeight)
+    {
+        if (m_bMinimized || IsIconic(m_hHwnd) || nWidth <= 0 || nHeight <= 0)
+        {
             return;
         }
-        surface.Resize(width, height);
-        Layout(width, height);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        m_tPendingLayoutSize = {nWidth, nHeight};
+        if (m_bLayoutTimerPending)
+        {
+            return;
+        }
+        if (SetTimer(m_hHwnd, tKLayoutTimerId, nKLayoutIntervalMs, nullptr) != 0)
+        {
+            m_bLayoutTimerPending = true;
+            return;
+        }
+        m_tSurface.Resize(nWidth, nHeight);
+        Layout(nWidth, nHeight);
+        InvalidateRect(m_hHwnd, nullptr, FALSE);
     }
 
-    void CommitScheduledLayout() {
-        if (!layout_timer_pending)
+    void CommitScheduledLayout()
+    {
+        if (!m_bLayoutTimerPending)
+        {
             return; // KillTimer 前已排队的旧 WM_TIMER 不能覆盖恢复时的新布局。
+        }
         CancelScheduledLayout();
-        if (minimized || IsIconic(hwnd))
-            return;
-        surface.Resize(pending_layout_size.cx, pending_layout_size.cy);
-        Layout(pending_layout_size.cx, pending_layout_size.cy);
-        InvalidateRect(hwnd, nullptr, FALSE);
-    }
-
-    void CancelScheduledLayout() {
-        KillTimer(hwnd, kLayoutTimerId);
-        layout_timer_pending = false;
-    }
-
-    void CommitLayoutNow() {
-        CancelScheduledLayout();
-        if (minimized || IsIconic(hwnd))
-            return;
-        RECT rect{};
-        GetClientRect(hwnd, &rect);
-        pending_layout_size = {rect.right, rect.bottom};
-        surface.Resize(rect.right, rect.bottom);
-        Layout(rect.right, rect.bottom);
-        InvalidateRect(hwnd, nullptr, FALSE);
-    }
-
-    void StartNavigationMotion(const MainPage page) {
-        const auto index = std::ranges::find(kNavigationItems, page, &NavigationItem::page);
-        if (index == kNavigationItems.end()) {
+        if (m_bMinimized || IsIconic(m_hHwnd))
+        {
             return;
         }
-        const int id =
-            kNavigationFirstId + static_cast<int>(std::distance(kNavigationItems.begin(), index));
-        const float indicator_width = 28.0F * detail::WindowDpi(hwnd) / 96.0F;
-        for (const auto& element : surface.elements()) {
-            if (element.id != id) {
+        m_tSurface.Resize(m_tPendingLayoutSize.cx, m_tPendingLayoutSize.cy);
+        Layout(m_tPendingLayoutSize.cx, m_tPendingLayoutSize.cy);
+        InvalidateRect(m_hHwnd, nullptr, FALSE);
+    }
+
+    void CancelScheduledLayout()
+    {
+        KillTimer(m_hHwnd, tKLayoutTimerId);
+        m_bLayoutTimerPending = false;
+    }
+
+    void CommitLayoutNow()
+    {
+        CancelScheduledLayout();
+        if (m_bMinimized || IsIconic(m_hHwnd))
+        {
+            return;
+        }
+        RECT tRect{};
+        GetClientRect(m_hHwnd, &tRect);
+        m_tPendingLayoutSize = {tRect.right, tRect.bottom};
+        m_tSurface.Resize(tRect.right, tRect.bottom);
+        Layout(tRect.right, tRect.bottom);
+        InvalidateRect(m_hHwnd, nullptr, FALSE);
+    }
+
+    void StartNavigationMotion(const MainPage tPage)
+    {
+        const auto tIndex = std::ranges::find(arKNavigationItems, tPage, &TNavigationItem::m_tPage);
+        if (tIndex == arKNavigationItems.end())
+        {
+            return;
+        }
+        const int nId = nKNavigationFirstId + static_cast<int>(std::distance(arKNavigationItems.begin(), tIndex));
+        const float fIndicatorWidth = 28.0F * detail::WindowDpi(m_hHwnd) / 96.0F;
+        for (const auto &tElement : m_tSurface.elements())
+        {
+            if (tElement.id != nId)
+            {
                 continue;
             }
-            nav_motion_target =
-                element.bounds.left +
-                (element.bounds.right - element.bounds.left - indicator_width) / 2.0F;
-            nav_motion_from = nav_indicator_x < 0.0F ? nav_motion_target : nav_indicator_x;
-            nav_motion_start = GetTickCount64();
-            nav_motion_active = motion_enabled && nav_motion_from != nav_motion_target;
-            if (!nav_motion_active) {
-                nav_indicator_x = nav_motion_target;
-            } else {
-                SetTimer(hwnd, kMotionTimerId, kLayoutIntervalMs, nullptr);
+            m_fNavMotionTarget =
+                tElement.bounds.left + (tElement.bounds.right - tElement.bounds.left - fIndicatorWidth) / 2.0F;
+            m_fNavMotionFrom = m_fNavIndicatorX < 0.0F ? m_fNavMotionTarget : m_fNavIndicatorX;
+            m_tNavMotionStart = GetTickCount64();
+            m_bNavMotionActive = m_bMotionEnabled && m_fNavMotionFrom != m_fNavMotionTarget;
+            if (!m_bNavMotionActive)
+            {
+                m_fNavIndicatorX = m_fNavMotionTarget;
+            }
+            else
+            {
+                SetTimer(m_hHwnd, tKMotionTimerId, nKLayoutIntervalMs, nullptr);
             }
             return;
         }
     }
 
-    void StartSidebarMotion() {
-        sidebar_motion_target =
-            server_sidebar_visible ? 16.0F * detail::WindowDpi(hwnd) / 96.0F : 0.0F;
-        sidebar_motion_from =
-            sidebar_indicator_width < 0.0F ? sidebar_motion_target : sidebar_indicator_width;
-        sidebar_motion_start = GetTickCount64();
-        sidebar_motion_active = motion_enabled && sidebar_motion_from != sidebar_motion_target;
-        if (!sidebar_motion_active) {
-            sidebar_indicator_width = sidebar_motion_target;
-        } else {
-            SetTimer(hwnd, kMotionTimerId, kLayoutIntervalMs, nullptr);
+    void StartSidebarMotion()
+    {
+        m_fSidebarMotionTarget = m_bServerSidebarVisible ? 16.0F * detail::WindowDpi(m_hHwnd) / 96.0F : 0.0F;
+        m_fSidebarMotionFrom = m_fSidebarIndicatorWidth < 0.0F ? m_fSidebarMotionTarget : m_fSidebarIndicatorWidth;
+        m_tSidebarMotionStart = GetTickCount64();
+        m_bSidebarMotionActive = m_bMotionEnabled && m_fSidebarMotionFrom != m_fSidebarMotionTarget;
+        if (!m_bSidebarMotionActive)
+        {
+            m_fSidebarIndicatorWidth = m_fSidebarMotionTarget;
+        }
+        else
+        {
+            SetTimer(m_hHwnd, tKMotionTimerId, nKLayoutIntervalMs, nullptr);
         }
     }
 
-    void TickMotion() {
-        const ULONGLONG now = GetTickCount64();
-        const auto advance = [now](const ULONGLONG start,
-                                   const ULONGLONG duration,
-                                   const float from,
-                                   const float target,
-                                   float& current,
-                                   bool& active) {
-            if (!active) {
+    void TickMotion()
+    {
+        const ULONGLONG tNow = GetTickCount64();
+        const auto tAdvance = [tNow](const ULONGLONG tStart,
+                                     const ULONGLONG tDuration,
+                                     const float fFrom,
+                                     const float fTarget,
+                                     float &fCurrent,
+                                     bool &bActive)
+        {
+            if (!bActive)
+            {
                 return;
             }
-            const float fraction =
-                std::min(1.0F, static_cast<float>(now - start) / static_cast<float>(duration));
-            const float eased = 1.0F - (1.0F - fraction) * (1.0F - fraction);
-            current = from + (target - from) * eased;
-            active = fraction < 1.0F;
+            const float fFraction = std::min(1.0F, static_cast<float>(tNow - tStart) / static_cast<float>(tDuration));
+            const float fEased = 1.0F - (1.0F - fFraction) * (1.0F - fFraction);
+            fCurrent = fFrom + (fTarget - fFrom) * fEased;
+            bActive = fFraction < 1.0F;
         };
-        advance(nav_motion_start,
-                kNavigationMotionMs,
-                nav_motion_from,
-                nav_motion_target,
-                nav_indicator_x,
-                nav_motion_active);
-        advance(sidebar_motion_start,
-                kSidebarMotionMs,
-                sidebar_motion_from,
-                sidebar_motion_target,
-                sidebar_indicator_width,
-                sidebar_motion_active);
-        if (!nav_motion_active && !sidebar_motion_active) {
-            KillTimer(hwnd, kMotionTimerId);
+        tAdvance(m_tNavMotionStart,
+                 tKNavigationMotionMs,
+                 m_fNavMotionFrom,
+                 m_fNavMotionTarget,
+                 m_fNavIndicatorX,
+                 m_bNavMotionActive);
+        tAdvance(m_tSidebarMotionStart,
+                 tKSidebarMotionMs,
+                 m_fSidebarMotionFrom,
+                 m_fSidebarMotionTarget,
+                 m_fSidebarIndicatorWidth,
+                 m_bSidebarMotionActive);
+        if (!m_bNavMotionActive && !m_bSidebarMotionActive)
+        {
+            KillTimer(m_hHwnd, tKMotionTimerId);
         }
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        BuildChrome(client.right, client.bottom, title_bar_height);
-        RECT navigation{0, 0, client.right, title_bar_height};
-        InvalidateRect(hwnd, &navigation, FALSE);
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        BuildChrome(tClient.right, tClient.bottom, m_nTitleBarHeight);
+        RECT tNavigation{0, 0, tClient.right, m_nTitleBarHeight};
+        InvalidateRect(m_hHwnd, &tNavigation, FALSE);
     }
 
-    void BuildChrome(int width, int height, int nav_height) {
-        surface.ClearElements();
-        surface.Add({
+    void BuildChrome(int nWidth, int nHeight, int nNavHeight)
+    {
+        m_tSurface.ClearElements();
+        m_tSurface.Add({
             .role = detail::UiRole::panel,
-            .bounds = detail::UiRect(
-                0.0F, 0.0F, static_cast<float>(width), static_cast<float>(nav_height)),
+            .bounds = detail::UiRect(0.0F, 0.0F, static_cast<float>(nWidth), static_cast<float>(nNavHeight)),
         });
-        surface.Add({
+        m_tSurface.Add({
             .role = detail::UiRole::separator,
-            .bounds = detail::UiRect(0.0F,
-                                     static_cast<float>(nav_height - 1),
-                                     static_cast<float>(width),
-                                     static_cast<float>(nav_height)),
+            .bounds = detail::UiRect(
+                0.0F, static_cast<float>(nNavHeight - 1), static_cast<float>(nWidth), static_cast<float>(nNavHeight)),
         });
 
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const float scale = static_cast<float>(dpi) / 96.0F;
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        const float fScale = static_cast<float>(nDpi) / 96.0F;
         // 服务器是侧栏而非页面：左侧独立折叠图标，后面是紧凑的双字纯文字导航。
-        const float window_button_width = 42.0F * scale;
-        const float window_buttons_left =
-            std::max(0.0F, static_cast<float>(width) - window_button_width * 3.0F);
-        const float left = 8.0F * scale;
-        const float gap = 3.0F * scale;
-        const float sidebar_button_width = 36.0F * scale;
-        surface.Add({
-            .id = kToggleServersId,
+        const float fWindowButtonWidth = 42.0F * fScale;
+        const float fWindowButtonsLeft = std::max(0.0F, static_cast<float>(nWidth) - fWindowButtonWidth * 3.0F);
+        const float fLeft = 8.0F * fScale;
+        const float fGap = 3.0F * fScale;
+        const float fSidebarButtonWidth = 36.0F * fScale;
+        m_tSurface.Add({
+            .id = nKToggleServersId,
             .role = detail::UiRole::navigation,
-            .bounds = detail::UiRect(left,
-                                     3.0F * scale,
-                                     left + sidebar_button_width,
-                                     static_cast<float>(nav_height - 3.0F * scale)),
+            .bounds = detail::UiRect(
+                fLeft, 3.0F * fScale, fLeft + fSidebarButtonWidth, static_cast<float>(nNavHeight - 3.0F * fScale)),
             .icon = detail::UiIcon::sidebar_toggle,
             .alignment = detail::UiTextAlign::center,
-            .selected = server_sidebar_visible,
+            .selected = m_bServerSidebarVisible,
         });
-        float x = left + sidebar_button_width + 8.0F * scale;
-        const float item_width =
-            std::max(0.0F,
-                     std::min(54.0F * scale,
-                              (window_buttons_left - x - gap * (kNavigationCount - 1)) /
-                                  static_cast<float>(kNavigationCount)));
-        for (std::size_t index = 0; index < kNavigationItems.size(); ++index) {
-            const NavigationItem& item = kNavigationItems[index];
-            surface.Add({
-                .id = kNavigationFirstId + static_cast<int>(index),
+        float fX = fLeft + fSidebarButtonWidth + 8.0F * fScale;
+        const float fItemWidth = std::max(0.0F,
+                                          std::min(54.0F * fScale,
+                                                   (fWindowButtonsLeft - fX - fGap * (nKNavigationCount - 1)) /
+                                                       static_cast<float>(nKNavigationCount)));
+        for (std::size_t nIndex = 0; nIndex < arKNavigationItems.size(); ++nIndex)
+        {
+            const TNavigationItem &tItem = arKNavigationItems[nIndex];
+            m_tSurface.Add({
+                .id = nKNavigationFirstId + static_cast<int>(nIndex),
                 .role = detail::UiRole::navigation,
-                .bounds = detail::UiRect(
-                    x, 3.0F * scale, x + item_width, static_cast<float>(nav_height - 3.0F * scale)),
-                .text = item.label,
+                .bounds =
+                    detail::UiRect(fX, 3.0F * fScale, fX + fItemWidth, static_cast<float>(nNavHeight - 3.0F * fScale)),
+                .text = tItem.m_pLabel,
                 .alignment = detail::UiTextAlign::center,
-                .selected = active_page == item.page,
+                .selected = m_tActivePage == tItem.m_tPage,
             });
-            x += item_width + gap;
+            fX += fItemWidth + fGap;
         }
-        const float underline_width = 28.0F * scale;
-        const float selected_x =
-            left + sidebar_button_width + 8.0F * scale +
-            static_cast<float>(static_cast<int>(active_page)) * (item_width + gap) +
-            (item_width - underline_width) / 2.0F;
-        if (!nav_motion_active) {
-            nav_indicator_x = selected_x;
+        const float fUnderlineWidth = 28.0F * fScale;
+        const float fSelectedX = fLeft + fSidebarButtonWidth + 8.0F * fScale +
+                                 static_cast<float>(static_cast<int>(m_tActivePage)) * (fItemWidth + fGap) +
+                                 (fItemWidth - fUnderlineWidth) / 2.0F;
+        if (!m_bNavMotionActive)
+        {
+            m_fNavIndicatorX = fSelectedX;
         }
-        surface.Add({
+        m_tSurface.Add({
             .role = detail::UiRole::accent_line,
-            .bounds = detail::UiRect(nav_indicator_x,
-                                     static_cast<float>(nav_height) - 3.0F * scale,
-                                     nav_indicator_x + underline_width,
-                                     static_cast<float>(nav_height) - 1.0F * scale),
+            .bounds = detail::UiRect(m_fNavIndicatorX,
+                                     static_cast<float>(nNavHeight) - 3.0F * fScale,
+                                     m_fNavIndicatorX + fUnderlineWidth,
+                                     static_cast<float>(nNavHeight) - 1.0F * fScale),
         });
-        if (sidebar_indicator_width < 0.0F) {
-            sidebar_indicator_width = server_sidebar_visible ? 16.0F * scale : 0.0F;
+        if (m_fSidebarIndicatorWidth < 0.0F)
+        {
+            m_fSidebarIndicatorWidth = m_bServerSidebarVisible ? 16.0F * fScale : 0.0F;
         }
-        if (sidebar_indicator_width > 0.0F) {
-            const float indicator_x =
-                left + (sidebar_button_width - sidebar_indicator_width) / 2.0F;
-            surface.Add({
+        if (m_fSidebarIndicatorWidth > 0.0F)
+        {
+            const float fIndicatorX = fLeft + (fSidebarButtonWidth - m_fSidebarIndicatorWidth) / 2.0F;
+            m_tSurface.Add({
                 .role = detail::UiRole::accent_line,
-                .bounds = detail::UiRect(indicator_x,
-                                         static_cast<float>(nav_height) - 3.0F * scale,
-                                         indicator_x + sidebar_indicator_width,
-                                         static_cast<float>(nav_height) - 1.0F * scale),
+                .bounds = detail::UiRect(fIndicatorX,
+                                         static_cast<float>(nNavHeight) - 3.0F * fScale,
+                                         fIndicatorX + m_fSidebarIndicatorWidth,
+                                         static_cast<float>(nNavHeight) - 1.0F * fScale),
             });
         }
 
-        surface.Add({
-            .id = kMinimizeWindowId,
+        m_tSurface.Add({
+            .id = nKMinimizeWindowId,
             .role = detail::UiRole::window_button,
-            .bounds = detail::UiRect(window_buttons_left,
-                                     0.0F,
-                                     window_buttons_left + window_button_width,
-                                     static_cast<float>(nav_height)),
+            .bounds = detail::UiRect(
+                fWindowButtonsLeft, 0.0F, fWindowButtonsLeft + fWindowButtonWidth, static_cast<float>(nNavHeight)),
             .icon = detail::UiIcon::minimize,
             .alignment = detail::UiTextAlign::center,
         });
-        surface.Add({
-            .id = kMaximizeWindowId,
+        m_tSurface.Add({
+            .id = nKMaximizeWindowId,
             .role = detail::UiRole::window_button,
-            .bounds = detail::UiRect(window_buttons_left + window_button_width,
+            .bounds = detail::UiRect(fWindowButtonsLeft + fWindowButtonWidth,
                                      0.0F,
-                                     window_buttons_left + window_button_width * 2.0F,
-                                     static_cast<float>(nav_height)),
-            .icon = IsZoomed(hwnd) ? detail::UiIcon::restore : detail::UiIcon::maximize,
+                                     fWindowButtonsLeft + fWindowButtonWidth * 2.0F,
+                                     static_cast<float>(nNavHeight)),
+            .icon = IsZoomed(m_hHwnd) ? detail::UiIcon::restore : detail::UiIcon::maximize,
             .alignment = detail::UiTextAlign::center,
         });
-        surface.Add({
-            .id = kCloseWindowId,
+        m_tSurface.Add({
+            .id = nKCloseWindowId,
             .role = detail::UiRole::window_close_button,
-            .bounds = detail::UiRect(window_buttons_left + window_button_width * 2.0F,
+            .bounds = detail::UiRect(fWindowButtonsLeft + fWindowButtonWidth * 2.0F,
                                      0.0F,
-                                     static_cast<float>(width),
-                                     static_cast<float>(nav_height)),
+                                     static_cast<float>(nWidth),
+                                     static_cast<float>(nNavHeight)),
             .icon = detail::UiIcon::close,
             .alignment = detail::UiTextAlign::center,
         });
 
-        if (UsesSharedServerSidebar()) {
-            const float sidebar_right = static_cast<float>(
-                detail::ScaleForDpi(server_sidebar_width_dip, detail::WindowDpi(hwnd)));
-            surface.Add({
+        if (UsesSharedServerSidebar())
+        {
+            const float fSidebarRight =
+                static_cast<float>(detail::ScaleForDpi(m_nServerSidebarWidthDip, detail::WindowDpi(m_hHwnd)));
+            m_tSurface.Add({
                 .role = detail::UiRole::panel,
-                .bounds = detail::UiRect(0.0F,
-                                         static_cast<float>(nav_height),
-                                         sidebar_right,
-                                         static_cast<float>(height)),
+                .bounds =
+                    detail::UiRect(0.0F, static_cast<float>(nNavHeight), fSidebarRight, static_cast<float>(nHeight)),
             });
-            surface.Add({
+            m_tSurface.Add({
                 .role = detail::UiRole::separator,
-                .bounds = detail::UiRect(sidebar_right - 1.0F,
-                                         static_cast<float>(nav_height),
-                                         sidebar_right,
-                                         static_cast<float>(height)),
+                .bounds = detail::UiRect(
+                    fSidebarRight - 1.0F, static_cast<float>(nNavHeight), fSidebarRight, static_cast<float>(nHeight)),
             });
-            if (server_search_frame.right > server_search_frame.left) {
-                surface.Add({
+            if (m_tServerSearchFrame.right > m_tServerSearchFrame.left)
+            {
+                m_tSurface.Add({
                     .role = detail::UiRole::card,
-                    .bounds = detail::UiRect(static_cast<float>(server_search_frame.left),
-                                             static_cast<float>(server_search_frame.top),
-                                             static_cast<float>(server_search_frame.right),
-                                             static_cast<float>(server_search_frame.bottom)),
+                    .bounds = detail::UiRect(static_cast<float>(m_tServerSearchFrame.left),
+                                             static_cast<float>(m_tServerSearchFrame.top),
+                                             static_cast<float>(m_tServerSearchFrame.right),
+                                             static_cast<float>(m_tServerSearchFrame.bottom)),
                 });
-                surface.Add({
-                    .id = kManageServersId,
+                m_tSurface.Add({
+                    .id = nKManageServersId,
                     .role = detail::UiRole::window_button,
-                    .bounds = detail::UiRect(static_cast<float>(server_manager_button.left),
-                                             static_cast<float>(server_manager_button.top),
-                                             static_cast<float>(server_manager_button.right),
-                                             static_cast<float>(server_manager_button.bottom)),
+                    .bounds = detail::UiRect(static_cast<float>(m_tServerManagerButton.left),
+                                             static_cast<float>(m_tServerManagerButton.top),
+                                             static_cast<float>(m_tServerManagerButton.right),
+                                             static_cast<float>(m_tServerManagerButton.bottom)),
                     .icon = detail::UiIcon::server,
                     .alignment = detail::UiTextAlign::center,
                 });
             }
-            if (visible_server_count == 0) {
-                surface.Add({
+            if (m_nVisibleServerCount == 0)
+            {
+                m_tSurface.Add({
                     .role = detail::UiRole::muted,
-                    .bounds = detail::UiRect(static_cast<float>(server_list_frame.left + 6),
-                                             static_cast<float>(server_list_frame.top + 14),
-                                             static_cast<float>(server_list_frame.right - 6),
-                                             static_cast<float>(server_list_frame.top + 44)),
-                    .text = server_items.empty() ? L"暂无服务器" : L"没有匹配的服务器",
+                    .bounds = detail::UiRect(static_cast<float>(m_tServerListFrame.left + 6),
+                                             static_cast<float>(m_tServerListFrame.top + 14),
+                                             static_cast<float>(m_tServerListFrame.right - 6),
+                                             static_cast<float>(m_tServerListFrame.top + 44)),
+                    .text = m_arServerItems.empty() ? L"暂无服务器" : L"没有匹配的服务器",
                     .alignment = detail::UiTextAlign::center,
                 });
             }
         }
 
-        if (active_page != MainPage::Settings) {
+        if (m_tActivePage != MainPage::Settings)
+        {
             return;
         }
 
-        BuildSettingsSurface(width, height, nav_height, scale);
+        BuildSettingsSurface(nWidth, nHeight, nNavHeight, fScale);
     }
 
-    void BuildSettingsSurface(int width, int height, int nav_height, float scale) {
+    void BuildSettingsSurface(int width, int nHeight, int nNavHeight, float scale)
+    {
         // 按功能分成三组，所有控制器仍使用原有 ID/回调；只改变展示，不产生新配置。
-        const float margin = (width < 620.0F * scale ? 20.0F : 36.0F) * scale;
-        const float column_width = std::max(1.0F, std::min(680.0F * scale, width - 2.0F * margin));
+        const float fMargin = (width < 620.0F * scale ? 20.0F : 36.0F) * scale;
+        const float column_width = std::max(1.0F, std::min(680.0F * scale, width - 2.0F * fMargin));
         const float left = (width - column_width) / 2.0F, right = left + column_width;
-        const float top = nav_height + (height < 540.0F * scale ? 20.0F : 32.0F) * scale;
-        surface.Add(
-            {.role = detail::UiRole::heading,
-             .bounds = detail::UiRect(left, top, right - 100.0F * scale, top + 32.0F * scale),
-             .text = L"设置"});
-        surface.Add(
-            {.role = detail::UiRole::muted,
-             .bounds = detail::UiRect(right - 96.0F * scale, top, right, top + 32.0F * scale),
-             .text = version::kDisplay,
-             .alignment = detail::UiTextAlign::trailing});
-        const float body_top = top + 56.0F * scale;
-        const float body_bottom = std::max(body_top + 1.0F, height - 20.0F * scale);
-        const bool stacked_action = column_width < 420.0F * scale;
-        const float action_height = stacked_action ? 108.0F : 72.0F;
-        const float connection_top = 300.0F;
-        const float history_heading = connection_top + action_height * 2.0F + 20.0F;
-        const float history_top = history_heading + 32.0F;
-        const float content_height = history_top + 144.0F + action_height + 16.0F;
-        settings_scroll_max_dip = static_cast<int>(
-            std::ceil(std::max(0.0F, content_height - (body_bottom - body_top) / scale)));
-        settings_scroll_dip = std::clamp(settings_scroll_dip, 0, settings_scroll_max_dip);
-        const auto y = [&](float dip) {
-            return body_top + (dip - settings_scroll_dip) * scale;
+        const float fTop = nNavHeight + (nHeight < 540.0F * scale ? 20.0F : 32.0F) * scale;
+        m_tSurface.Add({.role = detail::UiRole::heading,
+                        .bounds = detail::UiRect(left, fTop, right - 100.0F * scale, fTop + 32.0F * scale),
+                        .text = L"设置"});
+        m_tSurface.Add({.role = detail::UiRole::muted,
+                        .bounds = detail::UiRect(right - 96.0F * scale, fTop, right, fTop + 32.0F * scale),
+                        .text = version::kDisplay,
+                        .alignment = detail::UiTextAlign::trailing});
+        const float fBodyTop = fTop + 56.0F * scale;
+        const float fBodyBottom = std::max(fBodyTop + 1.0F, nHeight - 20.0F * scale);
+        const bool bStackedAction = column_width < 420.0F * scale;
+        const float fActionHeight = bStackedAction ? 108.0F : 72.0F;
+        const float fConnectionTop = 300.0F;
+        const float fHistoryHeading = fConnectionTop + fActionHeight * 2.0F + 20.0F;
+        const float fHistoryTop = fHistoryHeading + 32.0F;
+        const float fContentHeight = fHistoryTop + 144.0F + fActionHeight + 16.0F;
+        m_nSettingsScrollMaxDip =
+            static_cast<int>(std::ceil(std::max(0.0F, fContentHeight - (fBodyBottom - fBodyTop) / scale)));
+        m_nSettingsScrollDip = std::clamp(m_nSettingsScrollDip, 0, m_nSettingsScrollMaxDip);
+        const auto tY = [&](float fDip)
+        {
+            return fBodyTop + (fDip - m_nSettingsScrollDip) * scale;
         };
-        const auto rect = [&](float l, float t, float r, float b) {
-            return detail::UiRect(l, y(t), r, y(b));
+        const auto tRect = [&](float fL, float fT, float fR, float fB)
+        {
+            return detail::UiRect(fL, tY(fT), fR, tY(fB));
         };
-        const auto add = [&](detail::UiElement element) {
-            element.clip_bounds = detail::UiRect(left, body_top - 2.0F * scale, right, body_bottom);
-            surface.Add(std::move(element));
+        const auto tAdd = [&](detail::UiElement tElement)
+        {
+            tElement.clip_bounds = detail::UiRect(left, fBodyTop - 2.0F * scale, right, fBodyBottom);
+            m_tSurface.Add(std::move(tElement));
         };
         const float inset_left = left + 20.0F * scale, inset_right = right - 20.0F * scale;
-        const auto section = [&](std::wstring title, float heading, float card_top, float bottom) {
-            add({.role = detail::UiRole::muted,
-                 .bounds = rect(inset_left, heading, inset_right, heading + 24.0F),
-                 .text = std::move(title)});
-            add({.role = detail::UiRole::card, .bounds = rect(left, card_top, right, bottom)});
+        const auto tSection = [&](std::wstring sTitle, float fHeading, float fCardTop, float fBottom)
+        {
+            tAdd({.role = detail::UiRole::muted,
+                  .bounds = tRect(inset_left, fHeading, inset_right, fHeading + 24.0F),
+                  .text = std::move(sTitle)});
+            tAdd({.role = detail::UiRole::card, .bounds = tRect(left, fCardTop, right, fBottom)});
         };
-        const auto separator = [&](float at) {
-            add({.role = detail::UiRole::separator,
-                 .bounds = rect(inset_left, at, inset_right, at + 1.0F)});
+        const auto tSeparator = [&](float fAt)
+        {
+            tAdd({.role = detail::UiRole::separator, .bounds = tRect(inset_left, fAt, inset_right, fAt + 1.0F)});
         };
-        const auto labels =
-            [&](std::wstring title, std::wstring description, float row_top, float text_right) {
-                add({.role = detail::UiRole::label,
-                     .bounds = rect(inset_left, row_top + 10.0F, text_right, row_top + 34.0F),
-                     .text = std::move(title)});
-                add({.role = detail::UiRole::muted,
-                     .bounds = rect(inset_left, row_top + 34.0F, text_right, row_top + 58.0F),
-                     .text = std::move(description)});
-            };
-        const auto toggle = [&](int id,
-                                std::wstring title,
-                                std::wstring description,
-                                float row_top,
-                                bool selected) {
-            labels(std::move(title), std::move(description), row_top, inset_right - 64.0F * scale);
-            add({.id = id,
-                 .role = detail::UiRole::toggle,
-                 .bounds = rect(
-                     inset_right - 42.0F * scale, row_top + 25.0F, inset_right, row_top + 47.0F),
-                 .selected = selected});
+        const auto tLabels = [&](std::wstring sTitle, std::wstring sDescription, float fRowTop, float fTextRight)
+        {
+            tAdd({.role = detail::UiRole::label,
+                  .bounds = tRect(inset_left, fRowTop + 10.0F, fTextRight, fRowTop + 34.0F),
+                  .text = std::move(sTitle)});
+            tAdd({.role = detail::UiRole::muted,
+                  .bounds = tRect(inset_left, fRowTop + 34.0F, fTextRight, fRowTop + 58.0F),
+                  .text = std::move(sDescription)});
         };
-        const auto action = [&](int id,
-                                std::wstring title,
-                                std::wstring description,
-                                std::wstring button,
-                                float row_top) {
-            labels(std::move(title),
-                   std::move(description),
-                   row_top,
-                   stacked_action ? inset_right : inset_right - 132.0F * scale);
-            const float button_left = stacked_action ? inset_left : inset_right - 112.0F * scale;
-            const float button_top = row_top + (stacked_action ? 62.0F : 19.0F);
-            add({.id = id,
-                 .role = detail::UiRole::ghost_button,
-                 .bounds = rect(
-                     button_left, button_top, button_left + 112.0F * scale, button_top + 34.0F),
-                 .text = std::move(button),
-                 .alignment = detail::UiTextAlign::center,
-                 .outlined = true});
+        const auto tToggle = [&](int nId, std::wstring sTitle, std::wstring sDescription, float fRowTop, bool bSelected)
+        {
+            tLabels(std::move(sTitle), std::move(sDescription), fRowTop, inset_right - 64.0F * scale);
+            tAdd({.id = nId,
+                  .role = detail::UiRole::toggle,
+                  .bounds = tRect(inset_right - 42.0F * scale, fRowTop + 25.0F, inset_right, fRowTop + 47.0F),
+                  .selected = bSelected});
+        };
+        const auto tAction =
+            [&](int nId, std::wstring sTitle, std::wstring sDescription, std::wstring sButton, float fRowTop)
+        {
+            tLabels(std::move(sTitle),
+                    std::move(sDescription),
+                    fRowTop,
+                    bStackedAction ? inset_right : inset_right - 132.0F * scale);
+            const float fButtonLeft = bStackedAction ? inset_left : inset_right - 112.0F * scale;
+            const float fButtonTop = fRowTop + (bStackedAction ? 62.0F : 19.0F);
+            tAdd({.id = nId,
+                  .role = detail::UiRole::ghost_button,
+                  .bounds = tRect(fButtonLeft, fButtonTop, fButtonLeft + 112.0F * scale, fButtonTop + 34.0F),
+                  .text = std::move(sButton),
+                  .alignment = detail::UiTextAlign::center,
+                  .outlined = true});
         };
 
-        section(L"外观与布局", 0.0F, 32.0F, 248.0F);
-        labels(L"主题",
-               stacked_action ? L"" : L"选择适合当前环境的外观",
-               32.0F,
-               inset_right - 192.0F * scale);
-        const float selector_left = inset_right - 176.0F * scale;
-        add({.role = detail::UiRole::input_field,
-             .bounds = rect(selector_left, 50.0F, inset_right, 86.0F)});
-        add({.id = kDarkThemeId,
-             .role = detail::UiRole::tab,
-             .bounds =
-                 rect(selector_left + 3.0F * scale, 53.0F, selector_left + 85.0F * scale, 83.0F),
-             .text = L"深色",
-             .alignment = detail::UiTextAlign::center,
-             .selected = selected_theme == theme::Mode::Dark});
-        add({.id = kLightThemeId,
-             .role = detail::UiRole::tab,
-             .bounds =
-                 rect(selector_left + 91.0F * scale, 53.0F, inset_right - 3.0F * scale, 83.0F),
-             .text = L"浅色",
-             .alignment = detail::UiTextAlign::center,
-             .selected = selected_theme == theme::Mode::Light});
-        separator(104.0F);
-        toggle(kServerUngroupedId,
-               L"服务器不分组",
-               L"在侧栏平铺显示所有服务器",
-               104.0F,
-               server_ungrouped);
-        separator(176.0F);
-        toggle(kEditorWordWrapId,
-               L"编辑器自动换行",
-               L"仅调整显示，不改变文件内容",
-               176.0F,
-               editor_word_wrap);
+        tSection(L"外观与布局", 0.0F, 32.0F, 248.0F);
+        tLabels(L"主题", bStackedAction ? L"" : L"选择适合当前环境的外观", 32.0F, inset_right - 192.0F * scale);
+        const float fSelectorLeft = inset_right - 176.0F * scale;
+        tAdd({.role = detail::UiRole::input_field, .bounds = tRect(fSelectorLeft, 50.0F, inset_right, 86.0F)});
+        tAdd({.id = nKDarkThemeId,
+              .role = detail::UiRole::tab,
+              .bounds = tRect(fSelectorLeft + 3.0F * scale, 53.0F, fSelectorLeft + 85.0F * scale, 83.0F),
+              .text = L"深色",
+              .alignment = detail::UiTextAlign::center,
+              .selected = m_tSelectedTheme == theme::Mode::Dark});
+        tAdd({.id = nKLightThemeId,
+              .role = detail::UiRole::tab,
+              .bounds = tRect(fSelectorLeft + 91.0F * scale, 53.0F, inset_right - 3.0F * scale, 83.0F),
+              .text = L"浅色",
+              .alignment = detail::UiTextAlign::center,
+              .selected = m_tSelectedTheme == theme::Mode::Light});
+        tSeparator(104.0F);
+        tToggle(nKServerUngroupedId, L"服务器不分组", L"在侧栏平铺显示所有服务器", 104.0F, m_bServerUngrouped);
+        tSeparator(176.0F);
+        tToggle(nKEditorWordWrapId, L"编辑器自动换行", L"仅调整显示，不改变文件内容", 176.0F, m_bEditorWordWrap);
 
-        section(L"连接与账户", 268.0F, connection_top, connection_top + action_height * 2.0F);
-        action(
-            kManageServersId, L"服务器管理", L"维护服务器连接与分组", L"打开管理", connection_top);
-        separator(connection_top + action_height);
-        action(kAccountPasswordsId,
-               L"账户密码",
-               L"查看与复制已保存的登录密码",
-               L"查看账户",
-               connection_top + action_height);
+        tSection(L"连接与账户", 268.0F, fConnectionTop, fConnectionTop + fActionHeight * 2.0F);
+        tAction(nKManageServersId, L"服务器管理", L"维护服务器连接与分组", L"打开管理", fConnectionTop);
+        tSeparator(fConnectionTop + fActionHeight);
+        tAction(nKAccountPasswordsId,
+                L"账户密码",
+                L"查看与复制已保存的登录密码",
+                L"查看账户",
+                fConnectionTop + fActionHeight);
 
-        section(L"终端补全", history_heading, history_top, history_top + 144.0F + action_height);
-        toggle(kHistorySuggestionsId,
-               L"命令建议",
-               command_history_enabled ? L"基于本机历史建议，不自动执行" : L"已暂停；已有历史保留",
-               history_top,
-               command_history_enabled);
-        separator(history_top + 72.0F);
-        toggle(kHistoryPersistenceId,
-               L"保存命令历史",
-               command_history_persist ? L"本机加密保存，重启后继续使用"
-                                       : L"新增历史仅在本次运行保留",
-               history_top + 72.0F,
-               command_history_persist);
-        separator(history_top + 144.0F);
-        action(kHistoryManagerId,
-               L"命令历史",
-               L"查看、删除及清空历史",
-               L"管理历史",
-               history_top + 144.0F);
-        if (settings_scroll_max_dip > 0) {
-            const float track = body_bottom - body_top;
-            const float thumb = std::max(24.0F * scale, track * track / (content_height * scale));
-            const float thumb_top =
-                body_top + (track - thumb) * settings_scroll_dip / settings_scroll_max_dip;
-            surface.Add(
+        tSection(L"终端补全", fHistoryHeading, fHistoryTop, fHistoryTop + 144.0F + fActionHeight);
+        tToggle(nKHistorySuggestionsId,
+                L"命令建议",
+                m_bCommandHistoryEnabled ? L"基于本机历史建议，不自动执行" : L"已暂停；已有历史保留",
+                fHistoryTop,
+                m_bCommandHistoryEnabled);
+        tSeparator(fHistoryTop + 72.0F);
+        tToggle(nKHistoryPersistenceId,
+                L"保存命令历史",
+                m_bCommandHistoryPersist ? L"本机加密保存，重启后继续使用" : L"新增历史仅在本次运行保留",
+                fHistoryTop + 72.0F,
+                m_bCommandHistoryPersist);
+        tSeparator(fHistoryTop + 144.0F);
+        tAction(nKHistoryManagerId, L"命令历史", L"查看、删除及清空历史", L"管理历史", fHistoryTop + 144.0F);
+        if (m_nSettingsScrollMaxDip > 0)
+        {
+            const float fTrack = fBodyBottom - fBodyTop;
+            const float fThumb = std::max(24.0F * scale, fTrack * fTrack / (fContentHeight * scale));
+            const float fThumbTop = fBodyTop + (fTrack - fThumb) * m_nSettingsScrollDip / m_nSettingsScrollMaxDip;
+            m_tSurface.Add(
                 {.role = detail::UiRole::separator,
-                 .bounds = detail::UiRect(
-                     width - 8.0F * scale, thumb_top, width - 5.0F * scale, thumb_top + thumb)});
+                 .bounds = detail::UiRect(width - 8.0F * scale, fThumbTop, width - 5.0F * scale, fThumbTop + fThumb)});
         }
     }
 
-    void ScrollSettings(int delta) {
-        const int next = std::clamp(settings_scroll_dip + delta, 0, settings_scroll_max_dip);
-        if (next == settings_scroll_dip)
+    void ScrollSettings(int nDelta)
+    {
+        const int nNext = std::clamp(m_nSettingsScrollDip + nDelta, 0, m_nSettingsScrollMaxDip);
+        if (nNext == m_nSettingsScrollDip)
+        {
             return;
-        settings_scroll_dip = next;
+        }
+        m_nSettingsScrollDip = nNext;
         CommitLayoutNow();
     }
 
-    void Layout(int width, int height) {
-        if (width <= 0 || height <= 0) {
+    void Layout(int nWidth, int nHeight)
+    {
+        if (nWidth <= 0 || nHeight <= 0)
+        {
             return;
         }
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const int nav_height = detail::ScaleForDpi(40, dpi);
-        title_bar_height = nav_height;
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        const int nNavHeight = detail::ScaleForDpi(40, nDpi);
+        m_nTitleBarHeight = nNavHeight;
         // 自绘外框仍属于客户区：所有页面都要让出与命中测试相同的左右/底边。
         // 否则鼠标会先命中子页面，主窗口根本收不到 WM_NCHITTEST。最大化不留空边。
-        const int frame = ResizeBorder();
-        const int page_left = std::min(frame, width);
-        const int page_right = std::max(page_left, width - frame);
-        const int content_bottom = std::max(0, height - frame);
-        const int content_height = std::max(0, content_bottom - nav_height);
-        const bool show_sidebar = UsesSharedServerSidebar();
-        const int sidebar_width =
-            show_sidebar ? std::min(page_right, detail::ScaleForDpi(server_sidebar_width_dip, dpi))
-                         : 0;
-        const int content_gap = show_sidebar ? detail::ScaleForDpi(1, dpi) : 0;
-        const int content_x = std::clamp(sidebar_width + content_gap, page_left, page_right);
-        const int content_width = page_right - content_x;
-        if (show_sidebar) {
-            const int pad = std::max(frame, detail::ScaleForDpi(theme::kServerSidebarPadding, dpi));
-            int list_top = nav_height + pad;
-            const int search_top = nav_height + detail::ScaleForDpi(11, dpi);
-            const int search_height = detail::ScaleForDpi(theme::kServerSearchHeight, dpi);
-            if (sidebar_width >= detail::ScaleForDpi(150, dpi) &&
-                search_top + search_height <= content_bottom) {
-                const int inset =
-                    std::max(frame, detail::ScaleForDpi(theme::kServerSearchInset, dpi));
-                const int button_gap = detail::ScaleForDpi(theme::kCompactControlGap, dpi);
-                const int button_size = detail::ScaleForDpi(26, dpi);
-                const int search_width = sidebar_width - inset * 2 - button_size - button_gap;
-                server_search_frame = {
-                    inset, search_top, inset + search_width, search_top + search_height};
-                server_manager_button = {sidebar_width - inset - button_size,
-                                         search_top + (search_height - button_size) / 2,
-                                         sidebar_width - inset,
-                                         search_top + (search_height + button_size) / 2};
-                const int border = std::max(1, detail::ScaleForDpi(1, dpi));
-                const int edit_width = search_width - border * 2;
-                const int edit_height = search_height - border * 2;
-                MoveWindow(server_search,
-                           server_search_frame.left + border,
-                           server_search_frame.top + border,
-                           edit_width,
-                           edit_height,
+        const int nFrame = ResizeBorder();
+        const int nPageLeft = std::min(nFrame, nWidth);
+        const int nPageRight = std::max(nPageLeft, nWidth - nFrame);
+        const int nContentBottom = std::max(0, nHeight - nFrame);
+        const int nContentHeight = std::max(0, nContentBottom - nNavHeight);
+        const bool bShowSidebar = UsesSharedServerSidebar();
+        const int nSidebarWidth =
+            bShowSidebar ? std::min(nPageRight, detail::ScaleForDpi(m_nServerSidebarWidthDip, nDpi)) : 0;
+        const int nContentGap = bShowSidebar ? detail::ScaleForDpi(1, nDpi) : 0;
+        const int nContentX = std::clamp(nSidebarWidth + nContentGap, nPageLeft, nPageRight);
+        const int nContentWidth = nPageRight - nContentX;
+        if (bShowSidebar)
+        {
+            const int nPad = std::max(nFrame, detail::ScaleForDpi(theme::kServerSidebarPadding, nDpi));
+            int nListTop = nNavHeight + nPad;
+            const int nSearchTop = nNavHeight + detail::ScaleForDpi(11, nDpi);
+            const int nSearchHeight = detail::ScaleForDpi(theme::kServerSearchHeight, nDpi);
+            if (nSidebarWidth >= detail::ScaleForDpi(150, nDpi) && nSearchTop + nSearchHeight <= nContentBottom)
+            {
+                const int nInset = std::max(nFrame, detail::ScaleForDpi(theme::kServerSearchInset, nDpi));
+                const int nButtonGap = detail::ScaleForDpi(theme::kCompactControlGap, nDpi);
+                const int nButtonSize = detail::ScaleForDpi(26, nDpi);
+                const int nSearchWidth = nSidebarWidth - nInset * 2 - nButtonSize - nButtonGap;
+                m_tServerSearchFrame = {nInset, nSearchTop, nInset + nSearchWidth, nSearchTop + nSearchHeight};
+                m_tServerManagerButton = {nSidebarWidth - nInset - nButtonSize,
+                                          nSearchTop + (nSearchHeight - nButtonSize) / 2,
+                                          nSidebarWidth - nInset,
+                                          nSearchTop + (nSearchHeight + nButtonSize) / 2};
+                const int nBorder = std::max(1, detail::ScaleForDpi(1, nDpi));
+                const int nEditWidth = nSearchWidth - nBorder * 2;
+                const int nEditHeight = nSearchHeight - nBorder * 2;
+                MoveWindow(m_hServerSearch,
+                           m_tServerSearchFrame.left + nBorder,
+                           m_tServerSearchFrame.top + nBorder,
+                           nEditWidth,
+                           nEditHeight,
                            FALSE);
-                if (server_search_region.cx != edit_width ||
-                    server_search_region.cy != edit_height) {
+                if (m_tServerSearchRegion.cx != nEditWidth || m_tServerSearchRegion.cy != nEditHeight)
+                {
                     detail::SetRoundedControlRegion(
-                        server_search, edit_width, edit_height, detail::ScaleForDpi(9, dpi));
-                    server_search_region = {edit_width, edit_height};
+                        m_hServerSearch, nEditWidth, nEditHeight, detail::ScaleForDpi(9, nDpi));
+                    m_tServerSearchRegion = {nEditWidth, nEditHeight};
                 }
-                list_top = server_search_frame.bottom + button_gap;
-                ShowWindow(server_search, SW_SHOWNOACTIVATE);
-            } else {
-                // 空间不足时收起搜索和管理控件，不能让子窗口盖住缩放边缘。
-                server_search_frame = {};
-                server_manager_button = {};
-                ShowWindow(server_search, SW_HIDE);
+                nListTop = m_tServerSearchFrame.bottom + nButtonGap;
+                ShowWindow(m_hServerSearch, SW_SHOWNOACTIVATE);
             }
-            const int list_width = std::max(0, sidebar_width - pad * 2);
-            const int list_height = std::max(0, content_bottom - pad - list_top);
-            MoveWindow(server_list, pad, list_top, list_width, list_height, FALSE);
-            server_list_frame = {pad, list_top, pad + list_width, list_top + list_height};
-            ShowWindow(server_list,
-                       visible_server_count != 0 && list_width > 0 && list_height > 0
-                           ? SW_SHOWNOACTIVATE
-                           : SW_HIDE);
-        } else {
-            server_search_frame = {};
-            server_manager_button = {};
-            server_list_frame = {};
-            ShowWindow(server_search, SW_HIDE);
-            ShowWindow(server_list, SW_HIDE);
+            else
+            {
+                // 空间不足时收起搜索和管理控件，不能让子窗口盖住缩放边缘。
+                m_tServerSearchFrame = {};
+                m_tServerManagerButton = {};
+                ShowWindow(m_hServerSearch, SW_HIDE);
+            }
+            const int nListWidth = std::max(0, nSidebarWidth - nPad * 2);
+            const int nListHeight = std::max(0, nContentBottom - nPad - nListTop);
+            MoveWindow(m_hServerList, nPad, nListTop, nListWidth, nListHeight, FALSE);
+            m_tServerListFrame = {nPad, nListTop, nPad + nListWidth, nListTop + nListHeight};
+            ShowWindow(m_hServerList,
+                       m_nVisibleServerCount != 0 && nListWidth > 0 && nListHeight > 0 ? SW_SHOWNOACTIVATE : SW_HIDE);
         }
-        switch (active_page) {
+        else
+        {
+            m_tServerSearchFrame = {};
+            m_tServerManagerButton = {};
+            m_tServerListFrame = {};
+            ShowWindow(m_hServerSearch, SW_HIDE);
+            ShowWindow(m_hServerList, SW_HIDE);
+        }
+        switch (m_tActivePage)
+        {
         case MainPage::Terminal:
-            terminal->SetBounds(content_x, nav_height, content_width, content_height);
+            m_pTerminal->SetBounds(nContentX, nNavHeight, nContentWidth, nContentHeight);
             break;
         case MainPage::Transfer:
-            transfer->SetBounds(content_x, nav_height, content_width, content_height);
+            m_pTransfer->SetBounds(nContentX, nNavHeight, nContentWidth, nContentHeight);
             break;
         case MainPage::Editor:
-            editor->SetBounds(content_x, nav_height, content_width, content_height);
+            m_pEditor->SetBounds(nContentX, nNavHeight, nContentWidth, nContentHeight);
             break;
         case MainPage::PortForward:
-            port_forward->SetBounds(page_left, nav_height, page_right - page_left, content_height);
+            m_pPortForward->SetBounds(nPageLeft, nNavHeight, nPageRight - nPageLeft, nContentHeight);
             break;
         case MainPage::Settings:
             break;
         }
-        BuildChrome(width, height, nav_height);
+        BuildChrome(nWidth, nHeight, nNavHeight);
     }
 };
 
-MainWindow::MainWindow() : impl_(std::make_unique<Impl>()) {}
+MainWindow::MainWindow() : m_pImpl(std::make_unique<Impl>())
+{
+}
 MainWindow::~MainWindow() = default;
 
-bool MainWindow::SetTerminalWorkspace(TerminalWorkspace& workspace) {
-    return !impl_->hwnd && impl_->terminal->SetWorkspace(workspace);
+bool MainWindow::SetTerminalWorkspace(TerminalWorkspace &tWorkspace)
+{
+    return !m_pImpl->m_hHwnd && m_pImpl->m_pTerminal->SetWorkspace(tWorkspace);
 }
 
-bool MainWindow::Create(HINSTANCE instance, int show_command) {
+bool MainWindow::Create(HINSTANCE instance, int nShowCommand)
+{
     // 先确保 DPI 与通用控件环境，再注册项目窗口类；这里只创建顶层窗口，具体页面在
     // WM_CREATE 中按同一 UI 线程构造，避免页面持有尚未有效的父 HWND。
     EnablePerMonitorDpi();
-    INITCOMMONCONTROLSEX controls{sizeof(controls)};
-    controls.dwICC = ICC_WIN95_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
-    InitCommonControlsEx(&controls);
+    INITCOMMONCONTROLSEX tControls{sizeof(tControls)};
+    tControls.dwICC = ICC_WIN95_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&tControls);
 
-    impl_->instance = instance;
-    if (!impl_->RegisterWindowClass()) {
+    m_pImpl->m_hInstance = instance;
+    if (!m_pImpl->RegisterWindowClass())
+    {
         return false;
     }
-    impl_->hwnd = CreateWindowExW(WS_EX_APPWINDOW,
-                                  kMainWindowClass,
-                                  L"SLink",
-                                  WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
-                                      WS_SYSMENU | WS_CLIPCHILDREN,
-                                  CW_USEDEFAULT,
-                                  CW_USEDEFAULT,
-                                  1440,
-                                  900,
-                                  nullptr,
-                                  nullptr,
-                                  instance,
-                                  impl_.get());
-    if (!impl_->hwnd) {
+    m_pImpl->m_hHwnd =
+        CreateWindowExW(WS_EX_APPWINDOW,
+                        chKMainWindowClass,
+                        L"SLink",
+                        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
+                        CW_USEDEFAULT,
+                        CW_USEDEFAULT,
+                        1440,
+                        900,
+                        nullptr,
+                        nullptr,
+                        instance,
+                        m_pImpl.get());
+    if (!m_pImpl->m_hHwnd)
+    {
         return false;
     }
-    detail::EnableDarkTitleBar(impl_->hwnd);
+    detail::EnableDarkTitleBar(m_pImpl->m_hHwnd);
     // 在首次显示前重新计算无标题栏客户区，不能等用户调整窗口后才移除默认外框。
-    SetWindowPos(impl_->hwnd,
+    SetWindowPos(m_pImpl->m_hHwnd,
                  nullptr,
                  0,
                  0,
                  0,
                  0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    ShowWindow(impl_->hwnd, show_command);
-    impl_->terminal->workspace().SetMainWindow(impl_->hwnd);
-    UpdateWindow(impl_->hwnd);
+    ShowWindow(m_pImpl->m_hHwnd, nShowCommand);
+    m_pImpl->m_pTerminal->workspace().SetMainWindow(m_pImpl->m_hHwnd);
+    UpdateWindow(m_pImpl->m_hHwnd);
     return true;
 }
 
-int MainWindow::RunMessageLoop() {
+int MainWindow::RunMessageLoop()
+{
     // 消息循环先处理跨页面全局快捷键和 Enter 路由，再交给 IsDialogMessage 处理焦点
     // 导航，最后才 Translate/Dispatch。这样快捷键不会额外产生 WM_CHAR 发送到终端。
-    MSG message{};
-    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+    MSG tMessage{};
+    while (GetMessageW(&tMessage, nullptr, 0, 0) > 0)
+    {
         // 独立窗口和主页面共用此消息循环。先按宿主/鼠标位置路由，不能用主页面
         // 当前选项卡决定另一个窗口的快捷键、滚轮或IsDialogMessage处理目标。
-        if (impl_->terminal->workspace().RouteMessage(message))
+        if (m_pImpl->m_pTerminal->workspace().RouteMessage(tMessage))
+        {
             continue;
-        const bool main_message = GetAncestor(message.hwnd, GA_ROOT) == impl_->hwnd;
-        if (impl_->active_page == MainPage::Terminal && message.message == WM_MOUSEWHEEL &&
-            main_message) {
+        }
+        const bool bMainMessage = GetAncestor(tMessage.hwnd, GA_ROOT) == m_pImpl->m_hHwnd;
+        if (m_pImpl->m_tActivePage == MainPage::Terminal && tMessage.message == WM_MOUSEWHEEL && bMainMessage)
+        {
             // 系统可能把滚轮发给键盘焦点窗口，而非鼠标下的另一个分屏。先统一命中
             // 当前可见终端，避免回滚错误窗格或把鼠标协议发往错误的远程连接。
-            if (impl_->terminal->HandleMouseWheel(message.wParam, message.lParam))
+            if (m_pImpl->m_pTerminal->HandleMouseWheel(tMessage.wParam, tMessage.lParam))
+            {
                 continue;
-            const auto page = impl_->terminal->hwnd();
-            if (message.hwnd == page || IsChild(page, message.hwnd))
+            }
+            const auto tPage = m_pImpl->m_pTerminal->hwnd();
+            if (tMessage.hwnd == tPage || IsChild(tPage, tMessage.hwnd))
+            {
                 continue; // 鼠标已移出终端正文时，不再让焦点终端误处理该滚轮。
+            }
         }
-        const bool split_shortcut = main_message && impl_->active_page == MainPage::Terminal &&
-                                    message.message == WM_KEYDOWN &&
-                                    (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
+        const bool bSplitShortcut = bMainMessage && m_pImpl->m_tActivePage == MainPage::Terminal &&
+                                    tMessage.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
                                     (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (split_shortcut) {
-            if (message.wParam == 'D') {
-                impl_->terminal->AddHorizontalPane();
+        if (bSplitShortcut)
+        {
+            if (tMessage.wParam == 'D')
+            {
+                m_pImpl->m_pTerminal->AddHorizontalPane();
                 continue;
             }
-            if (message.wParam == 'W') {
-                impl_->terminal->CloseActivePane();
+            if (tMessage.wParam == 'W')
+            {
+                m_pImpl->m_pTerminal->CloseActivePane();
                 continue;
             }
         }
-        if (main_message && impl_->active_page == MainPage::Transfer &&
-            message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
-            impl_->transfer->HandleEnterKey(message.hwnd)) {
+        if (bMainMessage && m_pImpl->m_tActivePage == MainPage::Transfer && tMessage.message == WM_KEYDOWN &&
+            tMessage.wParam == VK_RETURN && m_pImpl->m_pTransfer->HandleEnterKey(tMessage.hwnd))
+        {
             continue;
         }
-        if (main_message && impl_->active_page == MainPage::PortForward &&
-            message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
-            impl_->port_forward->HandleEnterKey(message.hwnd)) {
+        if (bMainMessage && m_pImpl->m_tActivePage == MainPage::PortForward && tMessage.message == WM_KEYDOWN &&
+            tMessage.wParam == VK_RETURN && m_pImpl->m_pPortForward->HandleEnterKey(tMessage.hwnd))
+        {
             continue;
         }
-        if (!main_message || !IsDialogMessageW(impl_->hwnd, &message)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+        if (!bMainMessage || !IsDialogMessageW(m_pImpl->m_hHwnd, &tMessage))
+        {
+            TranslateMessage(&tMessage);
+            DispatchMessageW(&tMessage);
         }
     }
-    return static_cast<int>(message.wParam);
+    return static_cast<int>(tMessage.wParam);
 }
 
-HWND MainWindow::hwnd() const noexcept {
-    return impl_->hwnd;
+HWND MainWindow::hwnd() const noexcept
+{
+    return m_pImpl->m_hHwnd;
 }
 
-MainPage MainWindow::active_page() const noexcept {
-    return impl_->active_page;
+MainPage MainWindow::active_page() const noexcept
+{
+    return m_pImpl->m_tActivePage;
 }
 
-void MainWindow::ShowPage(MainPage page) {
-    impl_->Navigate(page);
+void MainWindow::ShowPage(MainPage tPage)
+{
+    m_pImpl->Navigate(tPage);
 }
 
-void MainWindow::SetServerManagerCallback(std::function<void()> callback) {
-    impl_->server_manager_callback = std::move(callback);
+void MainWindow::SetServerManagerCallback(std::function<void()> tCallback)
+{
+    m_pImpl->m_tServerManagerCallback = std::move(tCallback);
 }
 
-void MainWindow::SetAccountPasswordsCallback(std::function<void()> callback) {
-    impl_->account_passwords_callback = std::move(callback);
+void MainWindow::SetAccountPasswordsCallback(std::function<void()> tCallback)
+{
+    m_pImpl->m_tAccountPasswordsCallback = std::move(tCallback);
 }
 
-void MainWindow::SetCommandHistoryManagerCallback(std::function<void()> callback) {
-    impl_->command_history_manager_callback = std::move(callback);
+void MainWindow::SetCommandHistoryManagerCallback(std::function<void()> tCallback)
+{
+    m_pImpl->m_tCommandHistoryManagerCallback = std::move(tCallback);
 }
 
-void MainWindow::SetIdleMaintenance(
-    std::function<std::optional<std::chrono::steady_clock::time_point>()> callback) {
-    KillTimer(impl_->hwnd, kIdleMaintenanceTimerId);
-    impl_->idle_maintenance_deadline.reset();
-    impl_->idle_maintenance = std::move(callback);
+void MainWindow::SetIdleMaintenance(std::function<std::optional<std::chrono::steady_clock::time_point>()> tCallback)
+{
+    KillTimer(m_pImpl->m_hHwnd, tKIdleMaintenanceTimerId);
+    m_pImpl->m_tIdleMaintenanceDeadline.reset();
+    m_pImpl->m_tIdleMaintenance = std::move(tCallback);
 }
 
-void MainWindow::ScheduleIdleMaintenance(std::chrono::steady_clock::time_point deadline) {
-    impl_->ScheduleIdleMaintenance(deadline);
+void MainWindow::ScheduleIdleMaintenance(std::chrono::steady_clock::time_point tDeadline)
+{
+    m_pImpl->ScheduleIdleMaintenance(tDeadline);
 }
 
-void MainWindow::SetCommandHistoryPreferences(bool enabled,
-                                              bool persist,
-                                              std::function<bool(bool, bool)> changed_callback) {
-    impl_->command_history_enabled = enabled;
-    impl_->command_history_persist = persist;
-    impl_->command_history_changed = std::move(changed_callback);
-    impl_->CommitLayoutNow();
+void MainWindow::SetCommandHistoryPreferences(bool bEnabled,
+                                              bool bPersist,
+                                              std::function<bool(bool, bool)> bChangedCallback)
+{
+    m_pImpl->m_bCommandHistoryEnabled = bEnabled;
+    m_pImpl->m_bCommandHistoryPersist = bPersist;
+    m_pImpl->m_bCommandHistoryChanged = std::move(bChangedCallback);
+    m_pImpl->CommitLayoutNow();
 }
 
-void MainWindow::SetCloseRequestCallback(std::function<void(std::function<void(bool)>)> callback) {
-    impl_->close_request_callback = std::move(callback);
+void MainWindow::SetCloseRequestCallback(std::function<void(std::function<void(bool)>)> bCallback)
+{
+    m_pImpl->m_bCloseRequestCallback = std::move(bCallback);
 }
 
-void MainWindow::SetServerSidebarItems(std::vector<ServerSidebarGroup> groups,
-                                       std::vector<ServerSidebarItem> servers) {
-    std::ranges::sort(groups, [](const ServerSidebarGroup& left, const ServerSidebarGroup& right) {
-        if (left.sort_order != right.sort_order) {
-            return left.sort_order < right.sort_order;
-        }
-        const int compared =
-            CompareStringOrdinal(left.label.c_str(), -1, right.label.c_str(), -1, TRUE);
-        return compared == CSTR_LESS_THAN || (compared == CSTR_EQUAL && left.id < right.id);
-    });
-    std::ranges::sort(servers, [](const ServerSidebarItem& left, const ServerSidebarItem& right) {
-        if (left.fixed_first != right.fixed_first) {
-            return left.fixed_first;
-        }
-        return CompareStringOrdinal(left.label.c_str(), -1, right.label.c_str(), -1, TRUE) ==
-               CSTR_LESS_THAN;
-    });
-    if (!impl_->selected_server_id.empty() &&
-        std::ranges::none_of(servers, [this](const ServerSidebarItem& item) {
-            return item.id == impl_->selected_server_id;
-        })) {
-        impl_->selected_server_id.clear();
+void MainWindow::SetServerSidebarItems(std::vector<ServerSidebarGroup> arGroups,
+                                       std::vector<ServerSidebarItem> arServers)
+{
+    std::ranges::sort(arGroups,
+                      [](const ServerSidebarGroup &tLeft, const ServerSidebarGroup &tRight)
+                      {
+                          if (tLeft.sort_order != tRight.sort_order)
+                          {
+                              return tLeft.sort_order < tRight.sort_order;
+                          }
+                          const int nCompared =
+                              CompareStringOrdinal(tLeft.label.c_str(), -1, tRight.label.c_str(), -1, TRUE);
+                          return nCompared == CSTR_LESS_THAN || (nCompared == CSTR_EQUAL && tLeft.id < tRight.id);
+                      });
+    std::ranges::sort(arServers,
+                      [](const ServerSidebarItem &tLeft, const ServerSidebarItem &tRight)
+                      {
+                          if (tLeft.fixed_first != tRight.fixed_first)
+                          {
+                              return tLeft.fixed_first;
+                          }
+                          return CompareStringOrdinal(tLeft.label.c_str(), -1, tRight.label.c_str(), -1, TRUE) ==
+                                 CSTR_LESS_THAN;
+                      });
+    if (!m_pImpl->m_sSelectedServerId.empty() && std::ranges::none_of(arServers,
+                                                                      [this](const ServerSidebarItem &tItem)
+                                                                      {
+                                                                          return tItem.id ==
+                                                                                 m_pImpl->m_sSelectedServerId;
+                                                                      }))
+    {
+        m_pImpl->m_sSelectedServerId.clear();
     }
-    TreeView_SelectItem(impl_->server_list, nullptr);
-    impl_->server_groups = std::move(groups);
-    impl_->server_items = std::move(servers);
-    impl_->PopulateServerList(true);
+    TreeView_SelectItem(m_pImpl->m_hServerList, nullptr);
+    m_pImpl->m_arServerGroups = std::move(arGroups);
+    m_pImpl->m_arServerItems = std::move(arServers);
+    m_pImpl->PopulateServerList(true);
 }
 
-void MainWindow::SetCollapsedServerGroups(
-    std::vector<std::string> group_ids,
-    std::function<bool(const std::vector<std::string>&)> changed) {
-    impl_->collapsed_server_groups.clear();
-    for (auto& id : group_ids) {
-        impl_->collapsed_server_groups.insert(id == kUngroupedCollapseKey ? std::string{}
-                                                                          : std::move(id));
+void MainWindow::SetCollapsedServerGroups(std::vector<std::string> arGroupIds,
+                                          std::function<bool(const std::vector<std::string> &)> arChanged)
+{
+    m_pImpl->m_arCollapsedServerGroups.clear();
+    for (auto &tId : arGroupIds)
+    {
+        m_pImpl->m_arCollapsedServerGroups.insert(tId == sKUngroupedCollapseKey ? std::string{} : std::move(tId));
     }
-    impl_->collapsed_groups_changed = std::move(changed);
-    impl_->PopulateServerList();
+    m_pImpl->m_arCollapsedGroupsChanged = std::move(arChanged);
+    m_pImpl->PopulateServerList();
 }
 
-void MainWindow::SetServerUngroupedPreference(const bool ungrouped,
-                                              std::function<bool(bool)> changed_callback) {
-    impl_->server_ungrouped = ungrouped;
-    impl_->server_ungrouped_changed = std::move(changed_callback);
-    impl_->PopulateServerList(true);
-    impl_->CommitLayoutNow();
+void MainWindow::SetServerUngroupedPreference(const bool bUngrouped, std::function<bool(bool)> bChangedCallback)
+{
+    m_pImpl->m_bServerUngrouped = bUngrouped;
+    m_pImpl->m_bServerUngroupedChanged = std::move(bChangedCallback);
+    m_pImpl->PopulateServerList(true);
+    m_pImpl->CommitLayoutNow();
 }
 
-void MainWindow::SetEditorWordWrapPreference(const bool enabled,
-                                             std::function<bool(bool)> changed_callback) {
-    impl_->editor_word_wrap = enabled;
-    impl_->editor_word_wrap_changed = std::move(changed_callback);
-    impl_->editor->SetWordWrap(enabled);
-    impl_->CommitLayoutNow();
+void MainWindow::SetEditorWordWrapPreference(const bool bEnabled, std::function<bool(bool)> bChangedCallback)
+{
+    m_pImpl->m_bEditorWordWrap = bEnabled;
+    m_pImpl->m_bEditorWordWrapChanged = std::move(bChangedCallback);
+    m_pImpl->m_pEditor->SetWordWrap(bEnabled);
+    m_pImpl->CommitLayoutNow();
 }
 
-bool MainWindow::SelectServerSidebarItem(const std::string_view server_id) {
-    return impl_->SelectServer(server_id);
+bool MainWindow::SelectServerSidebarItem(const std::string_view sServerId)
+{
+    return m_pImpl->SelectServer(sServerId);
 }
 
-void MainWindow::SetThemePreference(const theme::Mode selected,
-                                    std::function<bool(theme::Mode)> changed_callback) {
-    impl_->selected_theme = selected;
-    impl_->theme_changed_callback = std::move(changed_callback);
-    impl_->CommitLayoutNow();
+void MainWindow::SetThemePreference(const theme::Mode tSelected, std::function<bool(theme::Mode)> bChangedCallback)
+{
+    m_pImpl->m_tSelectedTheme = tSelected;
+    m_pImpl->m_bThemeChangedCallback = std::move(bChangedCallback);
+    m_pImpl->CommitLayoutNow();
 }
 
-bool MainWindow::PostUiTask(std::function<void()> callback) {
-    if (!callback || !impl_->hwnd || !IsWindow(impl_->hwnd)) {
+bool MainWindow::PostUiTask(std::function<void()> tCallback)
+{
+    if (!tCallback || !m_pImpl->m_hHwnd || !IsWindow(m_pImpl->m_hHwnd))
+    {
         return false;
     }
-    const auto window = impl_->hwnd;
-    return detail::EnqueueUiTask(
-        impl_->ui_task_mutex, impl_->ui_tasks, std::move(callback), [window]() noexcept {
-            return PostMessageW(window, kUiTaskMessage, 0, 0) != FALSE;
-        });
+    const auto tWindow = m_pImpl->m_hHwnd;
+    return detail::EnqueueUiTask(m_pImpl->m_tUiTaskMutex,
+                                 m_pImpl->m_arUiTasks,
+                                 std::move(tCallback),
+                                 [tWindow]() noexcept
+                                 {
+                                     return PostMessageW(tWindow, nKUiTaskMessage, 0, 0) != FALSE;
+                                 });
 }
 
-TerminalPage& MainWindow::terminal_page() noexcept {
-    return *impl_->terminal;
+TerminalPage &MainWindow::terminal_page() noexcept
+{
+    return *m_pImpl->m_pTerminal;
 }
 
-TransferPage& MainWindow::transfer_page() noexcept {
-    return *impl_->transfer;
+TransferPage &MainWindow::transfer_page() noexcept
+{
+    return *m_pImpl->m_pTransfer;
 }
 
-EditorPage& MainWindow::editor_page() noexcept {
-    return *impl_->editor;
+EditorPage &MainWindow::editor_page() noexcept
+{
+    return *m_pImpl->m_pEditor;
 }
 
-PortForwardPage& MainWindow::port_forward_page() noexcept {
-    return *impl_->port_forward;
+PortForwardPage &MainWindow::port_forward_page() noexcept
+{
+    return *m_pImpl->m_pPortForward;
 }
 
 } // namespace SLink::ui

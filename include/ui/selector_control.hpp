@@ -2,7 +2,8 @@
 
 #include <windows.h>
 
-namespace SLink::ui::selector {
+namespace SLink::ui::selector
+{
 
 // 项目自绘的只读选择框。为便于替换 Win32 ComboBox，控件实现 CB_ADDSTRING、
 // CB_GETCURSEL、CB_SETCURSEL 等常用消息，并以 CBN_SELCHANGE 通知父窗口。

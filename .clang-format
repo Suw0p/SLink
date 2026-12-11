@@ -13,25 +13,25 @@ IndentCaseLabels: false
 IndentCaseBlocks: false
 IndentPPDirectives: None
 
-ColumnLimit: 100
-BreakBeforeBraces: Attach
+ColumnLimit: 120
+BreakBeforeBraces: Allman
 BreakBeforeBinaryOperators: None
 BreakConstructorInitializers: BeforeColon
 BinPackArguments: false
 BinPackParameters: false
 AllowAllArgumentsOnNextLine: true
 AllowAllParametersOfDeclarationOnNextLine: true
-AllowShortBlocksOnASingleLine: Empty
+AllowShortBlocksOnASingleLine: Never
 AllowShortCaseLabelsOnASingleLine: false
 AllowShortEnumsOnASingleLine: false
-AllowShortFunctionsOnASingleLine: Empty
+AllowShortFunctionsOnASingleLine: None
 AllowShortIfStatementsOnASingleLine: Never
-AllowShortLambdasOnASingleLine: Empty
+AllowShortLambdasOnASingleLine: None
 AllowShortLoopsOnASingleLine: false
 
 DerivePointerAlignment: false
-PointerAlignment: Left
-ReferenceAlignment: Left
+PointerAlignment: Right
+ReferenceAlignment: Right
 SortIncludes: CaseSensitive
 # Preserve intentional include blocks. Windows SDK extension headers such as
 # commctrl.h, shellapi.h and netfw.h require the base Windows declarations, so

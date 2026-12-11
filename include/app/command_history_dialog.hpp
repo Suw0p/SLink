@@ -6,17 +6,21 @@
 #include <string>
 #include <vector>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 class CommandHistoryService;
 }
-namespace SLink::ssh {
+namespace SLink::ssh
+{
 class IUiDispatcher;
 }
 
-namespace SLink::app {
+namespace SLink::app
+{
 
 // 只传显示名，不让管理窗口持有服务器凭据或可变的配置仓储。
-struct CommandHistoryServerName {
+struct CommandHistoryServerName
+{
     std::string id;
     std::wstring name;
 };

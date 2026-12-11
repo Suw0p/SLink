@@ -18,189 +18,208 @@
 #include <mutex>
 #include <string_view>
 
-namespace SLink::storage {
-namespace {
+namespace SLink::storage
+{
+namespace
+{
 
-constexpr std::size_t kMaximumCrashDirectoryCharacters = 32767;
-constexpr unsigned int kMaximumCreateAttempts = 16;
+constexpr std::size_t nKMaximumCrashDirectoryCharacters = 32767;
+constexpr unsigned int nKMaximumCreateAttempts = 16;
 
-std::mutex g_install_mutex;
-std::atomic<unsigned> g_sensitive_operations{0};
-SRWLOCK g_sensitive_dump_lock = SRWLOCK_INIT;
-thread_local unsigned g_sensitive_depth = 0;
-std::array<wchar_t, kMaximumCrashDirectoryCharacters + 1> g_crash_directory{};
-std::array<wchar_t, kMaximumCrashDirectoryCharacters + 96> g_dump_path{};
-std::size_t g_crash_directory_length = 0;
-std::atomic<bool> g_installed{false};
-std::atomic<bool> g_handling_exception{false};
-std::atomic<std::uint32_t> g_dump_sequence{0};
-LPTOP_LEVEL_EXCEPTION_FILTER g_previous_filter = nullptr;
-HANDLE g_logs_directory_handle = INVALID_HANDLE_VALUE;
-HANDLE g_crash_directory_handle = INVALID_HANDLE_VALUE;
+std::mutex g_tInstallMutex;
+std::atomic<unsigned> g_nSensitiveOperations{0};
+SRWLOCK g_tSensitiveDumpLock = SRWLOCK_INIT;
+thread_local unsigned g_nSensitiveDepth = 0;
+std::array<wchar_t, nKMaximumCrashDirectoryCharacters + 1> g_arCrashDirectory{};
+std::array<wchar_t, nKMaximumCrashDirectoryCharacters + 96> g_arDumpPath{};
+std::size_t g_nCrashDirectoryLength = 0;
+std::atomic<bool> g_bInstalled{false};
+std::atomic<bool> g_bHandlingException{false};
+std::atomic<std::uint32_t> g_nDumpSequence{0};
+LPTOP_LEVEL_EXCEPTION_FILTER g_tPreviousFilter = nullptr;
+HANDLE g_hLogsDirectoryHandle = INVALID_HANDLE_VALUE;
+HANDLE g_hCrashDirectoryHandle = INVALID_HANDLE_VALUE;
 
-bool EqualPath(const std::filesystem::path& left, const std::filesystem::path& right) {
-    const std::wstring left_text = left.lexically_normal().wstring();
-    const std::wstring right_text = right.lexically_normal().wstring();
-    return CompareStringOrdinal(left_text.data(),
-                                static_cast<int>(left_text.size()),
-                                right_text.data(),
-                                static_cast<int>(right_text.size()),
+bool EqualPath(const std::filesystem::path &sLeft, const std::filesystem::path &sRight)
+{
+    const std::wstring sLeftText = sLeft.lexically_normal().wstring();
+    const std::wstring sRightText = sRight.lexically_normal().wstring();
+    return CompareStringOrdinal(sLeftText.data(),
+                                static_cast<int>(sLeftText.size()),
+                                sRightText.data(),
+                                static_cast<int>(sRightText.size()),
                                 TRUE) == CSTR_EQUAL;
 }
 
-HANDLE OpenSecuredDirectory(const std::filesystem::path& directory) noexcept {
-    HANDLE handle = CreateFileW(directory.c_str(),
-                                FILE_READ_ATTRIBUTES,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr,
-                                OPEN_EXISTING,
-                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                                nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
+HANDLE OpenSecuredDirectory(const std::filesystem::path &sDirectory) noexcept
+{
+    HANDLE hHandle = CreateFileW(sDirectory.c_str(),
+                                 FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr,
+                                 OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                 nullptr);
+    if (hHandle == INVALID_HANDLE_VALUE)
+    {
         return INVALID_HANDLE_VALUE;
     }
 
-    FILE_ATTRIBUTE_TAG_INFO tag_information{};
-    if (GetFileInformationByHandleEx(handle,
-                                     FileAttributeTagInfo,
-                                     &tag_information,
-                                     static_cast<DWORD>(sizeof(tag_information))) == FALSE ||
-        (tag_information.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-        (tag_information.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        CloseHandle(handle);
+    FILE_ATTRIBUTE_TAG_INFO tTagInformation{};
+    if (GetFileInformationByHandleEx(
+            hHandle, FileAttributeTagInfo, &tTagInformation, static_cast<DWORD>(sizeof(tTagInformation))) == FALSE ||
+        (tTagInformation.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (tTagInformation.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    {
+        CloseHandle(hHandle);
         return INVALID_HANDLE_VALUE;
     }
-    return handle;
+    return hHandle;
 }
 
-CrashTimestamp CurrentUtcTimestamp() noexcept {
-    SYSTEMTIME current{};
-    GetSystemTime(&current);
-    return CrashTimestamp{current.wYear,
-                          current.wMonth,
-                          current.wDay,
-                          current.wHour,
-                          current.wMinute,
-                          current.wSecond,
-                          current.wMilliseconds};
+CrashTimestamp CurrentUtcTimestamp() noexcept
+{
+    SYSTEMTIME tCurrent{};
+    GetSystemTime(&tCurrent);
+    return CrashTimestamp{tCurrent.wYear,
+                          tCurrent.wMonth,
+                          tCurrent.wDay,
+                          tCurrent.wHour,
+                          tCurrent.wMinute,
+                          tCurrent.wSecond,
+                          tCurrent.wMilliseconds};
 }
 
-int FormatDumpFileName(const CrashTimestamp& timestamp,
-                       std::uint32_t process_id,
-                       std::uint32_t sequence,
-                       wchar_t* output,
-                       std::size_t output_characters) noexcept {
-    if (output == nullptr || output_characters == 0) {
+int FormatDumpFileName(const CrashTimestamp &tTimestamp,
+                       std::uint32_t nProcessId,
+                       std::uint32_t nSequence,
+                       wchar_t *pOutput,
+                       std::size_t nOutputCharacters) noexcept
+{
+    if (pOutput == nullptr || nOutputCharacters == 0)
+    {
         return -1;
     }
-    return swprintf_s(output,
-                      output_characters,
+    return swprintf_s(pOutput,
+                      nOutputCharacters,
                       L"SLink-crash-%04u%02u%02u-%02u%02u%02u-%03u-p%lu-s%lu.dmp",
-                      static_cast<unsigned int>(timestamp.year),
-                      static_cast<unsigned int>(timestamp.month),
-                      static_cast<unsigned int>(timestamp.day),
-                      static_cast<unsigned int>(timestamp.hour),
-                      static_cast<unsigned int>(timestamp.minute),
-                      static_cast<unsigned int>(timestamp.second),
-                      static_cast<unsigned int>(timestamp.millisecond),
-                      static_cast<unsigned long>(process_id),
-                      static_cast<unsigned long>(sequence));
+                      static_cast<unsigned int>(tTimestamp.year),
+                      static_cast<unsigned int>(tTimestamp.month),
+                      static_cast<unsigned int>(tTimestamp.day),
+                      static_cast<unsigned int>(tTimestamp.hour),
+                      static_cast<unsigned int>(tTimestamp.minute),
+                      static_cast<unsigned int>(tTimestamp.second),
+                      static_cast<unsigned int>(tTimestamp.millisecond),
+                      static_cast<unsigned long>(nProcessId),
+                      static_cast<unsigned long>(nSequence));
 }
 
-bool BuildDumpPathInPlace(const CrashTimestamp& timestamp,
-                          std::uint32_t process_id,
-                          std::uint32_t sequence,
-                          wchar_t* output,
-                          std::size_t output_characters) noexcept {
-    if (output == nullptr || output_characters == 0 || g_crash_directory_length == 0 ||
-        g_crash_directory_length >= output_characters) {
+bool BuildDumpPathInPlace(const CrashTimestamp &tTimestamp,
+                          std::uint32_t nProcessId,
+                          std::uint32_t nSequence,
+                          wchar_t *pOutput,
+                          std::size_t nOutputCharacters) noexcept
+{
+    if (pOutput == nullptr || nOutputCharacters == 0 || g_nCrashDirectoryLength == 0 ||
+        g_nCrashDirectoryLength >= nOutputCharacters)
+    {
         return false;
     }
 
-    std::wmemcpy(output, g_crash_directory.data(), g_crash_directory_length);
-    std::size_t offset = g_crash_directory_length;
-    if (output[offset - 1] != L'\\' && output[offset - 1] != L'/') {
-        if (offset + 1 >= output_characters) {
+    std::wmemcpy(pOutput, g_arCrashDirectory.data(), g_nCrashDirectoryLength);
+    std::size_t nOffset = g_nCrashDirectoryLength;
+    if (pOutput[nOffset - 1] != L'\\' && pOutput[nOffset - 1] != L'/')
+    {
+        if (nOffset + 1 >= nOutputCharacters)
+        {
             return false;
         }
-        output[offset++] = L'\\';
+        pOutput[nOffset++] = L'\\';
     }
 
-    const int written = FormatDumpFileName(
-        timestamp, process_id, sequence, output + offset, output_characters - offset);
-    return written > 0 && offset + static_cast<std::size_t>(written) < output_characters;
+    const int nWritten =
+        FormatDumpFileName(tTimestamp, nProcessId, nSequence, pOutput + nOffset, nOutputCharacters - nOffset);
+    return nWritten > 0 && nOffset + static_cast<std::size_t>(nWritten) < nOutputCharacters;
 }
 
-LONG WINAPI WriteUnhandledExceptionDump(EXCEPTION_POINTERS* exception_pointers) noexcept {
-    if (SensitiveOperationScope::Active() || !g_installed.load(std::memory_order_acquire) ||
-        g_handling_exception.exchange(true, std::memory_order_acq_rel)) {
+LONG WINAPI WriteUnhandledExceptionDump(EXCEPTION_POINTERS *pExceptionPointers) noexcept
+{
+    if (SensitiveOperationScope::Active() || !g_bInstalled.load(std::memory_order_acquire) ||
+        g_bHandlingException.exchange(true, std::memory_order_acq_rel))
+    {
         return EXCEPTION_EXECUTE_HANDLER;
     }
     // 原子计数用于快速跳过；try-lock 关闭检查后另一线程开始解密的竞态窗口。
     // 绝不等待可能正是崩溃线程持有的锁；转储进行中，新敏感操作在构造边界等待。
-    if (!TryAcquireSRWLockExclusive(&g_sensitive_dump_lock))
+    if (!TryAcquireSRWLockExclusive(&g_tSensitiveDumpLock))
+    {
         return EXCEPTION_EXECUTE_HANDLER;
-    struct DumpLock {
-        ~DumpLock() {
-            ReleaseSRWLockExclusive(&g_sensitive_dump_lock);
+    }
+    struct TDumpLock
+    {
+        ~TDumpLock()
+        {
+            ReleaseSRWLockExclusive(&g_tSensitiveDumpLock);
         }
-    } dump_lock;
+    } tDumpLock;
 
     // 跨线程 lease 仅在构造时短暂持有 shared 锁。它可能在上面的快速检查之后、
     // 当前 exclusive 锁取得之前建立，因此必须在真正读取进程内存前再次检查计数。
     if (SensitiveOperationScope::Active())
+    {
         return EXCEPTION_EXECUTE_HANDLER;
+    }
 
-    const DWORD process_id = GetCurrentProcessId();
-    HANDLE dump_file = INVALID_HANDLE_VALUE;
+    const DWORD nProcessId = GetCurrentProcessId();
+    HANDLE hDumpFile = INVALID_HANDLE_VALUE;
 
-    for (unsigned int attempt = 0; attempt < kMaximumCreateAttempts; ++attempt) {
-        const auto sequence = g_dump_sequence.fetch_add(1, std::memory_order_relaxed);
+    for (unsigned int nAttempt = 0; nAttempt < nKMaximumCreateAttempts; ++nAttempt)
+    {
+        const auto tSequence = g_nDumpSequence.fetch_add(1, std::memory_order_relaxed);
         if (!BuildDumpPathInPlace(CurrentUtcTimestamp(),
-                                  static_cast<std::uint32_t>(process_id),
-                                  sequence,
-                                  g_dump_path.data(),
-                                  g_dump_path.size())) {
+                                  static_cast<std::uint32_t>(nProcessId),
+                                  tSequence,
+                                  g_arDumpPath.data(),
+                                  g_arDumpPath.size()))
+        {
             break;
         }
 
-        dump_file = CreateFileW(g_dump_path.data(),
-                                GENERIC_WRITE,
-                                0,
-                                nullptr,
-                                CREATE_NEW,
-                                FILE_ATTRIBUTE_NORMAL,
-                                nullptr);
-        if (dump_file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) {
+        hDumpFile =
+            CreateFileW(g_arDumpPath.data(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hDumpFile != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
+        {
             break;
         }
     }
 
-    if (dump_file != INVALID_HANDLE_VALUE) {
-        MINIDUMP_EXCEPTION_INFORMATION exception_information{};
-        exception_information.ThreadId = GetCurrentThreadId();
-        exception_information.ExceptionPointers = exception_pointers;
-        exception_information.ClientPointers = FALSE;
+    if (hDumpFile != INVALID_HANDLE_VALUE)
+    {
+        MINIDUMP_EXCEPTION_INFORMATION tExceptionInformation{};
+        tExceptionInformation.ThreadId = GetCurrentThreadId();
+        tExceptionInformation.ExceptionPointers = pExceptionPointers;
+        tExceptionInformation.ClientPointers = FALSE;
 
-        const auto dump_type = static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithThreadInfo |
-                                                          MiniDumpWithUnloadedModules);
-        const BOOL wrote_dump =
-            MiniDumpWriteDump(GetCurrentProcess(),
-                              process_id,
-                              dump_file,
-                              dump_type,
-                              exception_pointers != nullptr ? &exception_information : nullptr,
-                              nullptr,
-                              nullptr);
-        if (wrote_dump != FALSE) {
-            FlushFileBuffers(dump_file);
+        const auto tDumpType =
+            static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules);
+        const BOOL bWroteDump = MiniDumpWriteDump(GetCurrentProcess(),
+                                                  nProcessId,
+                                                  hDumpFile,
+                                                  tDumpType,
+                                                  pExceptionPointers != nullptr ? &tExceptionInformation : nullptr,
+                                                  nullptr,
+                                                  nullptr);
+        if (bWroteDump != FALSE)
+        {
+            FlushFileBuffers(hDumpFile);
         }
-        CloseHandle(dump_file);
+        CloseHandle(hDumpFile);
 
         // A partial dump is misleading. This is the same validated portable
         // path used for creation; no alternate path is ever attempted.
-        if (wrote_dump == FALSE) {
-            DeleteFileW(g_dump_path.data());
+        if (bWroteDump == FALSE)
+        {
+            DeleteFileW(g_arDumpPath.data());
         }
     }
 
@@ -209,78 +228,89 @@ LONG WINAPI WriteUnhandledExceptionDump(EXCEPTION_POINTERS* exception_pointers) 
 
 } // namespace
 
-SensitiveOperationScope::SensitiveOperationScope() noexcept {
-    if (g_sensitive_depth++ == 0)
-        AcquireSRWLockShared(&g_sensitive_dump_lock);
-    g_sensitive_operations.fetch_add(1, std::memory_order_seq_cst);
+SensitiveOperationScope::SensitiveOperationScope() noexcept
+{
+    if (g_nSensitiveDepth++ == 0)
+    {
+        AcquireSRWLockShared(&g_tSensitiveDumpLock);
+    }
+    g_nSensitiveOperations.fetch_add(1, std::memory_order_seq_cst);
 }
-SensitiveOperationScope::~SensitiveOperationScope() {
-    g_sensitive_operations.fetch_sub(1, std::memory_order_seq_cst);
-    if (--g_sensitive_depth == 0)
-        ReleaseSRWLockShared(&g_sensitive_dump_lock);
+SensitiveOperationScope::~SensitiveOperationScope()
+{
+    g_nSensitiveOperations.fetch_sub(1, std::memory_order_seq_cst);
+    if (--g_nSensitiveDepth == 0)
+    {
+        ReleaseSRWLockShared(&g_tSensitiveDumpLock);
+    }
 }
-bool SensitiveOperationScope::Active() noexcept {
-    return g_sensitive_operations.load(std::memory_order_seq_cst) != 0;
+bool SensitiveOperationScope::Active() noexcept
+{
+    return g_nSensitiveOperations.load(std::memory_order_seq_cst) != 0;
 }
 
-SensitiveDataLease::SensitiveDataLease() noexcept {
+SensitiveDataLease::SensitiveDataLease() noexcept
+{
     // Scope 已经持有当前线程的 shared 锁。SRW 不支持递归；若有 writer 等待，再次
     // AcquireShared 可能自锁，因此嵌套时直接增加同一个进程计数。
-    if (g_sensitive_depth != 0) {
-        g_sensitive_operations.fetch_add(1, std::memory_order_seq_cst);
+    if (g_nSensitiveDepth != 0)
+    {
+        g_nSensitiveOperations.fetch_add(1, std::memory_order_seq_cst);
         return;
     }
-    AcquireSRWLockShared(&g_sensitive_dump_lock);
-    g_sensitive_operations.fetch_add(1, std::memory_order_seq_cst);
-    ReleaseSRWLockShared(&g_sensitive_dump_lock);
+    AcquireSRWLockShared(&g_tSensitiveDumpLock);
+    g_nSensitiveOperations.fetch_add(1, std::memory_order_seq_cst);
+    ReleaseSRWLockShared(&g_tSensitiveDumpLock);
 }
 
-SensitiveDataLease::~SensitiveDataLease() {
+SensitiveDataLease::~SensitiveDataLease()
+{
     // 不释放构造线程的任何锁或 TLS 深度；跨线程销毁只终结进程级敏感生存期。
-    g_sensitive_operations.fetch_sub(1, std::memory_order_seq_cst);
+    g_nSensitiveOperations.fetch_sub(1, std::memory_order_seq_cst);
 }
 
-StorageStatus CrashReporter::Install(const AppPaths& paths) {
-    const auto& crash_directory = paths.crash_dir();
-    if (crash_directory.empty() || !crash_directory.is_absolute() ||
-        !paths.ContainsInternalPath(crash_directory) ||
-        !EqualPath(crash_directory.parent_path(), paths.logs_dir())) {
-        return StorageStatus::Error(
-            StorageErrc::invalid_argument,
-            L"Crash directory is outside the portable application directory");
-    }
-
-    std::error_code error;
-    const auto attributes = GetFileAttributesW(crash_directory.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        return StorageStatus::Error(
-            StorageErrc::io_error,
-            L"Portable crash path must be an existing non-reparse directory: " +
-                crash_directory.wstring());
-    }
-
-    const auto canonical_directory = std::filesystem::weakly_canonical(crash_directory, error);
-    if (error || !paths.ContainsInternalPath(canonical_directory)) {
-        return StorageStatus::Error(StorageErrc::io_error,
-                                    L"Portable crash directory could not be resolved safely");
-    }
-
-    const std::wstring directory_text = canonical_directory.wstring();
-    if (directory_text.empty() || directory_text.size() > kMaximumCrashDirectoryCharacters) {
+StorageStatus CrashReporter::Install(const AppPaths &tPaths)
+{
+    const auto &tCrashDirectory = tPaths.crash_dir();
+    if (tCrashDirectory.empty() || !tCrashDirectory.is_absolute() || !tPaths.ContainsInternalPath(tCrashDirectory) ||
+        !EqualPath(tCrashDirectory.parent_path(), tPaths.logs_dir()))
+    {
         return StorageStatus::Error(StorageErrc::invalid_argument,
-                                    L"Portable crash directory path is too long");
+                                    L"Crash directory is outside the portable application directory");
     }
 
-    std::lock_guard lock(g_install_mutex);
-    if (g_installed.load(std::memory_order_acquire)) {
-        const std::wstring_view installed_directory(g_crash_directory.data(),
-                                                    g_crash_directory_length);
-        if (CompareStringOrdinal(installed_directory.data(),
-                                 static_cast<int>(installed_directory.size()),
-                                 directory_text.data(),
-                                 static_cast<int>(directory_text.size()),
-                                 TRUE) == CSTR_EQUAL) {
+    std::error_code tError;
+    const auto tAttributes = GetFileAttributesW(tCrashDirectory.c_str());
+    if (tAttributes == INVALID_FILE_ATTRIBUTES || (tAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (tAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    {
+        return StorageStatus::Error(StorageErrc::io_error,
+                                    L"Portable crash path must be an existing non-reparse directory: " +
+                                        tCrashDirectory.wstring());
+    }
+
+    const auto tCanonicalDirectory = std::filesystem::weakly_canonical(tCrashDirectory, tError);
+    if (tError || !tPaths.ContainsInternalPath(tCanonicalDirectory))
+    {
+        return StorageStatus::Error(StorageErrc::io_error, L"Portable crash directory could not be resolved safely");
+    }
+
+    const std::wstring sDirectoryText = tCanonicalDirectory.wstring();
+    if (sDirectoryText.empty() || sDirectoryText.size() > nKMaximumCrashDirectoryCharacters)
+    {
+        return StorageStatus::Error(StorageErrc::invalid_argument, L"Portable crash directory path is too long");
+    }
+
+    std::lock_guard tLock(g_tInstallMutex);
+    if (g_bInstalled.load(std::memory_order_acquire))
+    {
+        const std::wstring_view sInstalledDirectory(g_arCrashDirectory.data(), g_nCrashDirectoryLength);
+        if (CompareStringOrdinal(sInstalledDirectory.data(),
+                                 static_cast<int>(sInstalledDirectory.size()),
+                                 sDirectoryText.data(),
+                                 static_cast<int>(sDirectoryText.size()),
+                                 TRUE) == CSTR_EQUAL)
+        {
             return StorageStatus::Ok();
         }
         return StorageStatus::Error(StorageErrc::invalid_argument,
@@ -290,86 +320,92 @@ StorageStatus CrashReporter::Install(const AppPaths& paths) {
     // Keep both ancestors without FILE_SHARE_DELETE for the lifetime of the
     // filter. This prevents logs or logs/crash from being renamed and replaced
     // with a junction after validation but before an exception occurs.
-    HANDLE logs_directory_handle = OpenSecuredDirectory(paths.logs_dir());
-    if (logs_directory_handle == INVALID_HANDLE_VALUE) {
-        return StorageStatus::Error(StorageErrc::io_error,
-                                    L"Cannot secure the portable logs directory");
+    HANDLE hLogsDirectoryHandle = OpenSecuredDirectory(tPaths.logs_dir());
+    if (hLogsDirectoryHandle == INVALID_HANDLE_VALUE)
+    {
+        return StorageStatus::Error(StorageErrc::io_error, L"Cannot secure the portable logs directory");
     }
-    HANDLE crash_directory_handle = OpenSecuredDirectory(canonical_directory);
-    if (crash_directory_handle == INVALID_HANDLE_VALUE) {
-        CloseHandle(logs_directory_handle);
-        return StorageStatus::Error(StorageErrc::io_error,
-                                    L"Cannot secure the portable crash directory");
+    HANDLE hCrashDirectoryHandle = OpenSecuredDirectory(tCanonicalDirectory);
+    if (hCrashDirectoryHandle == INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(hLogsDirectoryHandle);
+        return StorageStatus::Error(StorageErrc::io_error, L"Cannot secure the portable crash directory");
     }
 
-    std::fill(g_crash_directory.begin(), g_crash_directory.end(), L'\0');
-    std::copy(directory_text.begin(), directory_text.end(), g_crash_directory.begin());
-    g_crash_directory_length = directory_text.size();
-    g_dump_sequence.store(0, std::memory_order_release);
-    g_handling_exception.store(false, std::memory_order_release);
-    std::fill(g_dump_path.begin(), g_dump_path.end(), L'\0');
-    g_logs_directory_handle = logs_directory_handle;
-    g_crash_directory_handle = crash_directory_handle;
-    g_previous_filter = SetUnhandledExceptionFilter(&WriteUnhandledExceptionDump);
-    g_installed.store(true, std::memory_order_release);
+    std::fill(g_arCrashDirectory.begin(), g_arCrashDirectory.end(), L'\0');
+    std::copy(sDirectoryText.begin(), sDirectoryText.end(), g_arCrashDirectory.begin());
+    g_nCrashDirectoryLength = sDirectoryText.size();
+    g_nDumpSequence.store(0, std::memory_order_release);
+    g_bHandlingException.store(false, std::memory_order_release);
+    std::fill(g_arDumpPath.begin(), g_arDumpPath.end(), L'\0');
+    g_hLogsDirectoryHandle = hLogsDirectoryHandle;
+    g_hCrashDirectoryHandle = hCrashDirectoryHandle;
+    g_tPreviousFilter = SetUnhandledExceptionFilter(&WriteUnhandledExceptionDump);
+    g_bInstalled.store(true, std::memory_order_release);
     return StorageStatus::Ok();
 }
 
-void CrashReporter::Uninstall() noexcept {
-    std::lock_guard lock(g_install_mutex);
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+void CrashReporter::Uninstall() noexcept
+{
+    std::lock_guard tLock(g_tInstallMutex);
+    if (!g_bInstalled.exchange(false, std::memory_order_acq_rel))
+    {
         return;
     }
-    SetUnhandledExceptionFilter(g_previous_filter);
-    g_previous_filter = nullptr;
-    if (g_crash_directory_handle != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_crash_directory_handle);
-        g_crash_directory_handle = INVALID_HANDLE_VALUE;
+    SetUnhandledExceptionFilter(g_tPreviousFilter);
+    g_tPreviousFilter = nullptr;
+    if (g_hCrashDirectoryHandle != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(g_hCrashDirectoryHandle);
+        g_hCrashDirectoryHandle = INVALID_HANDLE_VALUE;
     }
-    if (g_logs_directory_handle != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_logs_directory_handle);
-        g_logs_directory_handle = INVALID_HANDLE_VALUE;
+    if (g_hLogsDirectoryHandle != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(g_hLogsDirectoryHandle);
+        g_hLogsDirectoryHandle = INVALID_HANDLE_VALUE;
     }
-    g_handling_exception.store(false, std::memory_order_release);
-    g_crash_directory_length = 0;
-    std::fill(g_crash_directory.begin(), g_crash_directory.end(), L'\0');
-    std::fill(g_dump_path.begin(), g_dump_path.end(), L'\0');
+    g_bHandlingException.store(false, std::memory_order_release);
+    g_nCrashDirectoryLength = 0;
+    std::fill(g_arCrashDirectory.begin(), g_arCrashDirectory.end(), L'\0');
+    std::fill(g_arDumpPath.begin(), g_arDumpPath.end(), L'\0');
 }
 
-bool CrashReporter::IsInstalled() noexcept {
-    return g_installed.load(std::memory_order_acquire);
+bool CrashReporter::IsInstalled() noexcept
+{
+    return g_bInstalled.load(std::memory_order_acquire);
 }
 
-std::wstring CrashReporter::BuildDumpFileName(const CrashTimestamp& timestamp,
-                                              std::uint32_t process_id,
-                                              std::uint32_t sequence) {
-    std::array<wchar_t, 128> filename{};
-    const int written =
-        FormatDumpFileName(timestamp, process_id, sequence, filename.data(), filename.size());
-    if (written <= 0) {
+std::wstring
+CrashReporter::BuildDumpFileName(const CrashTimestamp &tTimestamp, std::uint32_t nProcessId, std::uint32_t nSequence)
+{
+    std::array<wchar_t, 128> arFilename{};
+    const int nWritten = FormatDumpFileName(tTimestamp, nProcessId, nSequence, arFilename.data(), arFilename.size());
+    if (nWritten <= 0)
+    {
         return {};
     }
-    return std::wstring(filename.data(), static_cast<std::size_t>(written));
+    return std::wstring(arFilename.data(), static_cast<std::size_t>(nWritten));
 }
 
-std::filesystem::path CrashReporter::BuildDumpPath(const AppPaths& paths,
-                                                   const CrashTimestamp& timestamp,
-                                                   std::uint32_t process_id,
-                                                   std::uint32_t sequence) {
-    return paths.crash_dir() / BuildDumpFileName(timestamp, process_id, sequence);
+std::filesystem::path CrashReporter::BuildDumpPath(const AppPaths &tPaths,
+                                                   const CrashTimestamp &tTimestamp,
+                                                   std::uint32_t nProcessId,
+                                                   std::uint32_t nSequence)
+{
+    return tPaths.crash_dir() / BuildDumpFileName(tTimestamp, nProcessId, nSequence);
 }
 
-bool CrashReporter::IsAllowedDumpPath(const AppPaths& paths,
-                                      const std::filesystem::path& candidate) {
-    if (candidate.empty() || !candidate.is_absolute() || candidate.extension() != L".dmp" ||
-        !EqualPath(candidate.parent_path(), paths.crash_dir()) ||
-        !paths.ContainsInternalPath(candidate)) {
+bool CrashReporter::IsAllowedDumpPath(const AppPaths &tPaths, const std::filesystem::path &sCandidate)
+{
+    if (sCandidate.empty() || !sCandidate.is_absolute() || sCandidate.extension() != L".dmp" ||
+        !EqualPath(sCandidate.parent_path(), tPaths.crash_dir()) || !tPaths.ContainsInternalPath(sCandidate))
+    {
         return false;
     }
 
-    const auto filename = candidate.filename().wstring();
-    constexpr std::wstring_view prefix = L"SLink-crash-";
-    return filename.size() > prefix.size() && filename.compare(0, prefix.size(), prefix) == 0;
+    const auto tFilename = sCandidate.filename().wstring();
+    constexpr std::wstring_view sPrefix = L"SLink-crash-";
+    return tFilename.size() > sPrefix.size() && tFilename.compare(0, sPrefix.size(), sPrefix) == 0;
 }
 
 } // namespace SLink::storage

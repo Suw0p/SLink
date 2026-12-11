@@ -8,32 +8,37 @@
 #include <string>
 #include <vector>
 
-namespace SLink::ui::detail {
+namespace SLink::ui::detail
+{
 
 inline constexpr int kTransferPaneTabBaseId = 3500;
 inline constexpr int kTransferPaneTabCloseBaseId = 3700;
 inline constexpr int kFileMutationCancelId = 3120;
 
-struct TransferSurfaceTab {
+struct TransferSurfaceTab
+{
     std::wstring title;
     ViewPhase phase{ViewPhase::Idle};
     bool local{};
     bool selected{};
 };
 
-struct TransferSurfaceGroup {
+struct TransferSurfaceGroup
+{
     RECT bounds{};
     std::vector<std::size_t> tab_indexes;
 };
 
-struct TransferTabInsertion {
+struct TransferTabInsertion
+{
     float x{};
     float top{};
     float bottom{};
 };
 
 // 页面只生成状态快照；元素几何和样式在这里转换，绘制过程不接触连接或文件端点。
-struct TransferSurfaceLayout {
+struct TransferSurfaceLayout
+{
     UINT dpi{96};
     int width{};
     int client_bottom{};
@@ -53,6 +58,6 @@ struct TransferSurfaceLayout {
     std::optional<TransferTabInsertion> insertion;
 };
 
-void BuildTransferPageSurface(UiSurface& surface, const TransferSurfaceLayout& layout);
+void BuildTransferPageSurface(UiSurface &surface, const TransferSurfaceLayout &layout);
 
 } // namespace SLink::ui::detail

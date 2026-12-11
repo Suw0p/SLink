@@ -10,27 +10,31 @@
 #include <string>
 #include <vector>
 
-namespace SLink::ui::table {
+namespace SLink::ui::table
+{
 
 // 项目统一使用的虚拟化自绘表格。
 //
 // 控件不为每一行创建 Win32 子窗口，绘制时只向 Provider 索取当前可见单元格数据，
 // 因而可以承载十万级目录。Provider 在 UI 线程调用，必须快速且不得执行磁盘、网络
 // 或数据库 I/O；异步结果应先写入页面模型，再调用 SetRowCount/Refresh 刷新。
-enum class Alignment {
+enum class Alignment
+{
     left,
     center,
     right,
 };
 
-struct Column {
+struct Column
+{
     std::wstring title;
     int width{};
     int minimum_width{24};
     Alignment alignment{Alignment::left};
 };
 
-struct TreeCell {
+struct TreeCell
+{
     std::size_t depth{};
     bool expandable{};
     bool expanded{};
@@ -44,16 +48,11 @@ using IndentProvider = std::function<int(std::size_t row)>;
 using TreeProvider = std::function<std::optional<TreeCell>(std::size_t row)>;
 using TreeToggleHandler = std::function<void(std::size_t row)>;
 using HeaderClickHandler = std::function<void(std::size_t column)>;
-using ProgressProvider =
-    std::function<std::optional<unsigned>(std::size_t row, std::size_t column)>;
+using ProgressProvider = std::function<std::optional<unsigned>(std::size_t row, std::size_t column)>;
 
 // 创建后由本模块统一负责深浅主题、选择态、滚动条、表头和树形连线绘制，页面不要
 // 再向控件发送原生 ListView 专用消息，以免 Win10/Win11 出现不同的系统主题样式。
-HWND Create(HINSTANCE instance,
-            HWND parent,
-            int control_id,
-            bool single_selection = false,
-            DWORD extra_style = 0);
+HWND Create(HINSTANCE instance, HWND parent, int control_id, bool single_selection = false, DWORD extra_style = 0);
 
 void SetColumns(HWND table, std::span<const Column> columns);
 void SetFillLastColumn(HWND table, bool enabled);
@@ -82,18 +81,20 @@ void SelectRow(HWND table, int row, bool clear_existing = true);
 // 批量恢复选区，不逐项滚动，也只发送一次选择变化通知。
 void SetSelectedRows(HWND table, std::span<const int> rows, bool notify = true);
 // 临时合并表格绘制；异常退栈同样恢复绘制，不能让控件永久停留在冻结状态。
-class ScopedRedraw final {
+class ScopedRedraw final
+{
 public:
     explicit ScopedRedraw(HWND table) noexcept;
     ~ScopedRedraw();
-    ScopedRedraw(const ScopedRedraw&) = delete;
-    ScopedRedraw& operator=(const ScopedRedraw&) = delete;
+    ScopedRedraw(const ScopedRedraw &) = delete;
+    ScopedRedraw &operator=(const ScopedRedraw &) = delete;
 
 private:
-    HWND table_{};
-    bool suspended_{};
+    HWND m_hTable{};
+    bool m_bSuspended{};
 };
-struct ViewportPosition {
+struct ViewportPosition
+{
     std::size_t top_row{};
     int row_offset{};
     int horizontal_offset{};

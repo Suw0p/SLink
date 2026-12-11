@@ -4,18 +4,21 @@
 #include <array>
 #include <vector>
 
-namespace SLink::terminal {
-namespace {
-struct Command {
-    std::string_view name;
-    std::string_view options;
-    std::string_view value_options;
-    std::string_view attached_value_options{};
-    std::string_view bare_options{};
+namespace SLink::terminal
+{
+namespace
+{
+struct TCommand
+{
+    std::string_view m_sName;
+    std::string_view m_sOptions;
+    std::string_view m_sValueOptions;
+    std::string_view m_sAttachedValueOptions{};
+    std::string_view m_sBareOptions{};
 };
 
 // 顺序就是候选优先级；全部数据集中在这里，不依赖远端能力或安装的软件版本。
-constexpr std::array<Command, 21> kCommands{{
+constexpr std::array<TCommand, 21> arKCommands{{
     {"ls", "-l -a -h -la -lh -lah -R -t -r --all --human-readable --help", ""},
     {"cd", "-L -P", ""},
     {"pwd", "-L -P --help", ""},
@@ -24,40 +27,28 @@ constexpr std::array<Command, 21> kCommands{{
     {"head", "-n -c -q -v --lines --bytes --help", "-n -c --lines --bytes"},
     {"tail", "-f -n -F -c --follow --lines --bytes --help", "-n -c --lines --bytes", "--follow"},
     {"grep", "-n -i -r -R -v -E -F -w -l -c --ignore-case --recursive --line-number --help", ""},
-    {"find",
-     "-name -iname -type -maxdepth -mindepth -print -ls --help",
-     "-name -iname -type -maxdepth -mindepth"},
+    {"find", "-name -iname -type -maxdepth -mindepth -print -ls --help", "-name -iname -type -maxdepth -mindepth"},
     {"du", "-h -s -a -c --human-readable --summarize --max-depth --help", "--max-depth"},
     {"df", "-h -T -i -a --human-readable --print-type --help", ""},
     // BSD 风格 aux 不能补上 '-'：ps -aux 可能改为筛选名为 x 的用户。
     {"ps", "-ef -e -f -u -a --forest --help", "-u", "", "aux ax"},
     {"top", "-b -n -d -u -H --help", "-n -d -u"},
-    {"systemctl",
-     "--all --failed --no-pager --user --system --type --state --help",
-     "--type --state"},
+    {"systemctl", "--all --failed --no-pager --user --system --type --state --help", "--type --state"},
     {"journalctl", "-f -u -b -n -e --no-pager --since --until --help", "-u -n --since --until"},
     {"ssh", "-v -vv -vvv -p -i -L -R -N -T -A -C -o", "-p -i -L -R -o"},
     {"scp", "-r -p -P -i -C -v -q -o", "-P -i -o"},
     {"tar",
      "-xvf -xzf -xJf -cvf -czf -tf -tvf --extract --create --list --verbose --help",
      "-xvf -xzf -xJf -cvf -czf -tf -tvf"},
-    {"curl",
-     "-I -L -o -O -s -S -v -f --head --location --output --retry --help",
-     "-o --output --retry"},
+    {"curl", "-I -L -o -O -s -S -v -f --head --location --output --retry --help", "-o --output --retry"},
     {"wget",
      "-O -c -q -r -P --continue --quiet --output-document --directory-prefix --help",
      "-O -P --output-document --directory-prefix"},
     {"git", "--help --version -C -c --no-pager", "-C -c"},
 }};
-constexpr std::array<Command, 13> kGitCommands{{
-    {"status",
-     "--short --branch --porcelain --untracked-files",
-     "",
-     "--porcelain --untracked-files"},
-    {"log",
-     "--oneline --graph --all --decorate --stat --patch --max-count",
-     "--max-count",
-     "--decorate"},
+constexpr std::array<TCommand, 13> arKGitCommands{{
+    {"status", "--short --branch --porcelain --untracked-files", "", "--porcelain --untracked-files"},
+    {"log", "--oneline --graph --all --decorate --stat --patch --max-count", "--max-count", "--decorate"},
     {"diff", "--stat --cached --staged --name-only --name-status --check", ""},
     {"show", "--stat --name-only --name-status --pretty", "", "--pretty"},
     {"add", "--all --patch --update --dry-run --verbose", ""},
@@ -67,187 +58,279 @@ constexpr std::array<Command, 13> kGitCommands{{
     {"checkout", "--detach --track --ours --theirs --patch", ""},
     {"fetch", "--all --prune --tags --dry-run --verbose", ""},
     {"pull", "--rebase --ff-only --no-rebase --verbose", ""},
-    {"push",
-     "--dry-run --set-upstream --tags --force-with-lease --verbose",
-     "",
-     "--force-with-lease"},
+    {"push", "--dry-run --set-upstream --tags --force-with-lease --verbose", "", "--force-with-lease"},
     {"restore", "--staged --worktree --source --patch", "--source"},
 }};
 
-template <class Consumer> void Words(std::string_view words, Consumer consume) {
-    while (!words.empty()) {
-        const auto end = words.find(' ');
-        consume(words.substr(0, end));
-        if (end == words.npos)
+template <class Consumer> void Words(std::string_view sWords, Consumer tConsume)
+{
+    while (!sWords.empty())
+    {
+        const auto tEnd = sWords.find(' ');
+        tConsume(sWords.substr(0, tEnd));
+        if (tEnd == sWords.npos)
+        {
             break;
-        words.remove_prefix(end + 1);
+        }
+        sWords.remove_prefix(tEnd + 1);
     }
 }
-bool Contains(std::string_view words, std::string_view word) {
-    bool found = false;
-    Words(words, [&](auto item) {
-        found |= item == word;
-    });
-    return found;
+bool Contains(std::string_view sWords, std::string_view sWord)
+{
+    bool bFound = false;
+    Words(sWords,
+          [&](auto tItem)
+          {
+              bFound |= tItem == sWord;
+          });
+    return bFound;
 }
-template <std::size_t N>
-const Command* Find(const std::array<Command, N>& commands, std::string_view name) {
-    for (const auto& command : commands)
-        if (command.name == name)
-            return &command;
+template <std::size_t N> const TCommand *Find(const std::array<TCommand, N> &arCommands, std::string_view sName)
+{
+    for (const auto &tCommand : arCommands)
+    {
+        if (tCommand.m_sName == sName)
+        {
+            return &tCommand;
+        }
+    }
     return nullptr;
 }
-std::optional<std::string>
-Append(std::string_view prefix, std::string_view current, std::string_view candidate) {
-    if (!candidate.starts_with(current) || candidate.size() <= current.size() ||
-        prefix.size() + candidate.size() - current.size() > 8 * 1024)
+std::optional<std::string> Append(std::string_view sPrefix, std::string_view sCurrent, std::string_view sCandidate)
+{
+    if (!sCandidate.starts_with(sCurrent) || sCandidate.size() <= sCurrent.size() ||
+        sPrefix.size() + sCandidate.size() - sCurrent.size() > 8 * 1024)
+    {
         return {};
-    std::string result(prefix);
-    result.append(candidate.substr(current.size()));
-    return result;
+    }
+    std::string sResult(sPrefix);
+    sResult.append(sCandidate.substr(sCurrent.size()));
+    return sResult;
 }
-bool PreviousValue(const Command& command, std::string_view option, std::string_view value) {
-    if (value.empty())
+bool PreviousValue(const TCommand &tCommand, std::string_view sOption, std::string_view sValue)
+{
+    if (sValue.empty())
+    {
         return false;
-    if (value.front() != '-')
+    }
+    if (sValue.front() != '-')
+    {
         return true;
+    }
     // A following option is not a value. GNU head/tail signed counts are the
     // deliberate exception; no values are synthesized or obtained externally.
-    if ((command.name != "head" && command.name != "tail") ||
-        !Contains("-n -c --lines --bytes", option) || value.size() == 1)
+    if ((tCommand.m_sName != "head" && tCommand.m_sName != "tail") || !Contains("-n -c --lines --bytes", sOption) ||
+        sValue.size() == 1)
+    {
         return false;
-    for (const auto ch : value.substr(1))
-        if (ch < '0' || ch > '9')
-            return false;
-    return true;
-}
-bool ConsumeOption(const Command& command,
-                   std::string_view token,
-                   std::vector<std::string_view>& seen,
-                   std::string_view& value_option) {
-    const auto equal = token.find('=');
-    const auto name = token.substr(0, equal);
-    if (equal != token.npos) {
-        if (!name.starts_with("--") || equal + 1 == token.size() ||
-            (!Contains(command.value_options, name) &&
-             !Contains(command.attached_value_options, name)))
-            return false;
-    } else {
-        if (!Contains(command.options, name) && !Contains(command.bare_options, name))
-            return false;
-        if (Contains(command.value_options, name))
-            value_option = name;
     }
-    seen.push_back(name);
+    for (const auto tCh : sValue.substr(1))
+    {
+        if (tCh < '0' || tCh > '9')
+        {
+            return false;
+        }
+    }
     return true;
 }
-bool Seen(const std::vector<std::string_view>& seen, std::string_view option) {
-    for (const auto item : seen)
-        if (item == option)
+bool ConsumeOption(const TCommand &tCommand,
+                   std::string_view sToken,
+                   std::vector<std::string_view> &arSeen,
+                   std::string_view &sValueOption)
+{
+    const auto tEqual = sToken.find('=');
+    const auto tName = sToken.substr(0, tEqual);
+    if (tEqual != sToken.npos)
+    {
+        if (!tName.starts_with("--") || tEqual + 1 == sToken.size() ||
+            (!Contains(tCommand.m_sValueOptions, tName) && !Contains(tCommand.m_sAttachedValueOptions, tName)))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        if (!Contains(tCommand.m_sOptions, tName) && !Contains(tCommand.m_sBareOptions, tName))
+        {
+            return false;
+        }
+        if (Contains(tCommand.m_sValueOptions, tName))
+        {
+            sValueOption = tName;
+        }
+    }
+    arSeen.push_back(tName);
+    return true;
+}
+bool Seen(const std::vector<std::string_view> &arSeen, std::string_view sOption)
+{
+    for (const auto tItem : arSeen)
+    {
+        if (tItem == sOption)
+        {
             return true;
+        }
+    }
     return false;
 }
 } // namespace
 
-std::vector<std::string> CompleteBuiltinCommands(std::string_view prefix, std::size_t limit) {
-    limit = (std::min)(limit, std::size_t{5});
-    if (!limit || prefix.empty() || prefix.size() > 8 * 1024 || prefix.front() == ' ')
+std::vector<std::string> CompleteBuiltinCommands(std::string_view sPrefix, std::size_t nLimit)
+{
+    nLimit = (std::min)(nLimit, std::size_t{5});
+    if (!nLimit || sPrefix.empty() || sPrefix.size() > 8 * 1024 || sPrefix.front() == ' ')
+    {
         return {};
+    }
     // 即使配对的引号也不做 Shell 解析；历史匹配不受这一静态词典限制。
-    constexpr std::string_view unsupported = "\"'`$\\|&;<>()[{}]*?!#~";
-    for (const unsigned char byte : prefix)
-        if (byte < 0x20 || byte >= 0x7f ||
-            unsupported.find(static_cast<char>(byte)) != unsupported.npos)
+    constexpr std::string_view sUnsupported = "\"'`$\\|&;<>()[{}]*?!#~";
+    for (const unsigned char nByte : sPrefix)
+    {
+        if (nByte < 0x20 || nByte >= 0x7f || sUnsupported.find(static_cast<char>(nByte)) != sUnsupported.npos)
+        {
             return {};
+        }
+    }
 
-    std::vector<std::string_view> previous;
-    std::size_t start = 0;
-    while (true) {
-        const auto end = prefix.find(' ', start);
-        if (end == prefix.npos)
+    std::vector<std::string_view> arPrevious;
+    std::size_t nStart = 0;
+    while (true)
+    {
+        const auto tEnd = sPrefix.find(' ', nStart);
+        if (tEnd == sPrefix.npos)
+        {
             break;
-        if (end != start)
-            previous.push_back(prefix.substr(start, end - start));
-        start = end + 1;
+        }
+        if (tEnd != nStart)
+        {
+            arPrevious.push_back(sPrefix.substr(nStart, tEnd - nStart));
+        }
+        nStart = tEnd + 1;
     }
-    const auto current = prefix.substr(start);
-    if (previous.empty()) {
-        std::vector<std::string> results;
-        for (const auto& command : kCommands)
-            if (auto result = Append(prefix, current, command.name)) {
-                results.push_back(std::move(*result));
-                if (results.size() == limit)
+    const auto tCurrent = sPrefix.substr(nStart);
+    if (arPrevious.empty())
+    {
+        std::vector<std::string> arResults;
+        for (const auto &tCommand : arKCommands)
+        {
+            if (auto tResult = Append(sPrefix, tCurrent, tCommand.m_sName))
+            {
+                arResults.push_back(std::move(*tResult));
+                if (arResults.size() == nLimit)
+                {
                     break;
-            }
-        return results;
-    }
-    const auto* command = Find(kCommands, previous.front());
-    if (!command)
-        return {};
-    std::size_t argument = 1;
-    std::vector<std::string_view> seen;
-    std::string_view value_option;
-    if (command->name == "git") {
-        const auto* global = command;
-        while (argument < previous.size()) {
-            const auto token = previous[argument++];
-            if (!value_option.empty()) {
-                if (!PreviousValue(*global, value_option, token))
-                    return {};
-                value_option = {};
-            } else if (token.front() != '-') {
-                command = Find(kGitCommands, token);
-                if (!command)
-                    return {};
-                seen.clear();
-                break;
-            } else if (!ConsumeOption(*global, token, seen, value_option)) {
-                return {};
-            }
-        }
-        if (!value_option.empty())
-            return {};
-        if (command == global && (current.empty() || current.front() != '-')) {
-            std::vector<std::string> results;
-            for (const auto& subcommand : kGitCommands)
-                if (auto result = Append(prefix, current, subcommand.name)) {
-                    results.push_back(std::move(*result));
-                    if (results.size() == limit)
-                        break;
                 }
-            return results;
+            }
+        }
+        return arResults;
+    }
+    const auto *pCommand = Find(arKCommands, arPrevious.front());
+    if (!pCommand)
+    {
+        return {};
+    }
+    std::size_t nArgument = 1;
+    std::vector<std::string_view> arSeen;
+    std::string_view sValueOption;
+    if (pCommand->m_sName == "git")
+    {
+        const auto *pGlobal = pCommand;
+        while (nArgument < arPrevious.size())
+        {
+            const auto tToken = arPrevious[nArgument++];
+            if (!sValueOption.empty())
+            {
+                if (!PreviousValue(*pGlobal, sValueOption, tToken))
+                {
+                    return {};
+                }
+                sValueOption = {};
+            }
+            else if (tToken.front() != '-')
+            {
+                pCommand = Find(arKGitCommands, tToken);
+                if (!pCommand)
+                {
+                    return {};
+                }
+                arSeen.clear();
+                break;
+            }
+            else if (!ConsumeOption(*pGlobal, tToken, arSeen, sValueOption))
+            {
+                return {};
+            }
+        }
+        if (!sValueOption.empty())
+        {
+            return {};
+        }
+        if (pCommand == pGlobal && (tCurrent.empty() || tCurrent.front() != '-'))
+        {
+            std::vector<std::string> arResults;
+            for (const auto &tSubcommand : arKGitCommands)
+            {
+                if (auto tResult = Append(sPrefix, tCurrent, tSubcommand.m_sName))
+                {
+                    arResults.push_back(std::move(*tResult));
+                    if (arResults.size() == nLimit)
+                    {
+                        break;
+                    }
+                }
+            }
+            return arResults;
         }
     }
-    for (; argument < previous.size(); ++argument) {
-        const auto token = previous[argument];
-        if (!value_option.empty()) {
-            if (!PreviousValue(*command, value_option, token))
+    for (; nArgument < arPrevious.size(); ++nArgument)
+    {
+        const auto tToken = arPrevious[nArgument];
+        if (!sValueOption.empty())
+        {
+            if (!PreviousValue(*pCommand, sValueOption, tToken))
+            {
                 return {};
-            value_option = {};
+            }
+            sValueOption = {};
             continue;
         }
-        if (!ConsumeOption(*command, token, seen, value_option))
+        if (!ConsumeOption(*pCommand, tToken, arSeen, sValueOption))
+        {
             return {}; // 参数、路径、-- 后正文均不猜测。
+        }
     }
-    if (!value_option.empty())
+    if (!sValueOption.empty())
+    {
         return {};
-    const bool bare = !current.empty() && current.front() != '-';
-    if (bare && command->bare_options.empty())
+    }
+    const bool bBare = !tCurrent.empty() && tCurrent.front() != '-';
+    if (bBare && pCommand->m_sBareOptions.empty())
+    {
         return {};
-    std::vector<std::string> results;
-    Words(bare ? command->bare_options : command->options, [&](auto option) {
-        if (results.size() < limit && !Seen(seen, option))
-            if (auto result = Append(prefix, current, option))
-                results.push_back(std::move(*result));
-    });
-    return results;
+    }
+    std::vector<std::string> arResults;
+    Words(bBare ? pCommand->m_sBareOptions : pCommand->m_sOptions,
+          [&](auto tOption)
+          {
+              if (arResults.size() < nLimit && !Seen(arSeen, tOption))
+              {
+                  if (auto tResult = Append(sPrefix, tCurrent, tOption))
+                  {
+                      arResults.push_back(std::move(*tResult));
+                  }
+              }
+          });
+    return arResults;
 }
 
-std::optional<std::string> CompleteBuiltinCommand(std::string_view prefix) {
-    auto results = CompleteBuiltinCommands(prefix, 1);
-    if (results.empty())
+std::optional<std::string> CompleteBuiltinCommand(std::string_view sPrefix)
+{
+    auto tResults = CompleteBuiltinCommands(sPrefix, 1);
+    if (tResults.empty())
+    {
         return {};
-    return std::move(results.front());
+    }
+    return std::move(tResults.front());
 }
 
 } // namespace SLink::terminal

@@ -21,119 +21,122 @@
 #include <sqlite3.h>
 #endif
 
-namespace SLink::storage {
-namespace {
+namespace SLink::storage
+{
+namespace
+{
 
-constexpr std::size_t kMaxDatabaseBytes = 256ULL * 1024ULL * 1024ULL;
-constexpr std::size_t kMaxNameBytes = 4096;
-constexpr std::size_t kMaxValueBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr std::size_t nKMaxDatabaseBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr std::size_t nKMaxNameBytes = 4096;
+constexpr std::size_t nKMaxValueBytes = 64ULL * 1024ULL * 1024ULL;
 
-StorageStatus
-ValidateEntry(const std::string& name_space, const std::string& key, std::size_t value_size = 0) {
-    if (name_space.empty() || key.empty()) {
-        return StorageStatus::Error(StorageErrc::invalid_argument,
-                                    L"State namespace and key must not be empty");
+StorageStatus ValidateEntry(const std::string &sNameSpace, const std::string &sKey, std::size_t nValueSize = 0)
+{
+    if (sNameSpace.empty() || sKey.empty())
+    {
+        return StorageStatus::Error(StorageErrc::invalid_argument, L"State namespace and key must not be empty");
     }
-    if (name_space.size() > kMaxNameBytes || key.size() > kMaxNameBytes ||
-        value_size > kMaxValueBytes) {
-        return StorageStatus::Error(StorageErrc::invalid_argument,
-                                    L"State namespace, key, or value exceeds its limit");
+    if (sNameSpace.size() > nKMaxNameBytes || sKey.size() > nKMaxNameBytes || nValueSize > nKMaxValueBytes)
+    {
+        return StorageStatus::Error(StorageErrc::invalid_argument, L"State namespace, key, or value exceeds its limit");
     }
     return StorageStatus::Ok();
 }
 
-std::wstring LastErrorMessage(const wchar_t* operation, DWORD error) {
-    return std::wstring(operation) + L" (Windows error " + std::to_wstring(error) + L")";
+std::wstring LastErrorMessage(const wchar_t *pOperation, DWORD nError)
+{
+    return std::wstring(pOperation) + L" (Windows error " + std::to_wstring(nError) + L")";
 }
 
-StorageResult<std::vector<std::byte>> ReadFile(const std::filesystem::path& path) {
-    HANDLE file = CreateFileW(path.c_str(),
-                              GENERIC_READ,
-                              FILE_SHARE_READ,
-                              nullptr,
-                              OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL,
-                              nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+StorageResult<std::vector<std::byte>> ReadFile(const std::filesystem::path &sPath)
+{
+    HANDLE hFile = CreateFileW(
+        sPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        const DWORD nError = GetLastError();
+        if (nError == ERROR_FILE_NOT_FOUND || nError == ERROR_PATH_NOT_FOUND)
+        {
             return StorageResult<std::vector<std::byte>>::Failure(
                 StorageStatus::Error(StorageErrc::not_found, L"State file does not exist"));
         }
-        return StorageResult<std::vector<std::byte>>::Failure(StorageStatus::Error(
-            StorageErrc::io_error, LastErrorMessage(L"Cannot open state file", error)));
+        return StorageResult<std::vector<std::byte>>::Failure(
+            StorageStatus::Error(StorageErrc::io_error, LastErrorMessage(L"Cannot open state file", nError)));
     }
 
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
-        static_cast<unsigned long long>(size.QuadPart) > kMaxDatabaseBytes) {
-        const DWORD error = GetLastError();
-        CloseHandle(file);
-        return StorageResult<std::vector<std::byte>>::Failure(StorageStatus::Error(
-            StorageErrc::corrupt_data,
-            error == ERROR_SUCCESS ? L"State file is too large"
-                                   : LastErrorMessage(L"Cannot inspect state file", error)));
+    LARGE_INTEGER tSize{};
+    if (!GetFileSizeEx(hFile, &tSize) || tSize.QuadPart < 0 ||
+        static_cast<unsigned long long>(tSize.QuadPart) > nKMaxDatabaseBytes)
+    {
+        const DWORD nError = GetLastError();
+        CloseHandle(hFile);
+        return StorageResult<std::vector<std::byte>>::Failure(
+            StorageStatus::Error(StorageErrc::corrupt_data,
+                                 nError == ERROR_SUCCESS ? L"State file is too large"
+                                                         : LastErrorMessage(L"Cannot inspect state file", nError)));
     }
 
-    std::vector<std::byte> bytes(static_cast<std::size_t>(size.QuadPart));
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const DWORD chunk = static_cast<DWORD>(
-            (std::min<std::size_t>)(bytes.size() - offset, std::numeric_limits<DWORD>::max()));
-        DWORD read = 0;
-        if (!::ReadFile(file, bytes.data() + offset, chunk, &read, nullptr) || read == 0) {
-            const DWORD error = GetLastError();
-            CloseHandle(file);
-            return StorageResult<std::vector<std::byte>>::Failure(StorageStatus::Error(
-                StorageErrc::io_error, LastErrorMessage(L"Cannot read state file", error)));
+    std::vector<std::byte> arBytes(static_cast<std::size_t>(tSize.QuadPart));
+    std::size_t nOffset = 0;
+    while (nOffset < arBytes.size())
+    {
+        const DWORD nChunk =
+            static_cast<DWORD>((std::min<std::size_t>)(arBytes.size() - nOffset, std::numeric_limits<DWORD>::max()));
+        DWORD nRead = 0;
+        if (!::ReadFile(hFile, arBytes.data() + nOffset, nChunk, &nRead, nullptr) || nRead == 0)
+        {
+            const DWORD nError = GetLastError();
+            CloseHandle(hFile);
+            return StorageResult<std::vector<std::byte>>::Failure(
+                StorageStatus::Error(StorageErrc::io_error, LastErrorMessage(L"Cannot read state file", nError)));
         }
-        offset += read;
+        nOffset += nRead;
     }
-    CloseHandle(file);
-    return StorageResult<std::vector<std::byte>>::Success(std::move(bytes));
+    CloseHandle(hFile);
+    return StorageResult<std::vector<std::byte>>::Success(std::move(arBytes));
 }
 
-StorageStatus WriteFileAtomically(const std::filesystem::path& path,
-                                  std::span<const std::byte> bytes) {
-    auto pending = path;
-    pending += L".pending";
-    HANDLE file = CreateFileW(
-        pending.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return StorageStatus::Error(
-            StorageErrc::io_error,
-            LastErrorMessage(L"Cannot create pending state file", GetLastError()));
+StorageStatus WriteFileAtomically(const std::filesystem::path &sPath, std::span<const std::byte> arBytes)
+{
+    auto tPending = sPath;
+    tPending += L".pending";
+    HANDLE hFile =
+        CreateFileW(tPending.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE)
+    {
+        return StorageStatus::Error(StorageErrc::io_error,
+                                    LastErrorMessage(L"Cannot create pending state file", GetLastError()));
     }
 
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const DWORD chunk = static_cast<DWORD>(
-            (std::min<std::size_t>)(bytes.size() - offset, std::numeric_limits<DWORD>::max()));
-        DWORD written = 0;
-        if (!WriteFile(file, bytes.data() + offset, chunk, &written, nullptr) || written == 0) {
-            const DWORD error = GetLastError();
-            CloseHandle(file);
-            DeleteFileW(pending.c_str());
-            return StorageStatus::Error(StorageErrc::io_error,
-                                        LastErrorMessage(L"Cannot write state file", error));
+    std::size_t nOffset = 0;
+    while (nOffset < arBytes.size())
+    {
+        const DWORD nChunk =
+            static_cast<DWORD>((std::min<std::size_t>)(arBytes.size() - nOffset, std::numeric_limits<DWORD>::max()));
+        DWORD nWritten = 0;
+        if (!WriteFile(hFile, arBytes.data() + nOffset, nChunk, &nWritten, nullptr) || nWritten == 0)
+        {
+            const DWORD nError = GetLastError();
+            CloseHandle(hFile);
+            DeleteFileW(tPending.c_str());
+            return StorageStatus::Error(StorageErrc::io_error, LastErrorMessage(L"Cannot write state file", nError));
         }
-        offset += written;
+        nOffset += nWritten;
     }
-    if (!FlushFileBuffers(file)) {
-        const DWORD error = GetLastError();
-        CloseHandle(file);
-        DeleteFileW(pending.c_str());
-        return StorageStatus::Error(StorageErrc::io_error,
-                                    LastErrorMessage(L"Cannot flush state file", error));
+    if (!FlushFileBuffers(hFile))
+    {
+        const DWORD nError = GetLastError();
+        CloseHandle(hFile);
+        DeleteFileW(tPending.c_str());
+        return StorageStatus::Error(StorageErrc::io_error, LastErrorMessage(L"Cannot flush state file", nError));
     }
-    CloseHandle(file);
+    CloseHandle(hFile);
 
-    if (!MoveFileExW(
-            pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD error = GetLastError();
-        DeleteFileW(pending.c_str());
-        return StorageStatus::Error(StorageErrc::io_error,
-                                    LastErrorMessage(L"Cannot replace state file", error));
+    if (!MoveFileExW(tPending.c_str(), sPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        const DWORD nError = GetLastError();
+        DeleteFileW(tPending.c_str());
+        return StorageStatus::Error(StorageErrc::io_error, LastErrorMessage(L"Cannot replace state file", nError));
     }
     return StorageStatus::Ok();
 }
@@ -151,61 +154,71 @@ constexpr std::array<std::byte, 8> kStateMagic{std::byte{'S'},
                                                std::byte{'E'},
                                                std::byte{'1'}};
 
-template <typename UInt> void AppendUnsigned(std::vector<std::byte>& output, UInt value) {
+template <typename UInt> void AppendUnsigned(std::vector<std::byte> &output, UInt value)
+{
     static_assert(std::is_unsigned_v<UInt>);
-    for (std::size_t i = 0; i < sizeof(UInt); ++i) {
+    for (std::size_t i = 0; i < sizeof(UInt); ++i)
+    {
         output.push_back(static_cast<std::byte>((value >> (i * 8)) & 0xff));
     }
 }
 
-template <typename UInt>
-bool ReadUnsigned(std::span<const std::byte> input, std::size_t& cursor, UInt& value) {
+template <typename UInt> bool ReadUnsigned(std::span<const std::byte> input, std::size_t &cursor, UInt &value)
+{
     static_assert(std::is_unsigned_v<UInt>);
-    if (input.size() - (std::min)(input.size(), cursor) < sizeof(UInt)) {
+    if (input.size() - (std::min)(input.size(), cursor) < sizeof(UInt))
+    {
         return false;
     }
     value = 0;
-    for (std::size_t i = 0; i < sizeof(UInt); ++i) {
+    for (std::size_t i = 0; i < sizeof(UInt); ++i)
+    {
         value |= static_cast<UInt>(std::to_integer<unsigned char>(input[cursor + i])) << (i * 8);
     }
     cursor += sizeof(UInt);
     return true;
 }
 
-std::uint64_t Fnv1a(std::span<const std::byte> bytes) {
+std::uint64_t Fnv1a(std::span<const std::byte> bytes)
+{
     std::uint64_t hash = 14695981039346656037ULL;
-    for (const auto byte : bytes) {
+    for (const auto byte : bytes)
+    {
         hash ^= std::to_integer<unsigned char>(byte);
         hash *= 1099511628211ULL;
     }
     return hash;
 }
 
-std::vector<std::byte> Serialize(const StateMap& entries) {
+std::vector<std::byte> Serialize(const StateMap &entries)
+{
     std::vector<std::byte> output;
     output.insert(output.end(), kStateMagic.begin(), kStateMagic.end());
     AppendUnsigned<std::uint32_t>(output, 1);
     AppendUnsigned<std::uint32_t>(output, static_cast<std::uint32_t>(entries.size()));
-    for (const auto& [compound_key, value] : entries) {
-        const auto& [name_space, key] = compound_key;
+    for (const auto &[compound_key, value] : entries)
+    {
+        const auto &[name_space, key] = compound_key;
         AppendUnsigned<std::uint32_t>(output, static_cast<std::uint32_t>(name_space.size()));
         AppendUnsigned<std::uint32_t>(output, static_cast<std::uint32_t>(key.size()));
         AppendUnsigned<std::uint64_t>(output, static_cast<std::uint64_t>(value.size()));
         output.insert(output.end(),
-                      reinterpret_cast<const std::byte*>(name_space.data()),
-                      reinterpret_cast<const std::byte*>(name_space.data() + name_space.size()));
+                      reinterpret_cast<const std::byte *>(name_space.data()),
+                      reinterpret_cast<const std::byte *>(name_space.data() + name_space.size()));
         output.insert(output.end(),
-                      reinterpret_cast<const std::byte*>(key.data()),
-                      reinterpret_cast<const std::byte*>(key.data() + key.size()));
+                      reinterpret_cast<const std::byte *>(key.data()),
+                      reinterpret_cast<const std::byte *>(key.data() + key.size()));
         output.insert(output.end(), value.begin(), value.end());
     }
     AppendUnsigned<std::uint64_t>(output, Fnv1a(output));
     return output;
 }
 
-StorageResult<StateMap> Deserialize(std::span<const std::byte> bytes) {
+StorageResult<StateMap> Deserialize(std::span<const std::byte> bytes)
+{
     if (bytes.size() < kStateMagic.size() + 4 + 4 + 8 ||
-        !std::equal(kStateMagic.begin(), kStateMagic.end(), bytes.begin())) {
+        !std::equal(kStateMagic.begin(), kStateMagic.end(), bytes.begin()))
+    {
         return StorageResult<StateMap>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid state file header"));
     }
@@ -213,8 +226,8 @@ StorageResult<StateMap> Deserialize(std::span<const std::byte> bytes) {
     const std::span payload = bytes.first(bytes.size() - sizeof(std::uint64_t));
     std::size_t checksum_cursor = payload.size();
     std::uint64_t stored_checksum = 0;
-    if (!ReadUnsigned(bytes, checksum_cursor, stored_checksum) ||
-        stored_checksum != Fnv1a(payload)) {
+    if (!ReadUnsigned(bytes, checksum_cursor, stored_checksum) || stored_checksum != Fnv1a(payload))
+    {
         return StorageResult<StateMap>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"State file checksum mismatch"));
     }
@@ -222,43 +235,44 @@ StorageResult<StateMap> Deserialize(std::span<const std::byte> bytes) {
     std::size_t cursor = kStateMagic.size();
     std::uint32_t version = 0;
     std::uint32_t count = 0;
-    if (!ReadUnsigned(payload, cursor, version) || version != 1 ||
-        !ReadUnsigned(payload, cursor, count) || count > 1'000'000) {
+    if (!ReadUnsigned(payload, cursor, version) || version != 1 || !ReadUnsigned(payload, cursor, count) ||
+        count > 1'000'000)
+    {
         return StorageResult<StateMap>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Unsupported state file format"));
     }
 
     StateMap entries;
-    for (std::uint32_t i = 0; i < count; ++i) {
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
         std::uint32_t namespace_size = 0;
         std::uint32_t key_size = 0;
         std::uint64_t value_size = 0;
-        if (!ReadUnsigned(payload, cursor, namespace_size) ||
-            !ReadUnsigned(payload, cursor, key_size) ||
+        if (!ReadUnsigned(payload, cursor, namespace_size) || !ReadUnsigned(payload, cursor, key_size) ||
             !ReadUnsigned(payload, cursor, value_size) || namespace_size == 0 || key_size == 0 ||
-            namespace_size > kMaxNameBytes || key_size > kMaxNameBytes ||
-            value_size > kMaxValueBytes ||
-            value_size + namespace_size + key_size > payload.size() - cursor) {
+            namespace_size > kMaxNameBytes || key_size > kMaxNameBytes || value_size > kMaxValueBytes ||
+            value_size + namespace_size + key_size > payload.size() - cursor)
+        {
             return StorageResult<StateMap>::Failure(
                 StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid entry in state file"));
         }
-        const auto* namespace_data = reinterpret_cast<const char*>(payload.data() + cursor);
+        const auto *namespace_data = reinterpret_cast<const char *>(payload.data() + cursor);
         std::string name_space(namespace_data, namespace_size);
         cursor += namespace_size;
-        const auto* key_data = reinterpret_cast<const char*>(payload.data() + cursor);
+        const auto *key_data = reinterpret_cast<const char *>(payload.data() + cursor);
         std::string key(key_data, key_size);
         cursor += key_size;
         std::vector<std::byte> value(payload.begin() + static_cast<std::ptrdiff_t>(cursor),
-                                     payload.begin() +
-                                         static_cast<std::ptrdiff_t>(cursor + value_size));
+                                     payload.begin() + static_cast<std::ptrdiff_t>(cursor + value_size));
         cursor += static_cast<std::size_t>(value_size);
-        if (!entries.emplace(StateKey{std::move(name_space), std::move(key)}, std::move(value))
-                 .second) {
+        if (!entries.emplace(StateKey{std::move(name_space), std::move(key)}, std::move(value)).second)
+        {
             return StorageResult<StateMap>::Failure(
                 StorageStatus::Error(StorageErrc::corrupt_data, L"Duplicate entry in state file"));
         }
     }
-    if (cursor != payload.size()) {
+    if (cursor != payload.size())
+    {
         return StorageResult<StateMap>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Trailing data in state file"));
     }
@@ -269,189 +283,219 @@ StorageResult<StateMap> Deserialize(std::span<const std::byte> bytes) {
 
 } // namespace
 
-struct StateStore::Impl {
-    explicit Impl(std::filesystem::path store_path) : path(std::move(store_path)) {}
-    std::filesystem::path path;
+struct StateStore::Impl
+{
+    explicit Impl(std::filesystem::path sStorePath) : m_sPath(std::move(sStorePath))
+    {
+    }
+    std::filesystem::path m_sPath;
     mutable std::mutex mutex;
 
 #if defined(SLINK_USE_SQLITE)
-    sqlite3* database{nullptr};
+    sqlite3 *m_pDatabase{nullptr};
 #else
     StateMap entries;
     bool dirty{false};
 #endif
 };
 
-StateStore::StateStore(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+StateStore::StateStore(std::unique_ptr<Impl> pImpl) : m_pImpl(std::move(pImpl))
+{
+}
 
-StateStore::~StateStore() {
-    if (!impl_) {
+StateStore::~StateStore()
+{
+    if (!m_pImpl)
+    {
         return;
     }
 #if defined(SLINK_USE_SQLITE)
-    if (impl_->database != nullptr) {
-        sqlite3_close_v2(impl_->database);
-        impl_->database = nullptr;
+    if (m_pImpl->m_pDatabase != nullptr)
+    {
+        sqlite3_close_v2(m_pImpl->m_pDatabase);
+        m_pImpl->m_pDatabase = nullptr;
     }
 #else
     Flush();
 #endif
 }
 
-StateStore::StateStore(StateStore&&) noexcept = default;
-StateStore& StateStore::operator=(StateStore&& other) noexcept {
-    if (this != &other) {
+StateStore::StateStore(StateStore &&) noexcept = default;
+StateStore &StateStore::operator=(StateStore &&tOther) noexcept
+{
+    if (this != &tOther)
+    {
 #if defined(SLINK_USE_SQLITE)
-        if (impl_ && impl_->database != nullptr) {
-            sqlite3_close_v2(impl_->database);
-            impl_->database = nullptr;
+        if (m_pImpl && m_pImpl->m_pDatabase != nullptr)
+        {
+            sqlite3_close_v2(m_pImpl->m_pDatabase);
+            m_pImpl->m_pDatabase = nullptr;
         }
 #else
-        if (impl_) {
+        if (impl_)
+        {
             Flush();
         }
 #endif
-        impl_ = std::move(other.impl_);
+        m_pImpl = std::move(tOther.m_pImpl);
     }
     return *this;
 }
 
-StorageResult<std::unique_ptr<StateStore>>
-StateStore::Open(const std::filesystem::path& database_path) {
-    if (database_path.empty() || !database_path.is_absolute()) {
-        return StorageResult<std::unique_ptr<StateStore>>::Failure(StorageStatus::Error(
-            StorageErrc::invalid_argument, L"State database path must be absolute"));
+StorageResult<std::unique_ptr<StateStore>> StateStore::Open(const std::filesystem::path &sDatabasePath)
+{
+    if (sDatabasePath.empty() || !sDatabasePath.is_absolute())
+    {
+        return StorageResult<std::unique_ptr<StateStore>>::Failure(
+            StorageStatus::Error(StorageErrc::invalid_argument, L"State database path must be absolute"));
     }
-    std::error_code error;
-    if (!std::filesystem::is_directory(database_path.parent_path(), error) || error) {
-        return StorageResult<std::unique_ptr<StateStore>>::Failure(StorageStatus::Error(
-            StorageErrc::io_error, L"State database parent directory does not exist"));
+    std::error_code tError;
+    if (!std::filesystem::is_directory(sDatabasePath.parent_path(), tError) || tError)
+    {
+        return StorageResult<std::unique_ptr<StateStore>>::Failure(
+            StorageStatus::Error(StorageErrc::io_error, L"State database parent directory does not exist"));
     }
 
-    auto impl = std::make_unique<Impl>(database_path.lexically_normal());
+    auto tImpl = std::make_unique<Impl>(sDatabasePath.lexically_normal());
 #if defined(SLINK_USE_SQLITE)
-    const int open_result = sqlite3_open16(impl->path.c_str(), &impl->database);
-    if (open_result != SQLITE_OK) {
-        const char* detail = impl->database ? sqlite3_errmsg(impl->database) : "unknown error";
-        std::wstring message(L"Cannot open SQLite state database: ");
-        while (*detail != '\0') {
-            message.push_back(static_cast<unsigned char>(*detail++));
+    const int nOpenResult = sqlite3_open16(tImpl->m_sPath.c_str(), &tImpl->m_pDatabase);
+    if (nOpenResult != SQLITE_OK)
+    {
+        const char *pDetail = tImpl->m_pDatabase ? sqlite3_errmsg(tImpl->m_pDatabase) : "unknown error";
+        std::wstring sMessage(L"Cannot open SQLite state database: ");
+        while (*pDetail != '\0')
+        {
+            sMessage.push_back(static_cast<unsigned char>(*pDetail++));
         }
-        if (impl->database) {
-            sqlite3_close_v2(impl->database);
-            impl->database = nullptr;
+        if (tImpl->m_pDatabase)
+        {
+            sqlite3_close_v2(tImpl->m_pDatabase);
+            tImpl->m_pDatabase = nullptr;
         }
         return StorageResult<std::unique_ptr<StateStore>>::Failure(
-            StorageStatus::Error(StorageErrc::backend_error, std::move(message)));
+            StorageStatus::Error(StorageErrc::backend_error, std::move(sMessage)));
     }
-    constexpr char schema[] = "PRAGMA journal_mode=WAL;"
-                              "PRAGMA synchronous=NORMAL;"
-                              // SQLite must not spill temporary query structures to the process or
-                              // user TEMP directory; every internal artifact stays beside the EXE.
-                              "PRAGMA temp_store=MEMORY;"
-                              "CREATE TABLE IF NOT EXISTS app_state("
-                              "namespace TEXT NOT NULL,key TEXT NOT NULL,value BLOB NOT NULL,"
-                              "PRIMARY KEY(namespace,key)) WITHOUT ROWID;";
-    char* sqlite_error = nullptr;
-    if (sqlite3_exec(impl->database, schema, nullptr, nullptr, &sqlite_error) != SQLITE_OK) {
-        std::wstring message(L"Cannot initialize SQLite state database");
-        if (sqlite_error) {
-            message.append(L": ");
-            const char* cursor = sqlite_error;
-            while (*cursor != '\0') {
-                message.push_back(static_cast<unsigned char>(*cursor++));
+    constexpr char chSchema[] = "PRAGMA journal_mode=WAL;"
+                                "PRAGMA synchronous=NORMAL;"
+                                // SQLite must not spill temporary query structures to the process or
+                                // user TEMP directory; every internal artifact stays beside the EXE.
+                                "PRAGMA temp_store=MEMORY;"
+                                "CREATE TABLE IF NOT EXISTS app_state("
+                                "namespace TEXT NOT NULL,key TEXT NOT NULL,value BLOB NOT NULL,"
+                                "PRIMARY KEY(namespace,key)) WITHOUT ROWID;";
+    char *pSqliteError = nullptr;
+    if (sqlite3_exec(tImpl->m_pDatabase, chSchema, nullptr, nullptr, &pSqliteError) != SQLITE_OK)
+    {
+        std::wstring sMessage(L"Cannot initialize SQLite state database");
+        if (pSqliteError)
+        {
+            sMessage.append(L": ");
+            const char *pCursor = pSqliteError;
+            while (*pCursor != '\0')
+            {
+                sMessage.push_back(static_cast<unsigned char>(*pCursor++));
             }
         }
-        sqlite3_free(sqlite_error);
-        sqlite3_close_v2(impl->database);
-        impl->database = nullptr;
+        sqlite3_free(pSqliteError);
+        sqlite3_close_v2(tImpl->m_pDatabase);
+        tImpl->m_pDatabase = nullptr;
         return StorageResult<std::unique_ptr<StateStore>>::Failure(
-            StorageStatus::Error(StorageErrc::backend_error, std::move(message)));
+            StorageStatus::Error(StorageErrc::backend_error, std::move(sMessage)));
     }
 #else
     auto bytes = ReadFile(impl->path);
-    if (bytes) {
+    if (bytes)
+    {
         auto parsed = Deserialize(bytes.value());
-        if (!parsed) {
+        if (!parsed)
+        {
             return StorageResult<std::unique_ptr<StateStore>>::Failure(parsed.status());
         }
         impl->entries = std::move(parsed).value();
-    } else if (bytes.status().code != StorageErrc::not_found) {
+    }
+    else if (bytes.status().code != StorageErrc::not_found)
+    {
         return StorageResult<std::unique_ptr<StateStore>>::Failure(bytes.status());
     }
 #endif
     return StorageResult<std::unique_ptr<StateStore>>::Success(
-        std::unique_ptr<StateStore>(new StateStore(std::move(impl))));
+        std::unique_ptr<StateStore>(new StateStore(std::move(tImpl))));
 }
 
-StorageStatus
-StateStore::Set(std::string name_space, std::string key, std::span<const std::byte> value) {
-    if (auto status = ValidateEntry(name_space, key, value.size()); !status) {
-        return status;
+StorageStatus StateStore::Set(std::string sNameSpace, std::string sKey, std::span<const std::byte> arValue)
+{
+    if (auto tStatus = ValidateEntry(sNameSpace, sKey, arValue.size()); !tStatus)
+    {
+        return tStatus;
     }
-    std::scoped_lock lock(impl_->mutex);
+    std::scoped_lock tLock(m_pImpl->mutex);
 #if defined(SLINK_USE_SQLITE)
-    sqlite3_stmt* statement = nullptr;
-    constexpr char sql[] = "INSERT INTO app_state(namespace,key,value) VALUES(?1,?2,?3)"
-                           " ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value";
-    if (sqlite3_prepare_v2(impl_->database, sql, -1, &statement, nullptr) != SQLITE_OK) {
+    sqlite3_stmt *pStatement = nullptr;
+    constexpr char chSql[] = "INSERT INTO app_state(namespace,key,value) VALUES(?1,?2,?3)"
+                             " ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value";
+    if (sqlite3_prepare_v2(m_pImpl->m_pDatabase, chSql, -1, &pStatement, nullptr) != SQLITE_OK)
+    {
         return StorageStatus::Error(StorageErrc::backend_error, L"Cannot prepare state update");
     }
-    sqlite3_bind_text(
-        statement, 1, name_space.data(), static_cast<int>(name_space.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(statement, 2, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
-    if (value.empty()) {
-        sqlite3_bind_zeroblob(statement, 3, 0);
-    } else {
-        sqlite3_bind_blob64(statement, 3, value.data(), value.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_text(pStatement, 1, sNameSpace.data(), static_cast<int>(sNameSpace.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(pStatement, 2, sKey.data(), static_cast<int>(sKey.size()), SQLITE_TRANSIENT);
+    if (arValue.empty())
+    {
+        sqlite3_bind_zeroblob(pStatement, 3, 0);
     }
-    const int result = sqlite3_step(statement);
-    sqlite3_finalize(statement);
-    return result == SQLITE_DONE
-               ? StorageStatus::Ok()
-               : StorageStatus::Error(StorageErrc::backend_error, L"Cannot update state");
+    else
+    {
+        sqlite3_bind_blob64(pStatement, 3, arValue.data(), arValue.size(), SQLITE_TRANSIENT);
+    }
+    const int nResult = sqlite3_step(pStatement);
+    sqlite3_finalize(pStatement);
+    return nResult == SQLITE_DONE ? StorageStatus::Ok()
+                                  : StorageStatus::Error(StorageErrc::backend_error, L"Cannot update state");
 #else
-    impl_->entries[{std::move(name_space), std::move(key)}] =
-        std::vector<std::byte>(value.begin(), value.end());
+    impl_->entries[{std::move(name_space), std::move(key)}] = std::vector<std::byte>(value.begin(), value.end());
     impl_->dirty = true;
     return StorageStatus::Ok();
 #endif
 }
 
-StorageResult<std::vector<std::byte>> StateStore::Get(const std::string& name_space,
-                                                      const std::string& key) const {
-    if (auto status = ValidateEntry(name_space, key); !status) {
-        return StorageResult<std::vector<std::byte>>::Failure(std::move(status));
+StorageResult<std::vector<std::byte>> StateStore::Get(const std::string &sNameSpace, const std::string &sKey) const
+{
+    if (auto tStatus = ValidateEntry(sNameSpace, sKey); !tStatus)
+    {
+        return StorageResult<std::vector<std::byte>>::Failure(std::move(tStatus));
     }
-    std::scoped_lock lock(impl_->mutex);
+    std::scoped_lock tLock(m_pImpl->mutex);
 #if defined(SLINK_USE_SQLITE)
-    sqlite3_stmt* statement = nullptr;
-    constexpr char sql[] = "SELECT value FROM app_state WHERE namespace=?1 AND key=?2";
-    if (sqlite3_prepare_v2(impl_->database, sql, -1, &statement, nullptr) != SQLITE_OK) {
+    sqlite3_stmt *pStatement = nullptr;
+    constexpr char chSql[] = "SELECT value FROM app_state WHERE namespace=?1 AND key=?2";
+    if (sqlite3_prepare_v2(m_pImpl->m_pDatabase, chSql, -1, &pStatement, nullptr) != SQLITE_OK)
+    {
         return StorageResult<std::vector<std::byte>>::Failure(
             StorageStatus::Error(StorageErrc::backend_error, L"Cannot prepare state query"));
     }
-    sqlite3_bind_text(
-        statement, 1, name_space.data(), static_cast<int>(name_space.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(statement, 2, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
-    const int result = sqlite3_step(statement);
-    if (result == SQLITE_ROW) {
-        const auto size = sqlite3_column_bytes(statement, 0);
-        const auto* data = static_cast<const std::byte*>(sqlite3_column_blob(statement, 0));
-        std::vector<std::byte> value;
-        if (size > 0) {
-            value.assign(data, data + size);
+    sqlite3_bind_text(pStatement, 1, sNameSpace.data(), static_cast<int>(sNameSpace.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(pStatement, 2, sKey.data(), static_cast<int>(sKey.size()), SQLITE_TRANSIENT);
+    const int nResult = sqlite3_step(pStatement);
+    if (nResult == SQLITE_ROW)
+    {
+        const auto tSize = sqlite3_column_bytes(pStatement, 0);
+        const auto *pData = static_cast<const std::byte *>(sqlite3_column_blob(pStatement, 0));
+        std::vector<std::byte> arValue;
+        if (tSize > 0)
+        {
+            arValue.assign(pData, pData + tSize);
         }
-        sqlite3_finalize(statement);
-        return StorageResult<std::vector<std::byte>>::Success(std::move(value));
+        sqlite3_finalize(pStatement);
+        return StorageResult<std::vector<std::byte>>::Success(std::move(arValue));
     }
-    sqlite3_finalize(statement);
-    return StorageResult<std::vector<std::byte>>::Failure(StorageStatus::Error(
-        result == SQLITE_DONE ? StorageErrc::not_found : StorageErrc::backend_error,
-        result == SQLITE_DONE ? L"State entry does not exist" : L"Cannot query state"));
+    sqlite3_finalize(pStatement);
+    return StorageResult<std::vector<std::byte>>::Failure(
+        StorageStatus::Error(nResult == SQLITE_DONE ? StorageErrc::not_found : StorageErrc::backend_error,
+                             nResult == SQLITE_DONE ? L"State entry does not exist" : L"Cannot query state"));
 #else
     const auto found = impl_->entries.find({name_space, key});
-    if (found == impl_->entries.end()) {
+    if (found == impl_->entries.end())
+    {
         return StorageResult<std::vector<std::byte>>::Failure(
             StorageStatus::Error(StorageErrc::not_found, L"State entry does not exist"));
     }
@@ -459,160 +503,177 @@ StorageResult<std::vector<std::byte>> StateStore::Get(const std::string& name_sp
 #endif
 }
 
-StorageResult<std::vector<StateEntry>> StateStore::List(const std::string& name_space) const {
-    if (name_space.empty() || name_space.size() > kMaxNameBytes) {
-        return StorageResult<std::vector<StateEntry>>::Failure(StorageStatus::Error(
-            StorageErrc::invalid_argument, L"State namespace is empty or too long"));
+StorageResult<std::vector<StateEntry>> StateStore::List(const std::string &sNameSpace) const
+{
+    if (sNameSpace.empty() || sNameSpace.size() > nKMaxNameBytes)
+    {
+        return StorageResult<std::vector<StateEntry>>::Failure(
+            StorageStatus::Error(StorageErrc::invalid_argument, L"State namespace is empty or too long"));
     }
-    std::scoped_lock lock(impl_->mutex);
+    std::scoped_lock tLock(m_pImpl->mutex);
 #if defined(SLINK_USE_SQLITE)
-    sqlite3_stmt* statement = nullptr;
-    constexpr char sql[] = "SELECT key,value FROM app_state WHERE namespace=?1 ORDER BY key";
-    if (sqlite3_prepare_v2(impl_->database, sql, -1, &statement, nullptr) != SQLITE_OK) {
+    sqlite3_stmt *pStatement = nullptr;
+    constexpr char chSql[] = "SELECT key,value FROM app_state WHERE namespace=?1 ORDER BY key";
+    if (sqlite3_prepare_v2(m_pImpl->m_pDatabase, chSql, -1, &pStatement, nullptr) != SQLITE_OK)
+    {
         return StorageResult<std::vector<StateEntry>>::Failure(
             StorageStatus::Error(StorageErrc::backend_error, L"Cannot prepare state list query"));
     }
-    sqlite3_bind_text(
-        statement, 1, name_space.data(), static_cast<int>(name_space.size()), SQLITE_TRANSIENT);
-    std::vector<StateEntry> entries;
-    int result = SQLITE_ROW;
-    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
-        const auto* key_data = reinterpret_cast<const char*>(sqlite3_column_text(statement, 0));
-        const auto key_size = sqlite3_column_bytes(statement, 0);
-        const auto* value_data = static_cast<const std::byte*>(sqlite3_column_blob(statement, 1));
-        const auto value_size = sqlite3_column_bytes(statement, 1);
-        StateEntry entry;
-        entry.key.assign(key_data, key_data + key_size);
-        if (value_size > 0) {
-            entry.value.assign(value_data, value_data + value_size);
+    sqlite3_bind_text(pStatement, 1, sNameSpace.data(), static_cast<int>(sNameSpace.size()), SQLITE_TRANSIENT);
+    std::vector<StateEntry> arEntries;
+    int nResult = SQLITE_ROW;
+    while ((nResult = sqlite3_step(pStatement)) == SQLITE_ROW)
+    {
+        const auto *pKeyData = reinterpret_cast<const char *>(sqlite3_column_text(pStatement, 0));
+        const auto tKeySize = sqlite3_column_bytes(pStatement, 0);
+        const auto *pValueData = static_cast<const std::byte *>(sqlite3_column_blob(pStatement, 1));
+        const auto tValueSize = sqlite3_column_bytes(pStatement, 1);
+        StateEntry tEntry;
+        tEntry.key.assign(pKeyData, pKeyData + tKeySize);
+        if (tValueSize > 0)
+        {
+            tEntry.value.assign(pValueData, pValueData + tValueSize);
         }
-        entries.push_back(std::move(entry));
+        arEntries.push_back(std::move(tEntry));
     }
-    sqlite3_finalize(statement);
-    if (result != SQLITE_DONE) {
+    sqlite3_finalize(pStatement);
+    if (nResult != SQLITE_DONE)
+    {
         return StorageResult<std::vector<StateEntry>>::Failure(
             StorageStatus::Error(StorageErrc::backend_error, L"Cannot enumerate state"));
     }
-    return StorageResult<std::vector<StateEntry>>::Success(std::move(entries));
+    return StorageResult<std::vector<StateEntry>>::Success(std::move(arEntries));
 #else
     std::vector<StateEntry> entries;
     const auto begin = impl_->entries.lower_bound({name_space, {}});
-    for (auto iterator = begin;
-         iterator != impl_->entries.end() && iterator->first.first == name_space;
-         ++iterator) {
+    for (auto iterator = begin; iterator != impl_->entries.end() && iterator->first.first == name_space; ++iterator)
+    {
         entries.push_back({iterator->first.second, iterator->second});
     }
     return StorageResult<std::vector<StateEntry>>::Success(std::move(entries));
 #endif
 }
 
-StorageStatus StateStore::Remove(const std::string& name_space, const std::string& key) {
-    if (auto status = ValidateEntry(name_space, key); !status) {
-        return status;
+StorageStatus StateStore::Remove(const std::string &sNameSpace, const std::string &sKey)
+{
+    if (auto tStatus = ValidateEntry(sNameSpace, sKey); !tStatus)
+    {
+        return tStatus;
     }
-    std::scoped_lock lock(impl_->mutex);
+    std::scoped_lock tLock(m_pImpl->mutex);
 #if defined(SLINK_USE_SQLITE)
-    sqlite3_stmt* statement = nullptr;
-    constexpr char sql[] = "DELETE FROM app_state WHERE namespace=?1 AND key=?2";
-    if (sqlite3_prepare_v2(impl_->database, sql, -1, &statement, nullptr) != SQLITE_OK) {
+    sqlite3_stmt *pStatement = nullptr;
+    constexpr char chSql[] = "DELETE FROM app_state WHERE namespace=?1 AND key=?2";
+    if (sqlite3_prepare_v2(m_pImpl->m_pDatabase, chSql, -1, &pStatement, nullptr) != SQLITE_OK)
+    {
         return StorageStatus::Error(StorageErrc::backend_error, L"Cannot prepare state removal");
     }
-    sqlite3_bind_text(
-        statement, 1, name_space.data(), static_cast<int>(name_space.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(statement, 2, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
-    const int result = sqlite3_step(statement);
-    sqlite3_finalize(statement);
-    return result == SQLITE_DONE
-               ? StorageStatus::Ok()
-               : StorageStatus::Error(StorageErrc::backend_error, L"Cannot remove state");
+    sqlite3_bind_text(pStatement, 1, sNameSpace.data(), static_cast<int>(sNameSpace.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(pStatement, 2, sKey.data(), static_cast<int>(sKey.size()), SQLITE_TRANSIENT);
+    const int nResult = sqlite3_step(pStatement);
+    sqlite3_finalize(pStatement);
+    return nResult == SQLITE_DONE ? StorageStatus::Ok()
+                                  : StorageStatus::Error(StorageErrc::backend_error, L"Cannot remove state");
 #else
     impl_->dirty = impl_->entries.erase({name_space, key}) != 0 || impl_->dirty;
     return StorageStatus::Ok();
 #endif
 }
 
-StorageStatus StateStore::ApplyBatch(std::span<const StateMutation> mutations) {
-    for (const auto& mutation : mutations) {
-        if (mutation.kind != StateMutation::Kind::Set &&
-            mutation.kind != StateMutation::Kind::Remove) {
-            return StorageStatus::Error(StorageErrc::invalid_argument,
-                                        L"Invalid state batch operation");
+StorageStatus StateStore::ApplyBatch(std::span<const StateMutation> arMutations)
+{
+    for (const auto &tMutation : arMutations)
+    {
+        if (tMutation.kind != StateMutation::Kind::Set && tMutation.kind != StateMutation::Kind::Remove)
+        {
+            return StorageStatus::Error(StorageErrc::invalid_argument, L"Invalid state batch operation");
         }
-        const auto status =
-            ValidateEntry(mutation.name_space,
-                          mutation.key,
-                          mutation.kind == StateMutation::Kind::Set ? mutation.value.size() : 0);
-        if (!status) {
-            return status;
+        const auto tStatus = ValidateEntry(tMutation.name_space,
+                                           tMutation.key,
+                                           tMutation.kind == StateMutation::Kind::Set ? tMutation.value.size() : 0);
+        if (!tStatus)
+        {
+            return tStatus;
         }
     }
-    if (mutations.empty()) {
+    if (arMutations.empty())
+    {
         return StorageStatus::Ok();
     }
-    std::scoped_lock lock(impl_->mutex);
+    std::scoped_lock tLock(m_pImpl->mutex);
 #if defined(SLINK_USE_SQLITE)
-    if (sqlite3_exec(impl_->database, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    if (sqlite3_exec(m_pImpl->m_pDatabase, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
+    {
         return StorageStatus::Error(StorageErrc::backend_error, L"Cannot begin state batch");
     }
-    bool succeeded = true;
-    for (const auto& mutation : mutations) {
-        sqlite3_stmt* statement = nullptr;
-        constexpr char set_sql[] = "INSERT INTO app_state(namespace,key,value) VALUES(?1,?2,?3)"
-                                   " ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value";
-        constexpr char remove_sql[] = "DELETE FROM app_state WHERE namespace=?1 AND key=?2";
-        const bool is_set = mutation.kind == StateMutation::Kind::Set;
-        if (sqlite3_prepare_v2(
-                impl_->database, is_set ? set_sql : remove_sql, -1, &statement, nullptr) !=
-            SQLITE_OK) {
-            succeeded = false;
+    bool bSucceeded = true;
+    for (const auto &tMutation : arMutations)
+    {
+        sqlite3_stmt *pStatement = nullptr;
+        constexpr char chSetSql[] = "INSERT INTO app_state(namespace,key,value) VALUES(?1,?2,?3)"
+                                    " ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value";
+        constexpr char chRemoveSql[] = "DELETE FROM app_state WHERE namespace=?1 AND key=?2";
+        const bool bIsSet = tMutation.kind == StateMutation::Kind::Set;
+        if (sqlite3_prepare_v2(m_pImpl->m_pDatabase, bIsSet ? chSetSql : chRemoveSql, -1, &pStatement, nullptr) !=
+            SQLITE_OK)
+        {
+            bSucceeded = false;
             break;
         }
-        sqlite3_bind_text(statement,
+        sqlite3_bind_text(pStatement,
                           1,
-                          mutation.name_space.c_str(),
-                          static_cast<int>(mutation.name_space.size()),
+                          tMutation.name_space.c_str(),
+                          static_cast<int>(tMutation.name_space.size()),
                           SQLITE_TRANSIENT);
-        sqlite3_bind_text(statement,
-                          2,
-                          mutation.key.c_str(),
-                          static_cast<int>(mutation.key.size()),
-                          SQLITE_TRANSIENT);
-        if (is_set) {
-            if (mutation.value.empty()) {
-                sqlite3_bind_zeroblob(statement, 3, 0);
-            } else {
-                sqlite3_bind_blob64(
-                    statement, 3, mutation.value.data(), mutation.value.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_text(
+            pStatement, 2, tMutation.key.c_str(), static_cast<int>(tMutation.key.size()), SQLITE_TRANSIENT);
+        if (bIsSet)
+        {
+            if (tMutation.value.empty())
+            {
+                sqlite3_bind_zeroblob(pStatement, 3, 0);
+            }
+            else
+            {
+                sqlite3_bind_blob64(pStatement, 3, tMutation.value.data(), tMutation.value.size(), SQLITE_TRANSIENT);
             }
         }
-        succeeded = sqlite3_step(statement) == SQLITE_DONE;
-        sqlite3_finalize(statement);
-        if (!succeeded) {
+        bSucceeded = sqlite3_step(pStatement) == SQLITE_DONE;
+        sqlite3_finalize(pStatement);
+        if (!bSucceeded)
+        {
             break;
         }
     }
-    if (!succeeded) {
-        (void)sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr);
+    if (!bSucceeded)
+    {
+        (void)sqlite3_exec(m_pImpl->m_pDatabase, "ROLLBACK", nullptr, nullptr, nullptr);
         return StorageStatus::Error(StorageErrc::backend_error, L"Cannot apply state batch");
     }
-    if (sqlite3_exec(impl_->database, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
-        (void)sqlite3_exec(impl_->database, "ROLLBACK", nullptr, nullptr, nullptr);
+    if (sqlite3_exec(m_pImpl->m_pDatabase, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK)
+    {
+        (void)sqlite3_exec(m_pImpl->m_pDatabase, "ROLLBACK", nullptr, nullptr, nullptr);
         return StorageStatus::Error(StorageErrc::backend_error, L"Cannot commit state batch");
     }
     return StorageStatus::Ok();
 #else
     StateMap next = impl_->entries;
-    for (const auto& mutation : mutations) {
+    for (const auto &mutation : mutations)
+    {
         StateKey key{mutation.name_space, mutation.key};
-        if (mutation.kind == StateMutation::Kind::Set) {
+        if (mutation.kind == StateMutation::Kind::Set)
+        {
             next[std::move(key)] = mutation.value;
-        } else {
+        }
+        else
+        {
             next.erase(key);
         }
     }
     const auto bytes = Serialize(next);
     auto status = WriteFileAtomically(impl_->path, bytes);
-    if (status) {
+    if (status)
+    {
         impl_->entries.swap(next);
         impl_->dirty = false;
     }
@@ -620,28 +681,31 @@ StorageStatus StateStore::ApplyBatch(std::span<const StateMutation> mutations) {
 #endif
 }
 
-StorageStatus StateStore::Flush() {
-    std::scoped_lock lock(impl_->mutex);
+StorageStatus StateStore::Flush()
+{
+    std::scoped_lock tLock(m_pImpl->mutex);
 #if defined(SLINK_USE_SQLITE)
-    const int result = sqlite3_wal_checkpoint_v2(
-        impl_->database, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
-    return result == SQLITE_OK
-               ? StorageStatus::Ok()
-               : StorageStatus::Error(StorageErrc::backend_error, L"Cannot checkpoint state");
+    const int nResult =
+        sqlite3_wal_checkpoint_v2(m_pImpl->m_pDatabase, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+    return nResult == SQLITE_OK ? StorageStatus::Ok()
+                                : StorageStatus::Error(StorageErrc::backend_error, L"Cannot checkpoint state");
 #else
-    if (!impl_->dirty) {
+    if (!impl_->dirty)
+    {
         return StorageStatus::Ok();
     }
     auto bytes = Serialize(impl_->entries);
     auto status = WriteFileAtomically(impl_->path, bytes);
-    if (status) {
+    if (status)
+    {
         impl_->dirty = false;
     }
     return status;
 #endif
 }
 
-bool StateStore::uses_sqlite() const noexcept {
+bool StateStore::uses_sqlite() const noexcept
+{
 #if defined(SLINK_USE_SQLITE)
     return true;
 #else

@@ -1,157 +1,177 @@
 #include "terminal/terminal_session_codec.hpp"
 
+#include <windows.h>
 #include <algorithm>
 #include <limits>
-#include <windows.h>
 
-namespace SLink::terminal {
-namespace {
+namespace SLink::terminal
+{
+namespace
+{
 
-constexpr UINT kGb18030CodePage = 54936;
+constexpr UINT nKGb18030CodePage = 54936;
 
-bool IsGbLead(const unsigned char value) noexcept {
-    return value >= 0x81 && value <= 0xFE;
+bool IsGbLead(const unsigned char nValue) noexcept
+{
+    return nValue >= 0x81 && nValue <= 0xFE;
 }
 
-bool IsGbTwoByteTrail(const unsigned char value) noexcept {
-    return value >= 0x40 && value <= 0xFE && value != 0x7F;
+bool IsGbTwoByteTrail(const unsigned char nValue) noexcept
+{
+    return nValue >= 0x40 && nValue <= 0xFE && nValue != 0x7F;
 }
 
-bool IsDigitByte(const unsigned char value) noexcept {
-    return value >= 0x30 && value <= 0x39;
+bool IsDigitByte(const unsigned char nValue) noexcept
+{
+    return nValue >= 0x30 && nValue <= 0x39;
 }
 
 // 返回可安全交给 CP54936 的完整前缀长度。只在数据尾部可能构成合法双/四字节字符
 // 时保留残余，非法的中间字节仍交给 Windows NLS 生成替换字符，避免解码器停滞。
-std::size_t CompletePrefixLength(const std::string_view bytes) noexcept {
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const auto first = static_cast<unsigned char>(bytes[offset]);
-        if (!IsGbLead(first)) {
-            ++offset;
+std::size_t CompletePrefixLength(const std::string_view sBytes) noexcept
+{
+    std::size_t nOffset = 0;
+    while (nOffset < sBytes.size())
+    {
+        const auto first = static_cast<unsigned char>(sBytes[nOffset]);
+        if (!IsGbLead(first))
+        {
+            ++nOffset;
             continue;
         }
-        if (offset + 1 >= bytes.size()) {
+        if (nOffset + 1 >= sBytes.size())
+        {
             break;
         }
-        const auto second = static_cast<unsigned char>(bytes[offset + 1]);
-        if (IsDigitByte(second)) {
-            if (offset + 3 >= bytes.size()) {
+        const auto second = static_cast<unsigned char>(sBytes[nOffset + 1]);
+        if (IsDigitByte(second))
+        {
+            if (nOffset + 3 >= sBytes.size())
+            {
                 break;
             }
-            const auto third = static_cast<unsigned char>(bytes[offset + 2]);
-            const auto fourth = static_cast<unsigned char>(bytes[offset + 3]);
-            offset += IsGbLead(third) && IsDigitByte(fourth) ? 4 : 1;
+            const auto tThird = static_cast<unsigned char>(sBytes[nOffset + 2]);
+            const auto tFourth = static_cast<unsigned char>(sBytes[nOffset + 3]);
+            nOffset += IsGbLead(tThird) && IsDigitByte(tFourth) ? 4 : 1;
             continue;
         }
-        offset += IsGbTwoByteTrail(second) ? 2 : 1;
+        nOffset += IsGbTwoByteTrail(second) ? 2 : 1;
     }
-    return offset;
+    return nOffset;
 }
 
-std::wstring MultiByteToWide(const UINT code_page, const std::string_view bytes) {
-    if (bytes.empty() || bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+std::wstring MultiByteToWide(const UINT nCodePage, const std::string_view sBytes)
+{
+    if (sBytes.empty() || sBytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    {
         return {};
     }
-    const int count = MultiByteToWideChar(
-        code_page, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
-    if (count <= 0) {
+    const int nCount = MultiByteToWideChar(nCodePage, 0, sBytes.data(), static_cast<int>(sBytes.size()), nullptr, 0);
+    if (nCount <= 0)
+    {
         return {};
     }
-    std::wstring result(static_cast<std::size_t>(count), L'\0');
-    if (MultiByteToWideChar(code_page,
-                            0,
-                            bytes.data(),
-                            static_cast<int>(bytes.size()),
-                            result.data(),
-                            count) != count) {
+    std::wstring sResult(static_cast<std::size_t>(nCount), L'\0');
+    if (MultiByteToWideChar(nCodePage, 0, sBytes.data(), static_cast<int>(sBytes.size()), sResult.data(), nCount) !=
+        nCount)
+    {
         return {};
     }
-    return result;
+    return sResult;
 }
 
-std::string WideToMultiByte(const UINT code_page, const std::wstring_view text) {
-    if (text.empty() || text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+std::string WideToMultiByte(const UINT nCodePage, const std::wstring_view sText)
+{
+    if (sText.empty() || sText.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    {
         return {};
     }
-    const int count = WideCharToMultiByte(code_page,
-                                          WC_ERR_INVALID_CHARS,
-                                          text.data(),
-                                          static_cast<int>(text.size()),
-                                          nullptr,
-                                          0,
-                                          nullptr,
-                                          nullptr);
-    if (count <= 0) {
+    const int nCount = WideCharToMultiByte(
+        nCodePage, WC_ERR_INVALID_CHARS, sText.data(), static_cast<int>(sText.size()), nullptr, 0, nullptr, nullptr);
+    if (nCount <= 0)
+    {
         return {};
     }
-    std::string result(static_cast<std::size_t>(count), '\0');
-    if (WideCharToMultiByte(code_page,
+    std::string sResult(static_cast<std::size_t>(nCount), '\0');
+    if (WideCharToMultiByte(nCodePage,
                             WC_ERR_INVALID_CHARS,
-                            text.data(),
-                            static_cast<int>(text.size()),
-                            result.data(),
-                            count,
+                            sText.data(),
+                            static_cast<int>(sText.size()),
+                            sResult.data(),
+                            nCount,
                             nullptr,
-                            nullptr) != count) {
+                            nullptr) != nCount)
+    {
         return {};
     }
-    return result;
+    return sResult;
 }
 
 } // namespace
 
-void TerminalSessionCodec::SetEncoding(const TerminalEncoding encoding) noexcept {
-    if (encoding_ == encoding) {
+void TerminalSessionCodec::SetEncoding(const TerminalEncoding tEncoding) noexcept
+{
+    if (m_tEncoding == tEncoding)
+    {
         return;
     }
-    pending_gb18030_.clear();
-    encoding_ = encoding;
+    m_sPendingGb18030.clear();
+    m_tEncoding = tEncoding;
 }
 
-TerminalEncoding TerminalSessionCodec::encoding() const noexcept {
-    return encoding_;
+TerminalEncoding TerminalSessionCodec::encoding() const noexcept
+{
+    return m_tEncoding;
 }
 
-std::string TerminalSessionCodec::DecodeTransport(const std::string_view bytes) {
-    if (encoding_ == TerminalEncoding::Utf8) {
-        return std::string(bytes);
+std::string TerminalSessionCodec::DecodeTransport(const std::string_view sBytes)
+{
+    if (m_tEncoding == TerminalEncoding::Utf8)
+    {
+        return std::string(sBytes);
     }
 
-    std::string input;
-    input.reserve(pending_gb18030_.size() + bytes.size());
-    input.append(pending_gb18030_);
-    input.append(bytes);
-    pending_gb18030_.clear();
+    std::string sInput;
+    sInput.reserve(m_sPendingGb18030.size() + sBytes.size());
+    sInput.append(m_sPendingGb18030);
+    sInput.append(sBytes);
+    m_sPendingGb18030.clear();
 
-    const std::size_t complete = CompletePrefixLength(input);
-    if (complete < input.size()) {
-        pending_gb18030_.assign(input.data() + complete, input.size() - complete);
+    const std::size_t nComplete = CompletePrefixLength(sInput);
+    if (nComplete < sInput.size())
+    {
+        m_sPendingGb18030.assign(sInput.data() + nComplete, sInput.size() - nComplete);
     }
-    if (complete == 0) {
+    if (nComplete == 0)
+    {
         return {};
     }
-    const std::wstring wide = MultiByteToWide(kGb18030CodePage, {input.data(), complete});
-    if (wide.empty()) {
+    const std::wstring sWide = MultiByteToWide(nKGb18030CodePage, {sInput.data(), nComplete});
+    if (sWide.empty())
+    {
         return "\xEF\xBF\xBD";
     }
-    return WideToMultiByte(CP_UTF8, wide);
+    return WideToMultiByte(CP_UTF8, sWide);
 }
 
-Result<std::string> TerminalSessionCodec::EncodeText(const std::wstring_view text) const {
-    if (text.empty()) {
+Result<std::string> TerminalSessionCodec::EncodeText(const std::wstring_view sText) const
+{
+    if (sText.empty())
+    {
         return std::string{};
     }
-    const UINT code_page = encoding_ == TerminalEncoding::Utf8 ? CP_UTF8 : kGb18030CodePage;
-    std::string encoded = WideToMultiByte(code_page, text);
-    if (encoded.empty()) {
+    const UINT nCodePage = m_tEncoding == TerminalEncoding::Utf8 ? CP_UTF8 : nKGb18030CodePage;
+    std::string sEncoded = WideToMultiByte(nCodePage, sText);
+    if (sEncoded.empty())
+    {
         return Status{ErrorCode::invalid_argument, L"当前字符无法使用所选终端字符集编码。"};
     }
-    return encoded;
+    return sEncoded;
 }
 
-void TerminalSessionCodec::Reset() noexcept {
-    pending_gb18030_.clear();
+void TerminalSessionCodec::Reset() noexcept
+{
+    m_sPendingGb18030.clear();
 }
 
 } // namespace SLink::terminal

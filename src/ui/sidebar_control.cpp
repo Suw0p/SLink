@@ -10,408 +10,478 @@
 #include <vector>
 #include <windowsx.h>
 
-namespace SLink::ui::sidebar {
-namespace {
+namespace SLink::ui::sidebar
+{
+namespace
+{
 
-constexpr UINT kGetScrollOffsetMessage = WM_APP + 0x153;
-constexpr UINT kSetScrollOffsetMessage = WM_APP + 0x154;
+constexpr UINT nKGetScrollOffsetMessage = WM_APP + 0x153;
+constexpr UINT nKSetScrollOffsetMessage = WM_APP + 0x154;
 
-struct Item {
+struct TItem
+{
     std::wstring text;
-    LPARAM data{};
-    int image{-1};
+    LPARAM m_nData{};
+    int m_nImage{-1};
 };
 
-struct State {
-    HWND window{};
-    HWND parent{};
-    int control_id{};
-    HFONT font{};
-    HIMAGELIST images{};
-    std::vector<Item> items;
-    int selected{-1};
-    int hover{-1};
-    int scroll_y{};
-    int item_height{40};
+struct TState
+{
+    HWND m_hWindow{};
+    HWND m_hParent{};
+    int m_nControlId{};
+    HFONT m_hFont{};
+    HIMAGELIST m_tImages{};
+    std::vector<TItem> m_arItems;
+    int m_nSelected{-1};
+    int m_nHover{-1};
+    int m_nScrollY{};
+    int m_nItemHeight{40};
 };
 
-struct PaintResources {
-    COLORREF panel_color{CLR_INVALID};
-    COLORREF panel_alt_color{CLR_INVALID};
-    COLORREF selected_color{CLR_INVALID};
-    COLORREF hover_color{CLR_INVALID};
-    COLORREF border_color{CLR_INVALID};
-    HBRUSH panel{};
-    HBRUSH panel_alt{};
-    HBRUSH selected{};
-    HBRUSH hover{};
-    HPEN border{};
+struct TPaintResources
+{
+    COLORREF m_tPanelColor{CLR_INVALID};
+    COLORREF m_tPanelAltColor{CLR_INVALID};
+    COLORREF m_tSelectedColor{CLR_INVALID};
+    COLORREF m_tHoverColor{CLR_INVALID};
+    COLORREF m_tBorderColor{CLR_INVALID};
+    HBRUSH m_hPanel{};
+    HBRUSH m_hPanelAlt{};
+    HBRUSH m_hSelected{};
+    HBRUSH m_hHover{};
+    HPEN m_hBorder{};
 
-    ~PaintResources() {
+    ~TPaintResources()
+    {
         Reset();
     }
 
-    void Reset() noexcept {
-        if (panel)
-            DeleteObject(panel);
-        if (panel_alt)
-            DeleteObject(panel_alt);
-        if (selected)
-            DeleteObject(selected);
-        if (hover)
-            DeleteObject(hover);
-        if (border)
-            DeleteObject(border);
-        panel = panel_alt = selected = hover = nullptr;
-        border = nullptr;
+    void Reset() noexcept
+    {
+        if (m_hPanel)
+        {
+            DeleteObject(m_hPanel);
+        }
+        if (m_hPanelAlt)
+        {
+            DeleteObject(m_hPanelAlt);
+        }
+        if (m_hSelected)
+        {
+            DeleteObject(m_hSelected);
+        }
+        if (m_hHover)
+        {
+            DeleteObject(m_hHover);
+        }
+        if (m_hBorder)
+        {
+            DeleteObject(m_hBorder);
+        }
+        m_hPanel = m_hPanelAlt = m_hSelected = m_hHover = nullptr;
+        m_hBorder = nullptr;
     }
 
-    void Ensure() {
-        if (panel && panel_color == theme::kPanelColor &&
-            panel_alt_color == theme::kPanelAltColor &&
-            selected_color == theme::kSelectedRowColor && hover_color == theme::kPanelHoverColor &&
-            border_color == theme::kBorderColor) {
+    void Ensure()
+    {
+        if (m_hPanel && m_tPanelColor == theme::kPanelColor && m_tPanelAltColor == theme::kPanelAltColor &&
+            m_tSelectedColor == theme::kSelectedRowColor && m_tHoverColor == theme::kPanelHoverColor &&
+            m_tBorderColor == theme::kBorderColor)
+        {
             return;
         }
         Reset();
-        panel_color = theme::kPanelColor;
-        panel_alt_color = theme::kPanelAltColor;
-        selected_color = theme::kSelectedRowColor;
-        hover_color = theme::kPanelHoverColor;
-        border_color = theme::kBorderColor;
-        panel = CreateSolidBrush(panel_color);
-        panel_alt = CreateSolidBrush(panel_alt_color);
-        selected = CreateSolidBrush(selected_color);
-        hover = CreateSolidBrush(hover_color);
-        border = CreatePen(PS_SOLID, 1, border_color);
+        m_tPanelColor = theme::kPanelColor;
+        m_tPanelAltColor = theme::kPanelAltColor;
+        m_tSelectedColor = theme::kSelectedRowColor;
+        m_tHoverColor = theme::kPanelHoverColor;
+        m_tBorderColor = theme::kBorderColor;
+        m_hPanel = CreateSolidBrush(m_tPanelColor);
+        m_hPanelAlt = CreateSolidBrush(m_tPanelAltColor);
+        m_hSelected = CreateSolidBrush(m_tSelectedColor);
+        m_hHover = CreateSolidBrush(m_tHoverColor);
+        m_hBorder = CreatePen(PS_SOLID, 1, m_tBorderColor);
     }
 
-    HBRUSH RowBrush(bool is_selected, bool is_hovered) const noexcept {
-        return is_selected ? selected : is_hovered ? hover : panel;
+    HBRUSH RowBrush(bool bIsSelected, bool bIsHovered) const noexcept
+    {
+        return bIsSelected ? m_hSelected : bIsHovered ? m_hHover : m_hPanel;
     }
 };
 
-PaintResources& SharedPaintResources() {
-    static PaintResources resources;
-    resources.Ensure();
-    return resources;
+TPaintResources &SharedPaintResources()
+{
+    static TPaintResources tResources;
+    tResources.Ensure();
+    return tResources;
 }
 
-State* GetState(HWND window) {
-    return reinterpret_cast<State*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+TState *GetState(HWND hWindow)
+{
+    return reinterpret_cast<TState *>(GetWindowLongPtrW(hWindow, GWLP_USERDATA));
 }
 
-int Scale(HWND window, int value) {
-    return detail::ScaleForDpi(value, detail::WindowDpi(window));
+int Scale(HWND hWindow, int nValue)
+{
+    return detail::ScaleForDpi(nValue, detail::WindowDpi(hWindow));
 }
 
-HTREEITEM ItemHandle(int index) {
-    return index < 0 ? nullptr : reinterpret_cast<HTREEITEM>(static_cast<INT_PTR>(index + 1));
+HTREEITEM ItemHandle(int nIndex)
+{
+    return nIndex < 0 ? nullptr : reinterpret_cast<HTREEITEM>(static_cast<INT_PTR>(nIndex + 1));
 }
 
-int ItemIndex(HTREEITEM item) {
-    if (!item || item == TVI_ROOT || item == TVI_FIRST || item == TVI_LAST || item == TVI_SORT) {
+int ItemIndex(HTREEITEM item)
+{
+    if (!item || item == TVI_ROOT || item == TVI_FIRST || item == TVI_LAST || item == TVI_SORT)
+    {
         return -1;
     }
     return static_cast<int>(reinterpret_cast<INT_PTR>(item)) - 1;
 }
 
-int ContentHeight(const State& state) {
-    return static_cast<int>(state.items.size()) * state.item_height;
+int ContentHeight(const TState &tState)
+{
+    return static_cast<int>(tState.m_arItems.size()) * tState.m_nItemHeight;
 }
 
-int MaximumScroll(const State& state) {
-    RECT client{};
-    GetClientRect(state.window, &client);
-    return std::max(0, ContentHeight(state) - static_cast<int>(client.bottom - client.top));
+int MaximumScroll(const TState &tState)
+{
+    RECT tClient{};
+    GetClientRect(tState.m_hWindow, &tClient);
+    return std::max(0, ContentHeight(tState) - static_cast<int>(tClient.bottom - tClient.top));
 }
 
-void ClampScroll(State& state) {
-    state.scroll_y = std::clamp(state.scroll_y, 0, MaximumScroll(state));
+void ClampScroll(TState &tState)
+{
+    tState.m_nScrollY = std::clamp(tState.m_nScrollY, 0, MaximumScroll(tState));
 }
 
-RECT ItemRect(const State& state, int index) {
-    const int gap = Scale(state.window, 4);
-    const int top = index * state.item_height - state.scroll_y + gap / 2;
-    RECT client{};
-    GetClientRect(state.window, &client);
-    const int scrollbar = MaximumScroll(state) > 0 ? Scale(state.window, 8) : 0;
-    return {client.left + Scale(state.window, 2),
-            top,
-            std::max(client.left + Scale(state.window, 3),
-                     client.right - Scale(state.window, 2) - scrollbar),
-            top + state.item_height - gap};
+RECT ItemRect(const TState &tState, int nIndex)
+{
+    const int nGap = Scale(tState.m_hWindow, 4);
+    const int nTop = nIndex * tState.m_nItemHeight - tState.m_nScrollY + nGap / 2;
+    RECT tClient{};
+    GetClientRect(tState.m_hWindow, &tClient);
+    const int nScrollbar = MaximumScroll(tState) > 0 ? Scale(tState.m_hWindow, 8) : 0;
+    return {
+        tClient.left + Scale(tState.m_hWindow, 2),
+        nTop,
+        std::max(tClient.left + Scale(tState.m_hWindow, 3), tClient.right - Scale(tState.m_hWindow, 2) - nScrollbar),
+        nTop + tState.m_nItemHeight - nGap};
 }
 
-int HitItem(const State& state, POINT point) {
-    if (point.y < 0) {
+int HitItem(const TState &tState, POINT tPoint)
+{
+    if (tPoint.y < 0)
+    {
         return -1;
     }
-    const int index = (point.y + state.scroll_y) / state.item_height;
-    if (index < 0 || index >= static_cast<int>(state.items.size())) {
+    const int nIndex = (tPoint.y + tState.m_nScrollY) / tState.m_nItemHeight;
+    if (nIndex < 0 || nIndex >= static_cast<int>(tState.m_arItems.size()))
+    {
         return -1;
     }
-    const RECT rect = ItemRect(state, index);
-    return PtInRect(&rect, point) ? index : -1;
+    const RECT tRect = ItemRect(tState, nIndex);
+    return PtInRect(&tRect, tPoint) ? nIndex : -1;
 }
 
-void NotifySimple(const State& state, UINT code) {
-    NMHDR notification{};
-    notification.hwndFrom = state.window;
-    notification.idFrom = static_cast<UINT_PTR>(state.control_id);
-    notification.code = code;
-    SendMessageW(
-        state.parent, WM_NOTIFY, notification.idFrom, reinterpret_cast<LPARAM>(&notification));
+void NotifySimple(const TState &tState, UINT nCode)
+{
+    NMHDR tNotification{};
+    tNotification.hwndFrom = tState.m_hWindow;
+    tNotification.idFrom = static_cast<UINT_PTR>(tState.m_nControlId);
+    tNotification.code = nCode;
+    SendMessageW(tState.m_hParent, WM_NOTIFY, tNotification.idFrom, reinterpret_cast<LPARAM>(&tNotification));
 }
 
-void NotifySelectionChanged(const State& state, int old_index, int new_index) {
-    NMTREEVIEWW notification{};
-    notification.hdr.hwndFrom = state.window;
-    notification.hdr.idFrom = static_cast<UINT_PTR>(state.control_id);
-    notification.hdr.code = TVN_SELCHANGEDW;
-    notification.itemOld.hItem = ItemHandle(old_index);
-    notification.itemNew.hItem = ItemHandle(new_index);
-    if (old_index >= 0 && old_index < static_cast<int>(state.items.size())) {
-        notification.itemOld.lParam = state.items[old_index].data;
+void NotifySelectionChanged(const TState &tState, int nOldIndex, int nNewIndex)
+{
+    NMTREEVIEWW tNotification{};
+    tNotification.hdr.hwndFrom = tState.m_hWindow;
+    tNotification.hdr.idFrom = static_cast<UINT_PTR>(tState.m_nControlId);
+    tNotification.hdr.code = TVN_SELCHANGEDW;
+    tNotification.itemOld.hItem = ItemHandle(nOldIndex);
+    tNotification.itemNew.hItem = ItemHandle(nNewIndex);
+    if (nOldIndex >= 0 && nOldIndex < static_cast<int>(tState.m_arItems.size()))
+    {
+        tNotification.itemOld.lParam = tState.m_arItems[nOldIndex].m_nData;
     }
-    if (new_index >= 0 && new_index < static_cast<int>(state.items.size())) {
-        notification.itemNew.lParam = state.items[new_index].data;
+    if (nNewIndex >= 0 && nNewIndex < static_cast<int>(tState.m_arItems.size()))
+    {
+        tNotification.itemNew.lParam = tState.m_arItems[nNewIndex].m_nData;
     }
-    SendMessageW(
-        state.parent, WM_NOTIFY, notification.hdr.idFrom, reinterpret_cast<LPARAM>(&notification));
+    SendMessageW(tState.m_hParent, WM_NOTIFY, tNotification.hdr.idFrom, reinterpret_cast<LPARAM>(&tNotification));
 }
 
-void Select(State& state, int index, bool notify = true) {
-    if (index < 0 || index >= static_cast<int>(state.items.size())) {
-        index = -1;
+void Select(TState &tState, int nIndex, bool bNotify = true)
+{
+    if (nIndex < 0 || nIndex >= static_cast<int>(tState.m_arItems.size()))
+    {
+        nIndex = -1;
     }
-    if (state.selected == index) {
+    if (tState.m_nSelected == nIndex)
+    {
         return;
     }
-    const int old = state.selected;
-    state.selected = index;
-    InvalidateRect(state.window, nullptr, FALSE);
-    if (notify) {
-        NotifySelectionChanged(state, old, index);
+    const int nOld = tState.m_nSelected;
+    tState.m_nSelected = nIndex;
+    InvalidateRect(tState.m_hWindow, nullptr, FALSE);
+    if (bNotify)
+    {
+        NotifySelectionChanged(tState, nOld, nIndex);
     }
 }
 
-void EnsureVisible(State& state, int index) {
-    if (index < 0 || index >= static_cast<int>(state.items.size())) {
+void EnsureVisible(TState &tState, int nIndex)
+{
+    if (nIndex < 0 || nIndex >= static_cast<int>(tState.m_arItems.size()))
+    {
         return;
     }
-    RECT client{};
-    GetClientRect(state.window, &client);
-    const int top = index * state.item_height;
-    const int bottom = top + state.item_height;
-    if (top < state.scroll_y) {
-        state.scroll_y = top;
-    } else if (bottom > state.scroll_y + client.bottom) {
-        state.scroll_y = bottom - client.bottom;
+    RECT tClient{};
+    GetClientRect(tState.m_hWindow, &tClient);
+    const int nTop = nIndex * tState.m_nItemHeight;
+    const int nBottom = nTop + tState.m_nItemHeight;
+    if (nTop < tState.m_nScrollY)
+    {
+        tState.m_nScrollY = nTop;
     }
-    ClampScroll(state);
+    else if (nBottom > tState.m_nScrollY + tClient.bottom)
+    {
+        tState.m_nScrollY = nBottom - tClient.bottom;
+    }
+    ClampScroll(tState);
 }
 
-void Draw(State& state, HDC target, const RECT& client) {
-    PaintResources& resources = SharedPaintResources();
-    HDC dc = target;
-    HPAINTBUFFER paint_buffer =
-        BeginBufferedPaint(target, &client, BPBF_COMPATIBLEBITMAP, nullptr, &dc);
-    if (!paint_buffer) {
-        dc = target;
+void Draw(TState &tState, HDC hTarget, const RECT &tClient)
+{
+    TPaintResources &tResources = SharedPaintResources();
+    HDC hDc = hTarget;
+    HPAINTBUFFER hPaintBuffer = BeginBufferedPaint(hTarget, &tClient, BPBF_COMPATIBLEBITMAP, nullptr, &hDc);
+    if (!hPaintBuffer)
+    {
+        hDc = hTarget;
     }
 
-    FillRect(dc, &client, resources.panel);
-    const HGDIOBJ old_font = state.font ? SelectObject(dc, state.font) : nullptr;
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, theme::kTextColor);
+    FillRect(hDc, &tClient, tResources.m_hPanel);
+    const HGDIOBJ hOldFont = tState.m_hFont ? SelectObject(hDc, tState.m_hFont) : nullptr;
+    SetBkMode(hDc, TRANSPARENT);
+    SetTextColor(hDc, theme::kTextColor);
 
-    const int first = std::max(0, state.scroll_y / state.item_height);
-    const int visible =
-        std::max(1, static_cast<int>(client.bottom - client.top) / state.item_height + 2);
-    const int last = std::min(static_cast<int>(state.items.size()), first + visible);
-    for (int index = first; index < last; ++index) {
-        const RECT row = ItemRect(state, index);
-        const bool selected = index == state.selected;
-        const bool hovered = index == state.hover;
-        if (selected || hovered) {
-            const HGDIOBJ old_brush = SelectObject(dc, resources.RowBrush(selected, hovered));
-            const HGDIOBJ old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-            const int radius = Scale(state.window, 8);
-            RoundRect(dc, row.left, row.top, row.right, row.bottom, radius, radius);
-            SelectObject(dc, old_pen);
-            SelectObject(dc, old_brush);
+    const int nFirst = std::max(0, tState.m_nScrollY / tState.m_nItemHeight);
+    const int nVisible = std::max(1, static_cast<int>(tClient.bottom - tClient.top) / tState.m_nItemHeight + 2);
+    const int nLast = std::min(static_cast<int>(tState.m_arItems.size()), nFirst + nVisible);
+    for (int nIndex = nFirst; nIndex < nLast; ++nIndex)
+    {
+        const RECT tRow = ItemRect(tState, nIndex);
+        const bool bSelected = nIndex == tState.m_nSelected;
+        const bool bHovered = nIndex == tState.m_nHover;
+        if (bSelected || bHovered)
+        {
+            const HGDIOBJ hOldBrush = SelectObject(hDc, tResources.RowBrush(bSelected, bHovered));
+            const HGDIOBJ hOldPen = SelectObject(hDc, GetStockObject(NULL_PEN));
+            const int nRadius = Scale(tState.m_hWindow, 8);
+            RoundRect(hDc, tRow.left, tRow.top, tRow.right, tRow.bottom, nRadius, nRadius);
+            SelectObject(hDc, hOldPen);
+            SelectObject(hDc, hOldBrush);
         }
 
-        RECT text = row;
-        text.left += Scale(state.window, 12);
-        text.right -= Scale(state.window, 9);
-        if (state.images && state.items[index].image >= 0) {
-            int icon_width = Scale(state.window, 16);
-            int icon_height = icon_width;
-            ImageList_GetIconSize(state.images, &icon_width, &icon_height);
-            const int icon_y =
-                row.top + std::max(0, static_cast<int>(row.bottom - row.top) - icon_height) / 2;
+        RECT tText = tRow;
+        tText.left += Scale(tState.m_hWindow, 12);
+        tText.right -= Scale(tState.m_hWindow, 9);
+        if (tState.m_tImages && tState.m_arItems[nIndex].m_nImage >= 0)
+        {
+            int nIconWidth = Scale(tState.m_hWindow, 16);
+            int nIconHeight = nIconWidth;
+            ImageList_GetIconSize(tState.m_tImages, &nIconWidth, &nIconHeight);
+            const int nIconY = tRow.top + std::max(0, static_cast<int>(tRow.bottom - tRow.top) - nIconHeight) / 2;
             ImageList_Draw(
-                state.images, state.items[index].image, dc, text.left, icon_y, ILD_TRANSPARENT);
-            text.left += icon_width + Scale(state.window, 6);
+                tState.m_tImages, tState.m_arItems[nIndex].m_nImage, hDc, tText.left, nIconY, ILD_TRANSPARENT);
+            tText.left += nIconWidth + Scale(tState.m_hWindow, 6);
         }
-        DrawTextW(dc,
-                  state.items[index].text.c_str(),
+        DrawTextW(hDc,
+                  tState.m_arItems[nIndex].text.c_str(),
                   -1,
-                  &text,
+                  &tText,
                   DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    const int maximum = MaximumScroll(state);
-    if (maximum > 0) {
-        const int width = Scale(state.window, 8);
-        RECT track{client.right - width, client.top, client.right, client.bottom};
-        const int track_height = std::max(1, static_cast<int>(track.bottom - track.top));
-        const int content_height = std::max(1, ContentHeight(state));
-        const int thumb_height = std::clamp(MulDiv(track_height, track_height, content_height),
-                                            Scale(state.window, 18),
-                                            track_height);
-        const int travel = std::max(0, track_height - thumb_height);
-        const int offset = maximum > 0 ? MulDiv(state.scroll_y, travel, maximum) : 0;
-        RECT thumb{track.left + 1,
-                   track.top + offset + 1,
-                   track.right - 1,
-                   track.top + offset + thumb_height - 1};
-        FillRect(dc, &track, resources.panel_alt);
-        const HGDIOBJ old_brush = SelectObject(dc, resources.hover);
-        const HGDIOBJ old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        const int radius = Scale(state.window, 5);
-        RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom, radius, radius);
-        SelectObject(dc, old_pen);
-        SelectObject(dc, old_brush);
+    const int nMaximum = MaximumScroll(tState);
+    if (nMaximum > 0)
+    {
+        const int nWidth = Scale(tState.m_hWindow, 8);
+        RECT tTrack{tClient.right - nWidth, tClient.top, tClient.right, tClient.bottom};
+        const int nTrackHeight = std::max(1, static_cast<int>(tTrack.bottom - tTrack.top));
+        const int nContentHeight = std::max(1, ContentHeight(tState));
+        const int nThumbHeight =
+            std::clamp(MulDiv(nTrackHeight, nTrackHeight, nContentHeight), Scale(tState.m_hWindow, 18), nTrackHeight);
+        const int nTravel = std::max(0, nTrackHeight - nThumbHeight);
+        const int nOffset = nMaximum > 0 ? MulDiv(tState.m_nScrollY, nTravel, nMaximum) : 0;
+        RECT tThumb{
+            tTrack.left + 1, tTrack.top + nOffset + 1, tTrack.right - 1, tTrack.top + nOffset + nThumbHeight - 1};
+        FillRect(hDc, &tTrack, tResources.m_hPanelAlt);
+        const HGDIOBJ hOldBrush = SelectObject(hDc, tResources.m_hHover);
+        const HGDIOBJ hOldPen = SelectObject(hDc, GetStockObject(NULL_PEN));
+        const int nRadius = Scale(tState.m_hWindow, 5);
+        RoundRect(hDc, tThumb.left, tThumb.top, tThumb.right, tThumb.bottom, nRadius, nRadius);
+        SelectObject(hDc, hOldPen);
+        SelectObject(hDc, hOldBrush);
     }
 
-    const HGDIOBJ old_pen = SelectObject(dc, resources.border);
-    MoveToEx(dc, client.right - 1, client.top, nullptr);
-    LineTo(dc, client.right - 1, client.bottom);
-    SelectObject(dc, old_pen);
-    if (old_font) {
-        SelectObject(dc, old_font);
+    const HGDIOBJ hOldPen = SelectObject(hDc, tResources.m_hBorder);
+    MoveToEx(hDc, tClient.right - 1, tClient.top, nullptr);
+    LineTo(hDc, tClient.right - 1, tClient.bottom);
+    SelectObject(hDc, hOldPen);
+    if (hOldFont)
+    {
+        SelectObject(hDc, hOldFont);
     }
-    if (paint_buffer) {
-        EndBufferedPaint(paint_buffer, TRUE);
+    if (hPaintBuffer)
+    {
+        EndBufferedPaint(hPaintBuffer, TRUE);
     }
 }
 
-LRESULT WindowMessage(State& state, UINT message, WPARAM wparam, LPARAM lparam) {
-    switch (message) {
+LRESULT WindowMessage(TState &tState, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+{
+    switch (nMessage)
+    {
     case TVM_DELETEITEM:
-        if (reinterpret_cast<HTREEITEM>(lparam) == TVI_ROOT) {
-            state.items.clear();
-            state.selected = -1;
-            state.hover = -1;
-            state.scroll_y = 0;
-            InvalidateRect(state.window, nullptr, FALSE);
+        if (reinterpret_cast<HTREEITEM>(nLparam) == TVI_ROOT)
+        {
+            tState.m_arItems.clear();
+            tState.m_nSelected = -1;
+            tState.m_nHover = -1;
+            tState.m_nScrollY = 0;
+            InvalidateRect(tState.m_hWindow, nullptr, FALSE);
             return TRUE;
         }
         return FALSE;
-    case TVM_INSERTITEMW: {
-        const auto* insert = reinterpret_cast<const TVINSERTSTRUCTW*>(lparam);
-        if (!insert)
+    case TVM_INSERTITEMW:
+    {
+        const auto *pInsert = reinterpret_cast<const TVINSERTSTRUCTW *>(nLparam);
+        if (!pInsert)
+        {
             return 0;
-        Item item;
-        if ((insert->item.mask & TVIF_TEXT) != 0 && insert->item.pszText) {
-            item.text = insert->item.pszText;
         }
-        if ((insert->item.mask & TVIF_PARAM) != 0) {
-            item.data = insert->item.lParam;
+        TItem tItem;
+        if ((pInsert->item.mask & TVIF_TEXT) != 0 && pInsert->item.pszText)
+        {
+            tItem.text = pInsert->item.pszText;
         }
-        if ((insert->item.mask & TVIF_IMAGE) != 0) {
-            item.image = insert->item.iImage;
+        if ((pInsert->item.mask & TVIF_PARAM) != 0)
+        {
+            tItem.m_nData = pInsert->item.lParam;
         }
-        state.items.push_back(std::move(item));
-        ClampScroll(state);
-        InvalidateRect(state.window, nullptr, FALSE);
-        return reinterpret_cast<LRESULT>(ItemHandle(static_cast<int>(state.items.size()) - 1));
+        if ((pInsert->item.mask & TVIF_IMAGE) != 0)
+        {
+            tItem.m_nImage = pInsert->item.iImage;
+        }
+        tState.m_arItems.push_back(std::move(tItem));
+        ClampScroll(tState);
+        InvalidateRect(tState.m_hWindow, nullptr, FALSE);
+        return reinterpret_cast<LRESULT>(ItemHandle(static_cast<int>(tState.m_arItems.size()) - 1));
     }
-    case TVM_GETITEMW: {
-        auto* item = reinterpret_cast<TVITEMW*>(lparam);
-        const int index = item ? ItemIndex(item->hItem) : -1;
-        if (!item || index < 0 || index >= static_cast<int>(state.items.size())) {
+    case TVM_GETITEMW:
+    {
+        auto *pItem = reinterpret_cast<TVITEMW *>(nLparam);
+        const int nIndex = pItem ? ItemIndex(pItem->hItem) : -1;
+        if (!pItem || nIndex < 0 || nIndex >= static_cast<int>(tState.m_arItems.size()))
+        {
             return FALSE;
         }
-        if ((item->mask & TVIF_PARAM) != 0) {
-            item->lParam = state.items[index].data;
+        if ((pItem->mask & TVIF_PARAM) != 0)
+        {
+            pItem->lParam = tState.m_arItems[nIndex].m_nData;
         }
-        if ((item->mask & TVIF_TEXT) != 0 && item->pszText && item->cchTextMax > 0) {
-            wcsncpy_s(item->pszText,
-                      static_cast<std::size_t>(item->cchTextMax),
-                      state.items[index].text.c_str(),
+        if ((pItem->mask & TVIF_TEXT) != 0 && pItem->pszText && pItem->cchTextMax > 0)
+        {
+            wcsncpy_s(pItem->pszText,
+                      static_cast<std::size_t>(pItem->cchTextMax),
+                      tState.m_arItems[nIndex].text.c_str(),
                       _TRUNCATE);
         }
         return TRUE;
     }
     case TVM_GETNEXTITEM:
-        if (wparam == TVGN_CARET) {
-            return reinterpret_cast<LRESULT>(ItemHandle(state.selected));
+        if (nWparam == TVGN_CARET)
+        {
+            return reinterpret_cast<LRESULT>(ItemHandle(tState.m_nSelected));
         }
-        if (wparam == TVGN_ROOT) {
-            return reinterpret_cast<LRESULT>(state.items.empty() ? nullptr : ItemHandle(0));
+        if (nWparam == TVGN_ROOT)
+        {
+            return reinterpret_cast<LRESULT>(tState.m_arItems.empty() ? nullptr : ItemHandle(0));
         }
-        if (wparam == TVGN_NEXT) {
-            const int index = ItemIndex(reinterpret_cast<HTREEITEM>(lparam));
-            return reinterpret_cast<LRESULT>(index >= 0 && index + 1 <
-                                                               static_cast<int>(state.items.size())
-                                                 ? ItemHandle(index + 1)
+        if (nWparam == TVGN_NEXT)
+        {
+            const int nIndex = ItemIndex(reinterpret_cast<HTREEITEM>(nLparam));
+            return reinterpret_cast<LRESULT>(nIndex >= 0 && nIndex + 1 < static_cast<int>(tState.m_arItems.size())
+                                                 ? ItemHandle(nIndex + 1)
                                                  : nullptr);
         }
         return 0;
     case TVM_SELECTITEM:
-        if (wparam == TVGN_CARET) {
-            Select(state, ItemIndex(reinterpret_cast<HTREEITEM>(lparam)));
-            EnsureVisible(state, state.selected);
+        if (nWparam == TVGN_CARET)
+        {
+            Select(tState, ItemIndex(reinterpret_cast<HTREEITEM>(nLparam)));
+            EnsureVisible(tState, tState.m_nSelected);
             return TRUE;
         }
         return FALSE;
-    case TVM_GETITEMRECT: {
-        auto* rect = reinterpret_cast<RECT*>(lparam);
-        if (!rect)
-            return FALSE;
-        const HTREEITEM item = *reinterpret_cast<HTREEITEM*>(rect);
-        const int index = ItemIndex(item);
-        if (index < 0 || index >= static_cast<int>(state.items.size())) {
+    case TVM_GETITEMRECT:
+    {
+        auto *pRect = reinterpret_cast<RECT *>(nLparam);
+        if (!pRect)
+        {
             return FALSE;
         }
-        *rect = ItemRect(state, index);
+        const HTREEITEM item = *reinterpret_cast<HTREEITEM *>(pRect);
+        const int nIndex = ItemIndex(item);
+        if (nIndex < 0 || nIndex >= static_cast<int>(tState.m_arItems.size()))
+        {
+            return FALSE;
+        }
+        *pRect = ItemRect(tState, nIndex);
         return TRUE;
     }
-    case TVM_HITTEST: {
-        auto* hit = reinterpret_cast<TVHITTESTINFO*>(lparam);
-        if (!hit)
+    case TVM_HITTEST:
+    {
+        auto *pHit = reinterpret_cast<TVHITTESTINFO *>(nLparam);
+        if (!pHit)
+        {
             return 0;
-        const int index = HitItem(state, hit->pt);
-        hit->hItem = ItemHandle(index);
-        hit->flags = index >= 0 ? TVHT_ONITEM : TVHT_NOWHERE;
-        return reinterpret_cast<LRESULT>(hit->hItem);
+        }
+        const int nIndex = HitItem(tState, pHit->pt);
+        pHit->hItem = ItemHandle(nIndex);
+        pHit->flags = nIndex >= 0 ? TVHT_ONITEM : TVHT_NOWHERE;
+        return reinterpret_cast<LRESULT>(pHit->hItem);
     }
-    case TVM_SETITEMHEIGHT: {
-        const int previous = state.item_height;
-        state.item_height = std::max(Scale(state.window, 24), static_cast<int>(wparam));
-        ClampScroll(state);
-        InvalidateRect(state.window, nullptr, FALSE);
-        return previous;
+    case TVM_SETITEMHEIGHT:
+    {
+        const int nPrevious = tState.m_nItemHeight;
+        tState.m_nItemHeight = std::max(Scale(tState.m_hWindow, 24), static_cast<int>(nWparam));
+        ClampScroll(tState);
+        InvalidateRect(tState.m_hWindow, nullptr, FALSE);
+        return nPrevious;
     }
     case TVM_GETITEMHEIGHT:
-        return state.item_height;
+        return tState.m_nItemHeight;
     case TVM_GETCOUNT:
-        return static_cast<LRESULT>(state.items.size());
-    case TVM_SETIMAGELIST: {
-        const HIMAGELIST previous = state.images;
-        state.images = reinterpret_cast<HIMAGELIST>(lparam);
-        InvalidateRect(state.window, nullptr, FALSE);
-        return reinterpret_cast<LRESULT>(previous);
+        return static_cast<LRESULT>(tState.m_arItems.size());
+    case TVM_SETIMAGELIST:
+    {
+        const HIMAGELIST tPrevious = tState.m_tImages;
+        tState.m_tImages = reinterpret_cast<HIMAGELIST>(nLparam);
+        InvalidateRect(tState.m_hWindow, nullptr, FALSE);
+        return reinterpret_cast<LRESULT>(tPrevious);
     }
     case TVM_GETIMAGELIST:
-        return reinterpret_cast<LRESULT>(state.images);
+        return reinterpret_cast<LRESULT>(tState.m_tImages);
     case TVM_ENSUREVISIBLE:
-        EnsureVisible(state, ItemIndex(reinterpret_cast<HTREEITEM>(lparam)));
-        InvalidateRect(state.window, nullptr, FALSE);
+        EnsureVisible(tState, ItemIndex(reinterpret_cast<HTREEITEM>(nLparam)));
+        InvalidateRect(tState.m_hWindow, nullptr, FALSE);
         return TRUE;
     case TVM_SETBKCOLOR:
     case TVM_SETTEXTCOLOR:
@@ -419,155 +489,175 @@ LRESULT WindowMessage(State& state, UINT message, WPARAM wparam, LPARAM lparam) 
     case TVM_SETEXTENDEDSTYLE:
         return 0;
     default:
-        return DefWindowProcW(state.window, message, wparam, lparam);
+        return DefWindowProcW(tState.m_hWindow, nMessage, nWparam, nLparam);
     }
 }
 
-LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    State* state = GetState(window);
-    if (message == WM_NCCREATE) {
-        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
-        state = new State{};
-        state->window = window;
-        state->parent = create->hwndParent;
-        state->control_id = static_cast<int>(reinterpret_cast<INT_PTR>(create->hMenu));
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+LRESULT CALLBACK WindowProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+{
+    TState *pState = GetState(hWindow);
+    if (nMessage == WM_NCCREATE)
+    {
+        const auto *pCreate = reinterpret_cast<const CREATESTRUCTW *>(nLparam);
+        pState = new TState{};
+        pState->m_hWindow = hWindow;
+        pState->m_hParent = pCreate->hwndParent;
+        pState->m_nControlId = static_cast<int>(reinterpret_cast<INT_PTR>(pCreate->hMenu));
+        SetWindowLongPtrW(hWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pState));
     }
-    if (!state) {
-        return DefWindowProcW(window, message, wparam, lparam);
+    if (!pState)
+    {
+        return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     }
-    if (message >= TV_FIRST && message < TV_FIRST + 128) {
-        return WindowMessage(*state, message, wparam, lparam);
+    if (nMessage >= TV_FIRST && nMessage < TV_FIRST + 128)
+    {
+        return WindowMessage(*pState, nMessage, nWparam, nLparam);
     }
-    switch (message) {
-    case kGetScrollOffsetMessage:
-        return state->scroll_y;
-    case kSetScrollOffsetMessage:
-        state->scroll_y = static_cast<int>(wparam);
-        ClampScroll(*state);
-        InvalidateRect(window, nullptr, FALSE);
+    switch (nMessage)
+    {
+    case nKGetScrollOffsetMessage:
+        return pState->m_nScrollY;
+    case nKSetScrollOffsetMessage:
+        pState->m_nScrollY = static_cast<int>(nWparam);
+        ClampScroll(*pState);
+        InvalidateRect(hWindow, nullptr, FALSE);
         return 0;
     case WM_SETFONT:
-        state->font = reinterpret_cast<HFONT>(wparam);
-        if (LOWORD(lparam))
-            InvalidateRect(window, nullptr, FALSE);
+        pState->m_hFont = reinterpret_cast<HFONT>(nWparam);
+        if (LOWORD(nLparam))
+        {
+            InvalidateRect(hWindow, nullptr, FALSE);
+        }
         return 0;
     case WM_GETFONT:
-        return reinterpret_cast<LRESULT>(state->font);
+        return reinterpret_cast<LRESULT>(pState->m_hFont);
     case WM_ERASEBKGND:
         return 1;
-    case WM_PAINT: {
-        PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(window, &paint);
-        RECT client{};
-        GetClientRect(window, &client);
-        Draw(*state, dc, client);
-        EndPaint(window, &paint);
+    case WM_PAINT:
+    {
+        PAINTSTRUCT tPaint{};
+        HDC hDc = BeginPaint(hWindow, &tPaint);
+        RECT tClient{};
+        GetClientRect(hWindow, &tClient);
+        Draw(*pState, hDc, tClient);
+        EndPaint(hWindow, &tPaint);
         return 0;
     }
     case WM_SIZE:
-        ClampScroll(*state);
-        InvalidateRect(window, nullptr, FALSE);
+        ClampScroll(*pState);
+        InvalidateRect(hWindow, nullptr, FALSE);
         return 0;
-    case WM_MOUSEMOVE: {
-        const int hover = HitItem(*state, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
-        if (hover != state->hover) {
-            state->hover = hover;
-            InvalidateRect(window, nullptr, FALSE);
+    case WM_MOUSEMOVE:
+    {
+        const int nHover = HitItem(*pState, {GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
+        if (nHover != pState->m_nHover)
+        {
+            pState->m_nHover = nHover;
+            InvalidateRect(hWindow, nullptr, FALSE);
         }
-        TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, window, 0};
-        TrackMouseEvent(&tracking);
+        TRACKMOUSEEVENT tTracking{sizeof(tTracking), TME_LEAVE, hWindow, 0};
+        TrackMouseEvent(&tTracking);
         return 0;
     }
     case WM_MOUSELEAVE:
-        state->hover = -1;
-        InvalidateRect(window, nullptr, FALSE);
+        pState->m_nHover = -1;
+        InvalidateRect(hWindow, nullptr, FALSE);
         return 0;
-    case WM_LBUTTONDOWN: {
-        SetFocus(window);
-        const int index = HitItem(*state, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
-        Select(*state, index);
-        NotifySimple(*state, NM_CLICK);
-        return 0;
-    }
-    case WM_LBUTTONDBLCLK: {
-        const int index = HitItem(*state, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
-        Select(*state, index);
-        NotifySimple(*state, NM_DBLCLK);
+    case WM_LBUTTONDOWN:
+    {
+        SetFocus(hWindow);
+        const int nIndex = HitItem(*pState, {GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
+        Select(*pState, nIndex);
+        NotifySimple(*pState, NM_CLICK);
         return 0;
     }
-    case WM_RBUTTONUP: {
-        const int index = HitItem(*state, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
-        Select(*state, index);
-        NotifySimple(*state, NM_RCLICK);
+    case WM_LBUTTONDBLCLK:
+    {
+        const int nIndex = HitItem(*pState, {GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
+        Select(*pState, nIndex);
+        NotifySimple(*pState, NM_DBLCLK);
         return 0;
     }
-    case WM_MOUSEWHEEL: {
-        const int steps = std::max(1, std::abs(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA);
-        state->scroll_y +=
-            (GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? -1 : 1) * steps * state->item_height * 3;
-        ClampScroll(*state);
-        InvalidateRect(window, nullptr, FALSE);
+    case WM_RBUTTONUP:
+    {
+        const int nIndex = HitItem(*pState, {GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
+        Select(*pState, nIndex);
+        NotifySimple(*pState, NM_RCLICK);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+    {
+        const int nSteps = std::max(1, std::abs(GET_WHEEL_DELTA_WPARAM(nWparam)) / WHEEL_DELTA);
+        pState->m_nScrollY += (GET_WHEEL_DELTA_WPARAM(nWparam) > 0 ? -1 : 1) * nSteps * pState->m_nItemHeight * 3;
+        ClampScroll(*pState);
+        InvalidateRect(hWindow, nullptr, FALSE);
         return 0;
     }
     case WM_KEYDOWN:
-        if (wparam == VK_UP || wparam == VK_DOWN) {
-            const int direction = wparam == VK_UP ? -1 : 1;
-            const int start = state->selected < 0
-                                  ? (direction > 0 ? -1 : static_cast<int>(state->items.size()))
-                                  : state->selected;
-            Select(*state, start + direction);
-            EnsureVisible(*state, state->selected);
+        if (nWparam == VK_UP || nWparam == VK_DOWN)
+        {
+            const int nDirection = nWparam == VK_UP ? -1 : 1;
+            const int nStart = pState->m_nSelected < 0
+                                   ? (nDirection > 0 ? -1 : static_cast<int>(pState->m_arItems.size()))
+                                   : pState->m_nSelected;
+            Select(*pState, nStart + nDirection);
+            EnsureVisible(*pState, pState->m_nSelected);
             return 0;
         }
-        if ((wparam == VK_RETURN || wparam == VK_SPACE) && state->selected >= 0) {
-            NotifySimple(*state, state->items[state->selected].data == 0 ? NM_RETURN : NM_DBLCLK);
+        if ((nWparam == VK_RETURN || nWparam == VK_SPACE) && pState->m_nSelected >= 0)
+        {
+            NotifySimple(*pState, pState->m_arItems[pState->m_nSelected].m_nData == 0 ? NM_RETURN : NM_DBLCLK);
             return 0;
         }
         break;
     case WM_SETFOCUS:
-        NotifySimple(*state, NM_SETFOCUS);
-        InvalidateRect(window, nullptr, FALSE);
+        NotifySimple(*pState, NM_SETFOCUS);
+        InvalidateRect(hWindow, nullptr, FALSE);
         return 0;
     case WM_KILLFOCUS:
-        InvalidateRect(window, nullptr, FALSE);
+        InvalidateRect(hWindow, nullptr, FALSE);
         return 0;
     case WM_THEMECHANGED:
-        InvalidateRect(window, nullptr, FALSE);
+        InvalidateRect(hWindow, nullptr, FALSE);
         return 0;
     case WM_NCDESTROY:
-        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-        delete state;
+        SetWindowLongPtrW(hWindow, GWLP_USERDATA, 0);
+        delete pState;
         return 0;
     default:
         break;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
 }
 
 } // namespace
 
-bool RegisterClass(HINSTANCE instance) {
+bool RegisterClass(HINSTANCE instance)
+{
     BufferedPaintInit();
-    WNDCLASSEXW window_class{sizeof(window_class)};
-    window_class.style = CS_DBLCLKS;
-    window_class.lpfnWndProc = &WindowProc;
-    window_class.hInstance = instance;
-    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    window_class.lpszClassName = kClassName;
-    if (RegisterClassExW(&window_class) != 0) {
+    WNDCLASSEXW tWindowClass{sizeof(tWindowClass)};
+    tWindowClass.style = CS_DBLCLKS;
+    tWindowClass.lpfnWndProc = &WindowProc;
+    tWindowClass.hInstance = instance;
+    tWindowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    tWindowClass.lpszClassName = kClassName;
+    if (RegisterClassExW(&tWindowClass) != 0)
+    {
         return true;
     }
     return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-int ScrollOffset(HWND window) noexcept {
-    return window ? static_cast<int>(SendMessageW(window, kGetScrollOffsetMessage, 0, 0)) : 0;
+int ScrollOffset(HWND hWindow) noexcept
+{
+    return hWindow ? static_cast<int>(SendMessageW(hWindow, nKGetScrollOffsetMessage, 0, 0)) : 0;
 }
 
-void SetScrollOffset(HWND window, int offset) noexcept {
-    if (window) {
-        SendMessageW(window, kSetScrollOffsetMessage, static_cast<WPARAM>(offset), 0);
+void SetScrollOffset(HWND hWindow, int nOffset) noexcept
+{
+    if (hWindow)
+    {
+        SendMessageW(hWindow, nKSetScrollOffsetMessage, static_cast<WPARAM>(nOffset), 0);
     }
 }
 

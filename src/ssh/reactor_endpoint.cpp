@@ -10,375 +10,531 @@
 #include <type_traits>
 #include <utility>
 
-namespace SLink::ssh {
-namespace {
+namespace SLink::ssh
+{
+namespace
+{
 
-template <typename Value> class SyncState final {
+template <typename Value> class CSyncState final
+{
 public:
-    template <typename Candidate> void complete(Candidate&& value) {
-        std::scoped_lock lock(mutex_);
-        if (ready_)
+    template <typename Candidate> void Complete(Candidate &&tValue)
+    {
+        std::scoped_lock tLock(mutex_);
+        if (m_bReady)
+        {
             return;
-        value_.emplace(std::forward<Candidate>(value));
-        ready_ = true;
+        }
+        m_tValue.emplace(std::forward<Candidate>(tValue));
+        m_bReady = true;
         changed_.notify_all();
     }
 
-    void fail(std::exception_ptr error) noexcept {
-        try {
-            std::scoped_lock lock(mutex_);
-            if (ready_)
+    void fail(std::exception_ptr tError) noexcept
+    {
+        try
+        {
+            std::scoped_lock tLock(mutex_);
+            if (m_bReady)
+            {
                 return;
-            error_ = std::move(error);
-            ready_ = true;
+            }
+            m_tError = std::move(tError);
+            m_bReady = true;
             changed_.notify_all();
-        } catch (...) {
+        }
+        catch (...)
+        {
             // std::mutex failures are unrecoverable in practice. Keeping this
             // path noexcept is essential because fail() is also used by a
             // task-lifetime destructor.
         }
     }
 
-    Value wait() {
-        std::unique_lock lock(mutex_);
-        changed_.wait(lock, [this] {
-            return ready_;
-        });
-        if (error_)
-            std::rethrow_exception(error_);
-        return std::move(*value_);
+    Value wait()
+    {
+        std::unique_lock tLock(mutex_);
+        changed_.wait(tLock,
+                      [this]
+                      {
+                          return m_bReady;
+                      });
+        if (m_tError)
+        {
+            std::rethrow_exception(m_tError);
+        }
+        return std::move(*m_tValue);
     }
 
 private:
     std::mutex mutex_;
     std::condition_variable changed_;
-    std::optional<Value> value_;
-    std::exception_ptr error_;
-    bool ready_{};
+    std::optional<Value> m_tValue;
+    std::exception_ptr m_tError;
+    bool m_bReady{};
 };
 
-template <> class SyncState<void> final {
+template <> class CSyncState<void> final
+{
 public:
-    void complete() {
-        std::scoped_lock lock(mutex_);
-        if (ready_)
+    void Complete()
+    {
+        std::scoped_lock tLock(mutex_);
+        if (m_bReady)
+        {
             return;
-        ready_ = true;
+        }
+        m_bReady = true;
         changed_.notify_all();
     }
 
-    void fail(std::exception_ptr error) noexcept {
-        try {
-            std::scoped_lock lock(mutex_);
-            if (ready_)
+    void fail(std::exception_ptr tError) noexcept
+    {
+        try
+        {
+            std::scoped_lock tLock(mutex_);
+            if (m_bReady)
+            {
                 return;
-            error_ = std::move(error);
-            ready_ = true;
+            }
+            m_tError = std::move(tError);
+            m_bReady = true;
             changed_.notify_all();
-        } catch (...) {}
+        }
+        catch (...)
+        {
+        }
     }
 
-    void wait() {
-        std::unique_lock lock(mutex_);
-        changed_.wait(lock, [this] {
-            return ready_;
-        });
-        if (error_)
-            std::rethrow_exception(error_);
+    void wait()
+    {
+        std::unique_lock tLock(mutex_);
+        changed_.wait(tLock,
+                      [this]
+                      {
+                          return m_bReady;
+                      });
+        if (m_tError)
+        {
+            std::rethrow_exception(m_tError);
+        }
     }
 
 private:
     std::mutex mutex_;
     std::condition_variable changed_;
-    std::exception_ptr error_;
-    bool ready_{};
+    std::exception_ptr m_tError;
+    bool m_bReady{};
 };
 
-template <typename Value> class TaskLifetime final {
+template <typename Value> class CTaskLifetime final
+{
 public:
-    explicit TaskLifetime(std::shared_ptr<SyncState<Value>> state)
-        : state_(std::move(state)),
-          cancellation_(std::make_exception_ptr(ReactorEndpointError(
-              {ErrorCode::cancelled, L"Network reactor cancelled the endpoint operation."}))) {}
+    explicit CTaskLifetime(std::shared_ptr<CSyncState<Value>> pState)
+        : state_(std::move(pState)), m_tCancellation(std::make_exception_ptr(ReactorEndpointError(
+                                         {ErrorCode::cancelled, L"Network reactor cancelled the endpoint operation."})))
+    {
+    }
 
-    ~TaskLifetime() {
-        state_->fail(cancellation_);
+    ~CTaskLifetime()
+    {
+        state_->fail(m_tCancellation);
     }
 
 private:
-    std::shared_ptr<SyncState<Value>> state_;
-    std::exception_ptr cancellation_;
+    std::shared_ptr<CSyncState<Value>> state_;
+    std::exception_ptr m_tCancellation;
 };
 
-template <typename Function> using InvokeResult = std::invoke_result_t<Function&>;
+template <typename Function> using InvokeResult = std::invoke_result_t<Function &>;
 
 template <typename Function>
-InvokeResult<Function>
-invoke_sync(NetworkReactor& reactor, const ReactorEndpointBinder* binder, Function function) {
+InvokeResult<Function> InvokeSync(NetworkReactor &tReactor, const ReactorEndpointBinder *pBinder, Function tFunction)
+{
     using Value = InvokeResult<Function>;
     static_assert(!std::is_reference_v<Value>);
 
-    if (reactor.is_reactor_thread()) {
-        if constexpr (std::is_void_v<Value>) {
-            function();
+    if (tReactor.is_reactor_thread())
+    {
+        if constexpr (std::is_void_v<Value>)
+        {
+            tFunction();
             return;
-        } else {
-            return function();
+        }
+        else
+        {
+            return tFunction();
         }
     }
 
-    auto state = std::make_shared<SyncState<Value>>();
-    auto lifetime = std::make_shared<TaskLifetime<Value>>(state);
-    ReactorTask task = [state, lifetime, binder, function = std::move(function)](
-                           const CancellationToken& cancellation) mutable {
-        try {
-            if (binder && *binder) {
-                auto status = (*binder)(cancellation);
-                if (!status) {
-                    throw ReactorEndpointError(std::move(status));
+    auto tState = std::make_shared<CSyncState<Value>>();
+    auto tLifetime = std::make_shared<CTaskLifetime<Value>>(tState);
+    ReactorTask tTask =
+        [tState, tLifetime, pBinder, tFunction = std::move(tFunction)](const CancellationToken &tCancellation) mutable
+    {
+        try
+        {
+            if (pBinder && *pBinder)
+            {
+                auto tStatus = (*pBinder)(tCancellation);
+                if (!tStatus)
+                {
+                    throw ReactorEndpointError(std::move(tStatus));
                 }
             }
-            if constexpr (std::is_void_v<Value>) {
-                function();
-                state->complete();
-            } else {
-                state->complete(function());
+            if constexpr (std::is_void_v<Value>)
+            {
+                tFunction();
+                tState->Complete();
             }
-        } catch (...) {
-            state->fail(std::current_exception());
+            else
+            {
+                tState->Complete(tFunction());
+            }
+        }
+        catch (...)
+        {
+            tState->fail(std::current_exception());
         }
         return Status::ok();
     };
 
-    try {
-        const auto handle = reactor.submit(std::move(task));
-        (void)handle;
-        lifetime.reset();
-    } catch (...) {
-        lifetime.reset();
+    try
+    {
+        const auto tHandle = tReactor.submit(std::move(tTask));
+        (void)tHandle;
+        tLifetime.reset();
+    }
+    catch (...)
+    {
+        tLifetime.reset();
         throw;
     }
 
-    if constexpr (std::is_void_v<Value>) {
-        state->wait();
-    } else {
-        return state->wait();
+    if constexpr (std::is_void_v<Value>)
+    {
+        tState->wait();
+    }
+    else
+    {
+        return tState->wait();
     }
 }
 
-template <typename Slot> void release_slot(NetworkReactor& reactor, Slot*& slot) noexcept {
-    auto* released = std::exchange(slot, nullptr);
-    if (!released)
+template <typename Slot> void ReleaseSlot(NetworkReactor &tReactor, Slot *&tSlot) noexcept
+{
+    auto *pReleased = std::exchange(tSlot, nullptr);
+    if (!pReleased)
+    {
         return;
-    try {
-        invoke_sync(reactor, nullptr, [released] {
-            delete released;
-        });
-    } catch (...) {
+    }
+    try
+    {
+        InvokeSync(tReactor,
+                   nullptr,
+                   [pReleased]
+                   {
+                       delete pReleased;
+                   });
+    }
+    catch (...)
+    {
         // The lifetime contract requires proxies to be gone before shutdown.
         // If it is violated, leaking is preferable to invoking a libssh2-backed
         // destructor on an arbitrary worker thread.
     }
 }
 
-struct ReadSlot final {
-    std::unique_ptr<transfer::IReadStream> stream;
-    ReactorEndpointBinder binder;
+struct ReadSlot final
+{
+    std::unique_ptr<transfer::IReadStream> m_pStream;
+    ReactorEndpointBinder m_tBinder;
 };
 
-class ReactorReadStream final : public transfer::IReadStream {
+class ReactorReadStream final : public transfer::IReadStream
+{
 public:
-    ReactorReadStream(NetworkReactor& reactor, ReadSlot* slot) : reactor_(reactor), slot_(slot) {}
-
-    ~ReactorReadStream() override {
-        release_slot(reactor_, slot_);
+    ReactorReadStream(NetworkReactor &tReactor, ReadSlot *pSlot) : reactor_(tReactor), slot_(pSlot)
+    {
     }
 
-    [[nodiscard]] std::size_t read(std::span<std::byte> output) override {
-        return invoke_sync(reactor_, &slot_->binder, [this, output] {
-            return slot_->stream->read(output);
-        });
+    ~ReactorReadStream() override
+    {
+        ReleaseSlot(reactor_, slot_);
+    }
+
+    [[nodiscard]] std::size_t read(std::span<std::byte> arOutput) override
+    {
+        return InvokeSync(reactor_,
+                          &slot_->m_tBinder,
+                          [this, arOutput]
+                          {
+                              return slot_->m_pStream->read(arOutput);
+                          });
     }
 
 private:
-    NetworkReactor& reactor_;
-    ReadSlot* slot_{};
+    NetworkReactor &reactor_;
+    ReadSlot *slot_{};
 };
 
-struct WriteSlot final {
-    std::unique_ptr<transfer::IWriteStream> stream;
-    ReactorEndpointBinder binder;
+struct WriteSlot final
+{
+    std::unique_ptr<transfer::IWriteStream> m_pStream;
+    ReactorEndpointBinder m_tBinder;
 };
 
-class ReactorWriteStream final : public transfer::IWriteStream {
+class ReactorWriteStream final : public transfer::IWriteStream
+{
 public:
-    ReactorWriteStream(NetworkReactor& reactor, WriteSlot* slot) : reactor_(reactor), slot_(slot) {}
-
-    ~ReactorWriteStream() override {
-        release_slot(reactor_, slot_);
+    ReactorWriteStream(NetworkReactor &tReactor, WriteSlot *pSlot) : reactor_(tReactor), slot_(pSlot)
+    {
     }
 
-    void set_cancellation_flag(std::shared_ptr<const std::atomic_bool> flag) override {
-        invoke_sync(reactor_, &slot_->binder, [this, flag = std::move(flag)]() mutable {
-            slot_->stream->set_cancellation_flag(std::move(flag));
-        });
+    ~ReactorWriteStream() override
+    {
+        ReleaseSlot(reactor_, slot_);
     }
 
-    void write(std::span<const std::byte> input) override {
-        invoke_sync(reactor_, &slot_->binder, [this, input] {
-            slot_->stream->write(input);
-        });
+    void set_cancellation_flag(std::shared_ptr<const std::atomic_bool> pFlag) override
+    {
+        InvokeSync(reactor_,
+                   &slot_->m_tBinder,
+                   [this, tFlag = std::move(pFlag)]() mutable
+                   {
+                       slot_->m_pStream->set_cancellation_flag(std::move(tFlag));
+                   });
     }
 
-    void flush() override {
-        invoke_sync(reactor_, &slot_->binder, [this] {
-            slot_->stream->flush();
-        });
+    void write(std::span<const std::byte> arInput) override
+    {
+        InvokeSync(reactor_,
+                   &slot_->m_tBinder,
+                   [this, arInput]
+                   {
+                       slot_->m_pStream->write(arInput);
+                   });
+    }
+
+    void flush() override
+    {
+        InvokeSync(reactor_,
+                   &slot_->m_tBinder,
+                   [this]
+                   {
+                       slot_->m_pStream->flush();
+                   });
     }
 
 private:
-    NetworkReactor& reactor_;
-    WriteSlot* slot_{};
+    NetworkReactor &reactor_;
+    WriteSlot *slot_{};
 };
 
 } // namespace
 
-ReactorEndpointError::ReactorEndpointError(Status status)
-    : std::runtime_error("Network reactor endpoint operation failed"), status_(std::move(status)) {}
+ReactorEndpointError::ReactorEndpointError(Status tStatus)
+    : std::runtime_error("Network reactor endpoint operation failed"), m_tStatus(std::move(tStatus))
+{
+}
 
-class ReactorEndpoint::Impl final {
+class ReactorEndpoint::Impl final
+{
 public:
-    struct EndpointSlot final {
-        std::shared_ptr<transfer::IFileEndpoint> endpoint;
-        ReactorEndpointBinder binder;
+    struct TEndpointSlot final
+    {
+        std::shared_ptr<transfer::IFileEndpoint> m_pEndpoint;
+        ReactorEndpointBinder m_tBinder;
     };
 
-    Impl(NetworkReactor& owner,
-         std::shared_ptr<transfer::IFileEndpoint> endpoint,
-         ReactorEndpointBinder binder)
-        : reactor(owner), slot(new EndpointSlot{std::move(endpoint), std::move(binder)}) {}
-
-    ~Impl() {
-        release_slot(reactor, slot);
+    Impl(NetworkReactor &tOwner, std::shared_ptr<transfer::IFileEndpoint> pEndpoint, ReactorEndpointBinder tBinder)
+        : reactor(tOwner), slot(new TEndpointSlot{std::move(pEndpoint), std::move(tBinder)})
+    {
     }
 
-    NetworkReactor& reactor;
-    EndpointSlot* slot{};
+    ~Impl()
+    {
+        ReleaseSlot(reactor, slot);
+    }
+
+    NetworkReactor &reactor;
+    TEndpointSlot *slot{};
 };
 
-ReactorEndpoint::ReactorEndpoint(NetworkReactor& reactor,
-                                 std::shared_ptr<transfer::IFileEndpoint> endpoint,
-                                 ReactorEndpointBinder binder) {
-    if (!endpoint) {
+ReactorEndpoint::ReactorEndpoint(NetworkReactor &tReactor,
+                                 std::shared_ptr<transfer::IFileEndpoint> pEndpoint,
+                                 ReactorEndpointBinder tBinder)
+{
+    if (!pEndpoint)
+    {
         throw std::invalid_argument("ReactorEndpoint requires an endpoint");
     }
-    impl_ = std::make_unique<Impl>(reactor, std::move(endpoint), std::move(binder));
+    m_pImpl = std::make_unique<Impl>(tReactor, std::move(pEndpoint), std::move(tBinder));
 }
 
 ReactorEndpoint::~ReactorEndpoint() = default;
 
-bool ReactorEndpoint::try_release_async(std::shared_ptr<transfer::IFileEndpoint>& owner) noexcept {
-    if (owner.get() != this)
+bool ReactorEndpoint::try_release_async(std::shared_ptr<transfer::IFileEndpoint> &pOwner) noexcept
+{
+    if (pOwner.get() != this)
+    {
         return false;
-    try {
-        impl_->reactor.release_on_reactor(owner);
+    }
+    try
+    {
+        m_pImpl->reactor.release_on_reactor(pOwner);
         return true;
-    } catch (...) {
+    }
+    catch (...)
+    {
         return false; // OOM/已停止时不夺走引用，也不回退到UI同步析构。
     }
 }
 
-bool ReactorEndpoint::accepts(const transfer::FileUri& uri) const noexcept {
-    try {
-        return invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri] {
-            return impl_->slot->endpoint->accepts(uri);
-        });
-    } catch (...) {
+bool ReactorEndpoint::accepts(const transfer::FileUri &tUri) const noexcept
+{
+    try
+    {
+        return InvokeSync(m_pImpl->reactor,
+                          &m_pImpl->slot->m_tBinder,
+                          [this, tUri]
+                          {
+                              return m_pImpl->slot->m_pEndpoint->accepts(tUri);
+                          });
+    }
+    catch (...)
+    {
         return false;
     }
 }
 
-bool ReactorEndpoint::available() const noexcept {
-    try {
-        return invoke_sync(impl_->reactor, &impl_->slot->binder, [this] {
-            return impl_->slot->endpoint->available();
-        });
-    } catch (...) {
+bool ReactorEndpoint::available() const noexcept
+{
+    try
+    {
+        return InvokeSync(m_pImpl->reactor,
+                          &m_pImpl->slot->m_tBinder,
+                          [this]
+                          {
+                              return m_pImpl->slot->m_pEndpoint->available();
+                          });
+    }
+    catch (...)
+    {
         return false;
     }
 }
 
-std::vector<transfer::DirectoryEntry> ReactorEndpoint::list(const transfer::FileUri& directory) {
-    return invoke_sync(impl_->reactor, &impl_->slot->binder, [this, directory] {
-        return impl_->slot->endpoint->list(directory);
-    });
+std::vector<transfer::DirectoryEntry> ReactorEndpoint::list(const transfer::FileUri &tDirectory)
+{
+    return InvokeSync(m_pImpl->reactor,
+                      &m_pImpl->slot->m_tBinder,
+                      [this, tDirectory]
+                      {
+                          return m_pImpl->slot->m_pEndpoint->list(tDirectory);
+                      });
 }
 
-transfer::FileStat ReactorEndpoint::stat(const transfer::FileUri& uri) {
-    return invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri] {
-        return impl_->slot->endpoint->stat(uri);
-    });
+transfer::FileStat ReactorEndpoint::stat(const transfer::FileUri &tUri)
+{
+    return InvokeSync(m_pImpl->reactor,
+                      &m_pImpl->slot->m_tBinder,
+                      [this, tUri]
+                      {
+                          return m_pImpl->slot->m_pEndpoint->stat(tUri);
+                      });
 }
 
-bool ReactorEndpoint::exists(const transfer::FileUri& uri) {
-    return invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri] {
-        return impl_->slot->endpoint->exists(uri);
-    });
+bool ReactorEndpoint::exists(const transfer::FileUri &tUri)
+{
+    return InvokeSync(m_pImpl->reactor,
+                      &m_pImpl->slot->m_tBinder,
+                      [this, tUri]
+                      {
+                          return m_pImpl->slot->m_pEndpoint->exists(tUri);
+                      });
 }
 
-std::unique_ptr<transfer::IReadStream> ReactorEndpoint::open_read(const transfer::FileUri& uri,
-                                                                  const std::uint64_t offset) {
-    auto* slot = invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri, offset] {
-        return new ReadSlot{impl_->slot->endpoint->open_read(uri, offset), impl_->slot->binder};
-    });
-    try {
-        return std::make_unique<ReactorReadStream>(impl_->reactor, slot);
-    } catch (...) {
-        release_slot(impl_->reactor, slot);
+std::unique_ptr<transfer::IReadStream> ReactorEndpoint::open_read(const transfer::FileUri &tUri,
+                                                                  const std::uint64_t nOffset)
+{
+    auto *pSlot = InvokeSync(m_pImpl->reactor,
+                             &m_pImpl->slot->m_tBinder,
+                             [this, tUri, nOffset]
+                             {
+                                 return new ReadSlot{m_pImpl->slot->m_pEndpoint->open_read(tUri, nOffset),
+                                                     m_pImpl->slot->m_tBinder};
+                             });
+    try
+    {
+        return std::make_unique<ReactorReadStream>(m_pImpl->reactor, pSlot);
+    }
+    catch (...)
+    {
+        ReleaseSlot(m_pImpl->reactor, pSlot);
         throw;
     }
 }
 
-std::unique_ptr<transfer::IWriteStream> ReactorEndpoint::open_write(const transfer::FileUri& uri,
-                                                                    const std::uint64_t offset,
-                                                                    const bool truncate) {
-    auto* slot = invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri, offset, truncate] {
-        return new WriteSlot{impl_->slot->endpoint->open_write(uri, offset, truncate),
-                             impl_->slot->binder};
-    });
-    try {
-        return std::make_unique<ReactorWriteStream>(impl_->reactor, slot);
-    } catch (...) {
-        release_slot(impl_->reactor, slot);
+std::unique_ptr<transfer::IWriteStream>
+ReactorEndpoint::open_write(const transfer::FileUri &tUri, const std::uint64_t nOffset, const bool bTruncate)
+{
+    auto *pSlot = InvokeSync(m_pImpl->reactor,
+                             &m_pImpl->slot->m_tBinder,
+                             [this, tUri, nOffset, bTruncate]
+                             {
+                                 return new WriteSlot{m_pImpl->slot->m_pEndpoint->open_write(tUri, nOffset, bTruncate),
+                                                      m_pImpl->slot->m_tBinder};
+                             });
+    try
+    {
+        return std::make_unique<ReactorWriteStream>(m_pImpl->reactor, pSlot);
+    }
+    catch (...)
+    {
+        ReleaseSlot(m_pImpl->reactor, pSlot);
         throw;
     }
 }
 
-void ReactorEndpoint::rename(const transfer::FileUri& from,
-                             const transfer::FileUri& to,
-                             const bool replace) {
-    invoke_sync(impl_->reactor, &impl_->slot->binder, [this, from, to, replace] {
-        impl_->slot->endpoint->rename(from, to, replace);
-    });
+void ReactorEndpoint::rename(const transfer::FileUri &tFrom, const transfer::FileUri &tTo, const bool bReplace)
+{
+    InvokeSync(m_pImpl->reactor,
+               &m_pImpl->slot->m_tBinder,
+               [this, tFrom, tTo, bReplace]
+               {
+                   m_pImpl->slot->m_pEndpoint->rename(tFrom, tTo, bReplace);
+               });
 }
 
-void ReactorEndpoint::remove(const transfer::FileUri& uri, const bool recursive) {
-    invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri, recursive] {
-        impl_->slot->endpoint->remove(uri, recursive);
-    });
+void ReactorEndpoint::remove(const transfer::FileUri &tUri, const bool bRecursive)
+{
+    InvokeSync(m_pImpl->reactor,
+               &m_pImpl->slot->m_tBinder,
+               [this, tUri, bRecursive]
+               {
+                   m_pImpl->slot->m_pEndpoint->remove(tUri, bRecursive);
+               });
 }
 
-void ReactorEndpoint::mkdir(const transfer::FileUri& uri, const bool recursive) {
-    invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri, recursive] {
-        impl_->slot->endpoint->mkdir(uri, recursive);
-    });
+void ReactorEndpoint::mkdir(const transfer::FileUri &tUri, const bool bRecursive)
+{
+    InvokeSync(m_pImpl->reactor,
+               &m_pImpl->slot->m_tBinder,
+               [this, tUri, bRecursive]
+               {
+                   m_pImpl->slot->m_pEndpoint->mkdir(tUri, bRecursive);
+               });
 }
 
-void ReactorEndpoint::set_permissions(const transfer::FileUri& uri,
-                                      const std::uint32_t permissions) {
-    invoke_sync(impl_->reactor, &impl_->slot->binder, [this, uri, permissions] {
-        impl_->slot->endpoint->set_permissions(uri, permissions);
-    });
+void ReactorEndpoint::set_permissions(const transfer::FileUri &tUri, const std::uint32_t nPermissions)
+{
+    InvokeSync(m_pImpl->reactor,
+               &m_pImpl->slot->m_tBinder,
+               [this, tUri, nPermissions]
+               {
+                   m_pImpl->slot->m_pEndpoint->set_permissions(tUri, nPermissions);
+               });
 }
 
 } // namespace SLink::ssh

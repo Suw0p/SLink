@@ -5,10 +5,12 @@
 
 #include <windows.h>
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
-    if (const auto helper_exit = SLink::app::RunFirewallHelperIfRequested()) {
-        return *helper_exit;
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int nShowCommand)
+{
+    if (const auto tHelperExit = SLink::app::RunFirewallHelperIfRequested())
+    {
+        return *tHelperExit;
     }
-    SLink::app::Application application;
-    return application.Run(instance, show_command);
+    SLink::app::Application tApplication;
+    return tApplication.Run(instance, nShowCommand);
 }

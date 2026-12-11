@@ -9,145 +9,163 @@
 #include <utility>
 #include <vterm.h>
 
-namespace SLink::terminal {
-namespace {
+namespace SLink::terminal
+{
+namespace
+{
 
-TerminalColor ConvertColor(const VTermColor& source) {
-    if (VTERM_COLOR_IS_DEFAULT_FG(&source) || VTERM_COLOR_IS_DEFAULT_BG(&source)) {
+TerminalColor ConvertColor(const VTermColor &tSource)
+{
+    if (VTERM_COLOR_IS_DEFAULT_FG(&tSource) || VTERM_COLOR_IS_DEFAULT_BG(&tSource))
+    {
         return {};
     }
-    if (VTERM_COLOR_IS_INDEXED(&source)) {
-        return TerminalColor::Indexed(source.indexed.idx);
+    if (VTERM_COLOR_IS_INDEXED(&tSource))
+    {
+        return TerminalColor::Indexed(tSource.indexed.idx);
     }
-    if (VTERM_COLOR_IS_RGB(&source)) {
-        return TerminalColor::Rgb(source.rgb.red, source.rgb.green, source.rgb.blue);
+    if (VTERM_COLOR_IS_RGB(&tSource))
+    {
+        return TerminalColor::Rgb(tSource.rgb.red, tSource.rgb.green, tSource.rgb.blue);
     }
     return {};
 }
 
-bool IsWideCodepoint(const char32_t codepoint) noexcept {
-    return (codepoint >= 0x1100 && codepoint <= 0x115F) ||
-           (codepoint >= 0x2329 && codepoint <= 0x232A) ||
-           (codepoint >= 0x2E80 && codepoint <= 0xA4CF) ||
-           (codepoint >= 0xAC00 && codepoint <= 0xD7A3) ||
-           (codepoint >= 0xF900 && codepoint <= 0xFAFF) ||
-           (codepoint >= 0xFE10 && codepoint <= 0xFE19) ||
-           (codepoint >= 0xFE30 && codepoint <= 0xFE6F) ||
-           (codepoint >= 0xFF00 && codepoint <= 0xFF60) ||
-           (codepoint >= 0xFFE0 && codepoint <= 0xFFE6) ||
-           (codepoint >= 0x1F300 && codepoint <= 0x1FAFF) ||
-           (codepoint >= 0x20000 && codepoint <= 0x3FFFD);
+bool IsWideCodepoint(const char32_t chCodepoint) noexcept
+{
+    return (chCodepoint >= 0x1100 && chCodepoint <= 0x115F) || (chCodepoint >= 0x2329 && chCodepoint <= 0x232A) ||
+           (chCodepoint >= 0x2E80 && chCodepoint <= 0xA4CF) || (chCodepoint >= 0xAC00 && chCodepoint <= 0xD7A3) ||
+           (chCodepoint >= 0xF900 && chCodepoint <= 0xFAFF) || (chCodepoint >= 0xFE10 && chCodepoint <= 0xFE19) ||
+           (chCodepoint >= 0xFE30 && chCodepoint <= 0xFE6F) || (chCodepoint >= 0xFF00 && chCodepoint <= 0xFF60) ||
+           (chCodepoint >= 0xFFE0 && chCodepoint <= 0xFFE6) || (chCodepoint >= 0x1F300 && chCodepoint <= 0x1FAFF) ||
+           (chCodepoint >= 0x20000 && chCodepoint <= 0x3FFFD);
 }
 
-TerminalCell ConvertCell(const VTermScreenCell& source) {
-    TerminalCell target;
-    const char32_t codepoint = source.chars[0];
-    target.codepoint =
-        codepoint <= 0x10FFFF && !(codepoint >= 0xD800 && codepoint <= 0xDFFF) ? codepoint : U' ';
-    if (target.codepoint == 0) {
+TerminalCell ConvertCell(const VTermScreenCell &tSource)
+{
+    TerminalCell tTarget;
+    const char32_t chCodepoint = tSource.chars[0];
+    tTarget.codepoint =
+        chCodepoint <= 0x10FFFF && !(chCodepoint >= 0xD800 && chCodepoint <= 0xDFFF) ? chCodepoint : U' ';
+    if (tTarget.codepoint == 0)
+    {
         // libvterm uses width == 0 only for the continuation cell of a
         // double-width glyph. An ordinary cleared/blank cell still has width
         // 1 and must remain drawable so its attributes and background are
         // preserved.
-        target.width = static_cast<std::uint8_t>(std::clamp<int>(source.width, 0, 1));
-    } else if (target.codepoint <= 0x7F) {
+        tTarget.width = static_cast<std::uint8_t>(std::clamp<int>(tSource.width, 0, 1));
+    }
+    else if (tTarget.codepoint <= 0x7F)
+    {
         // A printable ASCII cell is always one terminal column. Some
         // libvterm overwrite paths temporarily retain the width of the wide
         // glyph that previously occupied this cell; trusting that stale width
         // makes readline edits appear to paint over the following text until
         // the shell redraws the entire command line.
-        target.width = 1;
-    } else {
-        const int reported_width = std::clamp<int>(source.width, 1, 2);
-        const int unicode_width = IsWideCodepoint(target.codepoint) ? 2 : 1;
-        target.width = static_cast<std::uint8_t>(std::max(reported_width, unicode_width));
+        tTarget.width = 1;
     }
-    target.attributes.foreground = ConvertColor(source.fg);
-    target.attributes.background = ConvertColor(source.bg);
-    target.attributes.bold = source.attrs.bold != 0;
-    target.attributes.italic = source.attrs.italic != 0;
-    target.attributes.underline = source.attrs.underline != 0;
-    target.attributes.inverse = source.attrs.reverse != 0;
-    target.attributes.strike = source.attrs.strike != 0;
-    return target;
+    else
+    {
+        const int nReportedWidth = std::clamp<int>(tSource.width, 1, 2);
+        const int nUnicodeWidth = IsWideCodepoint(tTarget.codepoint) ? 2 : 1;
+        tTarget.width = static_cast<std::uint8_t>(std::max(nReportedWidth, nUnicodeWidth));
+    }
+    tTarget.attributes.foreground = ConvertColor(tSource.fg);
+    tTarget.attributes.background = ConvertColor(tSource.bg);
+    tTarget.attributes.bold = tSource.attrs.bold != 0;
+    tTarget.attributes.italic = tSource.attrs.italic != 0;
+    tTarget.attributes.underline = tSource.attrs.underline != 0;
+    tTarget.attributes.inverse = tSource.attrs.reverse != 0;
+    tTarget.attributes.strike = tSource.attrs.strike != 0;
+    return tTarget;
 }
 
 } // namespace
 
-struct LibVTermAdapter::Impl {
-    VTerm* terminal{};
-    VTermScreen* vterm_screen{};
-    TerminalBuffer fallback;
-    std::vector<TerminalLine> visible;
-    CursorPosition cursor;
-    std::size_t rows;
-    std::size_t columns;
-    std::string pending_vterm_input;
-    std::string pending_utf8_input;
-    std::vector<unsigned char> dirty_rows;
-    std::vector<unsigned char> pending_refresh_rows;
-    bool full_damage{true};
-    VTermScreenCallbacks screen_callbacks{};
+struct LibVTermAdapter::Impl
+{
+    VTerm *m_pTerminal{};
+    VTermScreen *m_pVtermScreen{};
+    TerminalBuffer m_tFallback;
+    std::vector<TerminalLine> m_arVisible;
+    CursorPosition m_tCursor;
+    std::size_t m_nRows;
+    std::size_t m_nColumns;
+    std::string m_sPendingVtermInput;
+    std::string m_sPendingUtf8Input;
+    std::vector<unsigned char> m_arDirtyRows;
+    std::vector<unsigned char> m_arPendingRefreshRows;
+    bool m_bFullDamage{true};
+    VTermScreenCallbacks m_tScreenCallbacks{};
 #ifdef SLINK_TERMINAL_MODEL_TESTS
-    std::size_t refreshed_cell_count{};
+    std::size_t m_nRefreshedCellCount{};
 #endif
 
-    Impl(std::size_t row_count, std::size_t column_count)
-        : fallback(row_count, column_count), rows(std::max<std::size_t>(1, row_count)),
-          columns(std::max<std::size_t>(1, column_count)) {
-        visible = MakeScreen(rows, columns);
-        dirty_rows.resize(rows);
-        pending_refresh_rows.resize(rows);
-        terminal = vterm_new(SafeInt(rows), SafeInt(columns));
-        if (!terminal) {
+    Impl(std::size_t nRowCount, std::size_t nColumnCount)
+        : m_tFallback(nRowCount, nColumnCount), m_nRows(std::max<std::size_t>(1, nRowCount)),
+          m_nColumns(std::max<std::size_t>(1, nColumnCount))
+    {
+        m_arVisible = MakeScreen(m_nRows, m_nColumns);
+        m_arDirtyRows.resize(m_nRows);
+        m_arPendingRefreshRows.resize(m_nRows);
+        m_pTerminal = vterm_new(SafeInt(m_nRows), SafeInt(m_nColumns));
+        if (!m_pTerminal)
+        {
             return;
         }
-        vterm_set_utf8(terminal, 1);
-        vterm_screen = vterm_obtain_screen(terminal);
+        vterm_set_utf8(m_pTerminal, 1);
+        m_pVtermScreen = vterm_obtain_screen(m_pTerminal);
 
-        screen_callbacks.damage = &OnDamage;
-        screen_callbacks.moverect = &OnMoveRect;
-        screen_callbacks.movecursor = &OnMoveCursor;
-        screen_callbacks.settermprop = &OnSetTermProp;
-        screen_callbacks.bell = &OnBell;
-        screen_callbacks.resize = &OnResize;
-        screen_callbacks.sb_pushline_info = &OnScrollbackPush;
-        screen_callbacks.sb_popline_info = &OnScrollbackPop;
-        screen_callbacks.reflow_primary = &OnReflowPrimary;
-        vterm_screen_set_callbacks(vterm_screen, &screen_callbacks, this);
+        m_tScreenCallbacks.damage = &OnDamage;
+        m_tScreenCallbacks.moverect = &OnMoveRect;
+        m_tScreenCallbacks.movecursor = &OnMoveCursor;
+        m_tScreenCallbacks.settermprop = &OnSetTermProp;
+        m_tScreenCallbacks.bell = &OnBell;
+        m_tScreenCallbacks.resize = &OnResize;
+        m_tScreenCallbacks.sb_pushline_info = &OnScrollbackPush;
+        m_tScreenCallbacks.sb_popline_info = &OnScrollbackPop;
+        m_tScreenCallbacks.reflow_primary = &OnReflowPrimary;
+        vterm_screen_set_callbacks(m_pVtermScreen, &m_tScreenCallbacks, this);
         // Keep each cached row coherent. Interactive line editors frequently
         // overwrite or insert at a wide-character boundary; cell-sized damage
         // can otherwise leave the continuation half of the old glyph cached.
-        vterm_screen_set_damage_merge(vterm_screen, VTERM_DAMAGE_ROW);
-        vterm_screen_enable_altscreen(vterm_screen, 1);
+        vterm_screen_set_damage_merge(m_pVtermScreen, VTERM_DAMAGE_ROW);
+        vterm_screen_enable_altscreen(m_pVtermScreen, 1);
         // 首行continuation的边界已在库内保护；旧内容必须重排，否则缩窄直接丢列。
-        vterm_screen_enable_reflow(vterm_screen, true);
-        vterm_screen_reset(vterm_screen, 1);
+        vterm_screen_enable_reflow(m_pVtermScreen, true);
+        vterm_screen_reset(m_pVtermScreen, 1);
         FlushRefresh();
-        fallback.enable_state_tracking_only();
+        m_tFallback.enable_state_tracking_only();
         UpdateLineInfo();
     }
 
-    ~Impl() {
-        if (terminal) {
-            vterm_free(terminal);
+    ~Impl()
+    {
+        if (m_pTerminal)
+        {
+            vterm_free(m_pTerminal);
         }
     }
 
-    static int SafeInt(std::size_t value) noexcept {
-        return static_cast<int>(std::min<std::size_t>(value, std::numeric_limits<int>::max()));
+    static int SafeInt(std::size_t nValue) noexcept
+    {
+        return static_cast<int>(std::min<std::size_t>(nValue, std::numeric_limits<int>::max()));
     }
 
-    static std::vector<TerminalLine> MakeScreen(std::size_t rows, std::size_t columns) {
-        std::vector<TerminalLine> result(rows);
-        for (auto& line : result) {
-            line.cells.resize(columns);
+    static std::vector<TerminalLine> MakeScreen(std::size_t nRows, std::size_t nColumns)
+    {
+        std::vector<TerminalLine> arResult(nRows);
+        for (auto &tLine : arResult)
+        {
+            tLine.cells.resize(nColumns);
         }
-        return result;
+        return arResult;
     }
 
-    static bool IsCharsetDesignationIntroducer(const unsigned char byte) noexcept {
-        switch (byte) {
+    static bool IsCharsetDesignationIntroducer(const unsigned char nByte) noexcept
+    {
+        switch (nByte)
+        {
         case '(':
         case ')':
         case '*':
@@ -162,25 +180,30 @@ struct LibVTermAdapter::Impl {
         }
     }
 
-    std::string_view CompleteUtf8Input(std::string_view bytes, std::string& storage) {
-        if (!pending_utf8_input.empty()) {
-            storage.swap(pending_utf8_input);
-            storage.append(bytes);
-            bytes = storage;
+    std::string_view CompleteUtf8Input(std::string_view sBytes, std::string &sStorage)
+    {
+        if (!m_sPendingUtf8Input.empty())
+        {
+            sStorage.swap(m_sPendingUtf8Input);
+            sStorage.append(sBytes);
+            sBytes = sStorage;
         }
-        std::string corrected;
+        std::string sCorrected;
         std::size_t offset{}, copied{};
-        bool changed{};
-        const auto replace_invalid = [&](std::size_t consumed) {
-            corrected.append(bytes.substr(copied, offset - copied));
-            corrected.append("\xEF\xBF\xBD");
-            offset += consumed;
+        bool bChanged{};
+        const auto tReplaceInvalid = [&](std::size_t nConsumed)
+        {
+            sCorrected.append(sBytes.substr(copied, offset - copied));
+            sCorrected.append("\xEF\xBF\xBD");
+            offset += nConsumed;
             copied = offset;
-            changed = true;
+            bChanged = true;
         };
-        while (offset < bytes.size()) {
-            const auto first = static_cast<unsigned char>(bytes[offset]);
-            if (first < 0x80) {
+        while (offset < sBytes.size())
+        {
+            const auto first = static_cast<unsigned char>(sBytes[offset]);
+            if (first < 0x80)
+            {
                 ++offset;
                 continue;
             }
@@ -188,641 +211,779 @@ struct LibVTermAdapter::Impl {
                                        : first >= 0xE0 && first <= 0xEF ? 3
                                        : first >= 0xF0 && first <= 0xF4 ? 4
                                                                         : 0;
-            if (!length) {
-                replace_invalid(1);
+            if (!length)
+            {
+                tReplaceInvalid(1);
                 continue;
             }
-            std::size_t part = 1;
-            for (; part < length && offset + part < bytes.size(); ++part) {
-                const auto next = static_cast<unsigned char>(bytes[offset + part]);
-                if (next < 0x80 || next > 0xBF ||
-                    (part == 1 &&
-                     ((first == 0xE0 && next < 0xA0) || (first == 0xED && next >= 0xA0) ||
-                      (first == 0xF0 && next < 0x90) || (first == 0xF4 && next >= 0x90))))
+            std::size_t nPart = 1;
+            for (; nPart < length && offset + nPart < sBytes.size(); ++nPart)
+            {
+                const auto tNext = static_cast<unsigned char>(sBytes[offset + nPart]);
+                if (tNext < 0x80 || tNext > 0xBF ||
+                    (nPart == 1 && ((first == 0xE0 && tNext < 0xA0) || (first == 0xED && tNext >= 0xA0) ||
+                                    (first == 0xF0 && tNext < 0x90) || (first == 0xF4 && tNext >= 0x90))))
+                {
                     break;
+                }
             }
-            if (offset + part == bytes.size() && part < length) {
+            if (offset + nPart == sBytes.size() && nPart < length)
+            {
                 // native on_text 为 ASCII/高位首字节使用不同的 UTF-8 decoder。
                 // 不完整尾部若先交给其中一个，下包续字节可能进入另一个。最多保留
                 // 三字节，完整码点才进入原生解析器；不改ANSI/OSC字节与事件顺序。
-                pending_utf8_input.assign(bytes.substr(offset));
+                m_sPendingUtf8Input.assign(sBytes.substr(offset));
                 break;
             }
-            if (part < length) {
+            if (nPart < length)
+            {
                 // CAN/ESC等控制字节必须原样保留，并终止先前的非法半个字符。
                 // 不能把旧尾部悬挂在原生decoder里污染取消之后的新输出。
-                replace_invalid(part);
+                tReplaceInvalid(nPart);
                 continue;
             }
             offset += length;
         }
-        if (changed) {
-            corrected.append(bytes.substr(copied, offset - copied));
-            storage.swap(corrected);
-            return storage;
+        if (bChanged)
+        {
+            sCorrected.append(sBytes.substr(copied, offset - copied));
+            sStorage.swap(sCorrected);
+            return sStorage;
         }
-        return bytes.substr(0, offset);
+        return sBytes.substr(0, offset);
     }
 
-    void WriteInput(std::string_view bytes) {
-        if (!terminal || bytes.empty()) {
+    void WriteInput(std::string_view sBytes)
+    {
+        if (!m_pTerminal || sBytes.empty())
+        {
             return;
         }
-        std::string complete_utf8;
-        bytes = CompleteUtf8Input(bytes, complete_utf8);
-        if (bytes.empty())
+        std::string sCompleteUtf8;
+        sBytes = CompleteUtf8Input(sBytes, sCompleteUtf8);
+        if (sBytes.empty())
+        {
             return;
-        if (pending_vterm_input.empty() && bytes.find('\x1B') == std::string_view::npos) {
-            vterm_input_write(terminal, bytes.data(), bytes.size());
-            vterm_screen_flush_damage(vterm_screen);
+        }
+        if (m_sPendingVtermInput.empty() && sBytes.find('\x1B') == std::string_view::npos)
+        {
+            vterm_input_write(m_pTerminal, sBytes.data(), sBytes.size());
+            vterm_screen_flush_damage(m_pVtermScreen);
             UpdateLineInfo();
             return;
         }
-        pending_vterm_input.append(bytes);
-        std::string filtered;
-        filtered.reserve(pending_vterm_input.size());
-        std::size_t offset = 0;
-        while (offset < pending_vterm_input.size()) {
-            const auto byte = static_cast<unsigned char>(pending_vterm_input[offset]);
-            if (byte != 0x1B) {
-                filtered.push_back(pending_vterm_input[offset++]);
+        m_sPendingVtermInput.append(sBytes);
+        std::string sFiltered;
+        sFiltered.reserve(m_sPendingVtermInput.size());
+        std::size_t nOffset = 0;
+        while (nOffset < m_sPendingVtermInput.size())
+        {
+            const auto tByte = static_cast<unsigned char>(m_sPendingVtermInput[nOffset]);
+            if (tByte != 0x1B)
+            {
+                sFiltered.push_back(m_sPendingVtermInput[nOffset++]);
                 continue;
             }
-            if (offset + 1 >= pending_vterm_input.size()) {
+            if (nOffset + 1 >= m_sPendingVtermInput.size())
+            {
                 break;
             }
-            const auto introducer = static_cast<unsigned char>(pending_vterm_input[offset + 1]);
-            if (!IsCharsetDesignationIntroducer(introducer)) {
-                filtered.push_back(pending_vterm_input[offset++]);
+            const auto tIntroducer = static_cast<unsigned char>(m_sPendingVtermInput[nOffset + 1]);
+            if (!IsCharsetDesignationIntroducer(tIntroducer))
+            {
+                sFiltered.push_back(m_sPendingVtermInput[nOffset++]);
                 continue;
             }
-            std::size_t final = offset + 2;
-            while (final < pending_vterm_input.size()) {
-                const auto candidate = static_cast<unsigned char>(pending_vterm_input[final]);
-                if (candidate < 0x20 || candidate > 0x2F) {
+            std::size_t nFinal = nOffset + 2;
+            while (nFinal < m_sPendingVtermInput.size())
+            {
+                const auto tCandidate = static_cast<unsigned char>(m_sPendingVtermInput[nFinal]);
+                if (tCandidate < 0x20 || tCandidate > 0x2F)
+                {
                     break;
                 }
-                ++final;
+                ++nFinal;
             }
-            if (final >= pending_vterm_input.size()) {
+            if (nFinal >= m_sPendingVtermInput.size())
+            {
                 // Preserve a short incomplete sequence across SSH reads.
-                if (pending_vterm_input.size() - offset <= 8) {
+                if (m_sPendingVtermInput.size() - nOffset <= 8)
+                {
                     break;
                 }
-                filtered.push_back(pending_vterm_input[offset++]);
+                sFiltered.push_back(m_sPendingVtermInput[nOffset++]);
                 continue;
             }
-            const auto final_byte = static_cast<unsigned char>(pending_vterm_input[final]);
-            if (final_byte >= 0x30 && final_byte <= 0x7E) {
+            const auto tFinalByte = static_cast<unsigned char>(m_sPendingVtermInput[nFinal]);
+            if (tFinalByte >= 0x30 && tFinalByte <= 0x7E)
+            {
                 // libvterm is already forced to UTF-8. Discarding a legacy
                 // designation is semantically neutral and avoids a bundled
                 // libvterm fault that otherwise exposes its final 'B'.
-                offset = final + 1;
+                nOffset = nFinal + 1;
                 continue;
             }
-            filtered.push_back(pending_vterm_input[offset++]);
+            sFiltered.push_back(m_sPendingVtermInput[nOffset++]);
         }
-        pending_vterm_input.erase(0, offset);
-        if (!filtered.empty()) {
-            vterm_input_write(terminal, filtered.data(), filtered.size());
-            vterm_screen_flush_damage(vterm_screen);
+        m_sPendingVtermInput.erase(0, nOffset);
+        if (!sFiltered.empty())
+        {
+            vterm_input_write(m_pTerminal, sFiltered.data(), sFiltered.size());
+            vterm_screen_flush_damage(m_pVtermScreen);
             UpdateLineInfo();
         }
     }
 
-    void UpdateLineInfo() {
-        if (!terminal)
+    void UpdateLineInfo()
+    {
+        if (!m_pTerminal)
+        {
             return;
+        }
         // resize 回调执行期间 state->lineinfo 仍可能指向待替换的旧数组。
         // 只在输入或尺寸更新完整返回后读取，不能在 damage/moverect 回调中读取。
-        for (std::size_t row = 0; row < visible.size(); ++row) {
-            const auto* info = vterm_state_get_lineinfo(vterm_obtain_state(terminal), SafeInt(row));
-            visible[row].continuation = info && info->continuation;
+        for (std::size_t nRow = 0; nRow < m_arVisible.size(); ++nRow)
+        {
+            const auto *pInfo = vterm_state_get_lineinfo(vterm_obtain_state(m_pTerminal), SafeInt(nRow));
+            m_arVisible[nRow].continuation = pInfo && pInfo->continuation;
         }
     }
 
-    void Refresh(const VTermRect& rect) {
-        if (!vterm_screen) {
+    void Refresh(const VTermRect &tRect)
+    {
+        if (!m_pVtermScreen)
+        {
             return;
         }
-        const int start_row = std::clamp(rect.start_row, 0, SafeInt(rows));
-        const int end_row = std::clamp(rect.end_row, start_row, SafeInt(rows));
-        const int start_col = std::clamp(rect.start_col, 0, SafeInt(columns));
-        const int end_col = std::clamp(rect.end_col, start_col, SafeInt(columns));
-        for (int row = start_row; row < end_row; ++row) {
-            bool continuation =
-                start_col > 0 && visible[static_cast<std::size_t>(row)]
-                                         .cells[static_cast<std::size_t>(start_col - 1)]
-                                         .width > 1;
-            for (int column = start_col; column < end_col; ++column) {
-                VTermScreenCell source{};
-                const VTermPos position{row, column};
-                if (vterm_screen_get_cell(vterm_screen, position, &source)) {
+        const int nStartRow = std::clamp(tRect.start_row, 0, SafeInt(m_nRows));
+        const int nEndRow = std::clamp(tRect.end_row, nStartRow, SafeInt(m_nRows));
+        const int nStartCol = std::clamp(tRect.start_col, 0, SafeInt(m_nColumns));
+        const int nEndCol = std::clamp(tRect.end_col, nStartCol, SafeInt(m_nColumns));
+        for (int nRow = nStartRow; nRow < nEndRow; ++nRow)
+        {
+            bool bContinuation =
+                nStartCol > 0 &&
+                m_arVisible[static_cast<std::size_t>(nRow)].cells[static_cast<std::size_t>(nStartCol - 1)].width > 1;
+            for (int nColumn = nStartCol; nColumn < nEndCol; ++nColumn)
+            {
+                VTermScreenCell tSource{};
+                const VTermPos tPosition{nRow, nColumn};
+                if (vterm_screen_get_cell(m_pVtermScreen, tPosition, &tSource))
+                {
 #ifdef SLINK_TERMINAL_MODEL_TESTS
-                    ++refreshed_cell_count;
+                    ++m_nRefreshedCellCount;
 #endif
-                    TerminalCell converted = ConvertCell(source);
-                    if (continuation) {
-                        converted.codepoint = 0;
-                        converted.width = 0;
-                        continuation = false;
-                    } else if (converted.width == 0) {
+                    TerminalCell tConverted = ConvertCell(tSource);
+                    if (bContinuation)
+                    {
+                        tConverted.codepoint = 0;
+                        tConverted.width = 0;
+                        bContinuation = false;
+                    }
+                    else if (tConverted.width == 0)
+                    {
                         // The preceding wide glyph may have just been
                         // overwritten by a narrow one. libvterm can retain a
                         // zero-width continuation marker in the following
                         // cell until a later full repaint; normalize that
                         // orphan to a drawable blank immediately.
-                        converted.codepoint = U' ';
-                        converted.width = 1;
-                    } else {
-                        continuation = converted.width > 1;
+                        tConverted.codepoint = U' ';
+                        tConverted.width = 1;
                     }
-                    visible[static_cast<std::size_t>(row)].cells[static_cast<std::size_t>(column)] =
-                        converted;
+                    else
+                    {
+                        bContinuation = tConverted.width > 1;
+                    }
+                    m_arVisible[static_cast<std::size_t>(nRow)].cells[static_cast<std::size_t>(nColumn)] = tConverted;
                 }
             }
         }
     }
 
-    void MarkRows(int begin, int end) {
-        begin = std::clamp(begin, 0, SafeInt(rows));
-        end = std::clamp(end, begin, SafeInt(rows));
-        for (int row = begin; row < end; ++row) {
-            dirty_rows[static_cast<std::size_t>(row)] = 1;
+    void MarkRows(int nBegin, int nEnd)
+    {
+        nBegin = std::clamp(nBegin, 0, SafeInt(m_nRows));
+        nEnd = std::clamp(nEnd, nBegin, SafeInt(m_nRows));
+        for (int nRow = nBegin; nRow < nEnd; ++nRow)
+        {
+            m_arDirtyRows[static_cast<std::size_t>(nRow)] = 1;
         }
     }
 
-    void QueueRefresh(int begin, int end) {
-        begin = std::clamp(begin, 0, SafeInt(rows));
-        end = std::clamp(end, begin, SafeInt(rows));
-        for (int row = begin; row < end; ++row)
-            pending_refresh_rows[static_cast<std::size_t>(row)] = 1;
+    void QueueRefresh(int nBegin, int nEnd)
+    {
+        nBegin = std::clamp(nBegin, 0, SafeInt(m_nRows));
+        nEnd = std::clamp(nEnd, nBegin, SafeInt(m_nRows));
+        for (int nRow = nBegin; nRow < nEnd; ++nRow)
+        {
+            m_arPendingRefreshRows[static_cast<std::size_t>(nRow)] = 1;
+        }
     }
 
-    void FlushRefresh() {
+    void FlushRefresh()
+    {
         // scrollrect 在 ROW damage 模式下会逐次回调 moverect；若立即读取原生格，
         // cat 大文件每滚一行就会转换整屏。只记录最终需要同步的行，在 feed 返回前
         // 统一读取，每行最多一次；外部 screen()/光标观察仍能看到完整一致的最终屏幕。
-        for (std::size_t row = 0; row < pending_refresh_rows.size(); ++row) {
-            if (std::exchange(pending_refresh_rows[row], static_cast<unsigned char>(0)))
-                Refresh(VTermRect{SafeInt(row), SafeInt(row + 1), 0, SafeInt(columns)});
+        for (std::size_t nRow = 0; nRow < m_arPendingRefreshRows.size(); ++nRow)
+        {
+            if (std::exchange(m_arPendingRefreshRows[nRow], static_cast<unsigned char>(0)))
+            {
+                Refresh(VTermRect{SafeInt(nRow), SafeInt(nRow + 1), 0, SafeInt(m_nColumns)});
+            }
         }
     }
 
-    static int OnDamage(VTermRect rect, void* user) {
-        auto* self = static_cast<Impl*>(user);
-        self->QueueRefresh(rect.start_row, rect.end_row);
-        self->MarkRows(rect.start_row, rect.end_row);
+    static int OnDamage(VTermRect tRect, void *pUser)
+    {
+        auto *pSelf = static_cast<Impl *>(pUser);
+        pSelf->QueueRefresh(tRect.start_row, tRect.end_row);
+        pSelf->MarkRows(tRect.start_row, tRect.end_row);
         return 1;
     }
 
-    static int OnMoveRect(VTermRect destination, VTermRect source, void* user) {
-        auto* self = static_cast<Impl*>(user);
-        self->QueueRefresh(std::min(source.start_row, destination.start_row),
-                           std::max(source.end_row, destination.end_row));
-        self->MarkRows(std::min(source.start_row, destination.start_row),
-                       std::max(source.end_row, destination.end_row));
+    static int OnMoveRect(VTermRect tDestination, VTermRect tSource, void *pUser)
+    {
+        auto *pSelf = static_cast<Impl *>(pUser);
+        pSelf->QueueRefresh(std::min(tSource.start_row, tDestination.start_row),
+                            std::max(tSource.end_row, tDestination.end_row));
+        pSelf->MarkRows(std::min(tSource.start_row, tDestination.start_row),
+                        std::max(tSource.end_row, tDestination.end_row));
         return 1;
     }
 
-    static int OnMoveCursor(VTermPos position, VTermPos, int visible, void* user) {
-        auto* self = static_cast<Impl*>(user);
-        self->MarkRows(SafeInt(self->cursor.row), SafeInt(self->cursor.row) + 1);
-        self->cursor.row =
-            static_cast<std::size_t>(std::clamp(position.row, 0, SafeInt(self->rows) - 1));
-        self->cursor.column =
-            static_cast<std::size_t>(std::clamp(position.col, 0, SafeInt(self->columns) - 1));
-        self->cursor.visible = visible != 0;
-        self->MarkRows(SafeInt(self->cursor.row), SafeInt(self->cursor.row) + 1);
+    static int OnMoveCursor(VTermPos tPosition, VTermPos, int nVisible, void *pUser)
+    {
+        auto *pSelf = static_cast<Impl *>(pUser);
+        pSelf->MarkRows(SafeInt(pSelf->m_tCursor.row), SafeInt(pSelf->m_tCursor.row) + 1);
+        pSelf->m_tCursor.row = static_cast<std::size_t>(std::clamp(tPosition.row, 0, SafeInt(pSelf->m_nRows) - 1));
+        pSelf->m_tCursor.column =
+            static_cast<std::size_t>(std::clamp(tPosition.col, 0, SafeInt(pSelf->m_nColumns) - 1));
+        pSelf->m_tCursor.visible = nVisible != 0;
+        pSelf->MarkRows(SafeInt(pSelf->m_tCursor.row), SafeInt(pSelf->m_tCursor.row) + 1);
         return 1;
     }
 
-    static int OnSetTermProp(const VTermProp property, VTermValue* value, void* user) {
-        auto* self = static_cast<Impl*>(user);
-        if (self && value && property == VTERM_PROP_CURSORVISIBLE) {
-            self->MarkRows(SafeInt(self->cursor.row), SafeInt(self->cursor.row) + 1);
+    static int OnSetTermProp(const VTermProp tProperty, VTermValue *pValue, void *pUser)
+    {
+        auto *pSelf = static_cast<Impl *>(pUser);
+        if (pSelf && pValue && tProperty == VTERM_PROP_CURSORVISIBLE)
+        {
+            pSelf->MarkRows(SafeInt(pSelf->m_tCursor.row), SafeInt(pSelf->m_tCursor.row) + 1);
             // Windows OpenSSH cmd.exe commonly hides the cursor while it
             // repaints an input line and restores it without moving it.
             // movecursor is therefore not guaranteed to run for the final
             // ESC[?25h; keep the cached visibility in sync with the terminal
             // property callback as well.
-            self->cursor.visible = value->boolean != 0;
+            pSelf->m_tCursor.visible = pValue->boolean != 0;
         }
         // Security-sensitive modes, OSC 52 and passive OSC 7 reports are taken from
         // TerminalBuffer's bounded parser, not applied by this callback.
         return 1;
     }
 
-    static int OnBell(void*) {
+    static int OnBell(void *)
+    {
         return 1;
     }
 
-    static int OnResize(int rows, int columns, void* user) {
-        auto* self = static_cast<Impl*>(user);
-        self->rows = std::max(1, rows);
-        self->columns = std::max(1, columns);
-        self->visible = MakeScreen(self->rows, self->columns);
-        self->dirty_rows.assign(self->rows, static_cast<unsigned char>(0));
-        self->pending_refresh_rows.assign(self->rows, static_cast<unsigned char>(1));
-        self->full_damage = true;
-        return 1;
-    }
-
-    static int OnScrollbackPush(
-        int columns, const VTermScreenCell* cells, int continuation_line, int wrapped, void* user) {
-        auto* self = static_cast<Impl*>(user);
-        if (!self || columns <= 0 || !cells) {
-            return 1;
-        }
-        int used_columns = columns;
-        // 原生chars[0]==0且属性为空才是未使用列。真实输出的ASCII空格不可裁掉，
-        // 否则缩放后的命令/复制文本会缺失尾部空格；颜色空白同样属于有效内容。
-        while (!wrapped && used_columns > 0 && EmptyNativeCell(cells[used_columns - 1])) {
-            --used_columns;
-        }
-        TerminalLine line;
-        line.continuation = continuation_line != 0;
-        line.wrapped = wrapped != 0;
-        line.cells.reserve(static_cast<std::size_t>(used_columns));
-        bool continuation = false;
-        for (int column = 0; column < used_columns; ++column) {
-            auto converted = ConvertCell(cells[column]);
-            // 回滚行与可见屏幕使用相同的宽字符尾格模型，避免中文历史夹入伪空格。
-            if (continuation) {
-                converted.codepoint = 0;
-                converted.width = 0;
-                continuation = false;
-            } else if (converted.width == 0) {
-                converted.codepoint = U' ';
-                converted.width = 1;
-            } else {
-                continuation = converted.width > 1;
-            }
-            line.cells.push_back(converted);
-        }
-        self->fallback.push_scrollback_line(std::move(line));
-        self->full_damage = true;
+    static int OnResize(int nRows, int nColumns, void *pUser)
+    {
+        auto *pSelf = static_cast<Impl *>(pUser);
+        pSelf->m_nRows = std::max(1, nRows);
+        pSelf->m_nColumns = std::max(1, nColumns);
+        pSelf->m_arVisible = MakeScreen(pSelf->m_nRows, pSelf->m_nColumns);
+        pSelf->m_arDirtyRows.assign(pSelf->m_nRows, static_cast<unsigned char>(0));
+        pSelf->m_arPendingRefreshRows.assign(pSelf->m_nRows, static_cast<unsigned char>(1));
+        pSelf->m_bFullDamage = true;
         return 1;
     }
 
     static int
-    OnScrollbackPop(int columns, VTermScreenCell* cells, int* continuation, void* user) noexcept {
-        auto* self = static_cast<Impl*>(user);
-        TerminalLine line;
-        if (!self || columns <= 0 || !cells ||
-            !self->fallback.pop_scrollback_line(static_cast<std::size_t>(columns), line))
-            return 0;
-        *continuation = line.continuation;
-        // 已从历史移除后不能再为可写访问展开整行；只读解码不分配，也不会抛穿C回调。
-        const auto& read_cells = std::as_const(line.cells);
-        // 每个返回格必须有正步长，包括空格；库内按width递增，不能留下零宽死循环。
-        for (int col = 0; col < columns; ++col)
-            cells[col] = static_cast<std::size_t>(col) < read_cells.size()
-                             ? NativeCell(read_cells[col])
-                             : BlankNativeCell();
-        self->full_damage = true;
+    OnScrollbackPush(int nColumns, const VTermScreenCell *pCells, int nContinuationLine, int nWrapped, void *pUser)
+    {
+        auto *pSelf = static_cast<Impl *>(pUser);
+        if (!pSelf || nColumns <= 0 || !pCells)
+        {
+            return 1;
+        }
+        int nUsedColumns = nColumns;
+        // 原生chars[0]==0且属性为空才是未使用列。真实输出的ASCII空格不可裁掉，
+        // 否则缩放后的命令/复制文本会缺失尾部空格；颜色空白同样属于有效内容。
+        while (!nWrapped && nUsedColumns > 0 && EmptyNativeCell(pCells[nUsedColumns - 1]))
+        {
+            --nUsedColumns;
+        }
+        TerminalLine tLine;
+        tLine.continuation = nContinuationLine != 0;
+        tLine.wrapped = nWrapped != 0;
+        tLine.cells.reserve(static_cast<std::size_t>(nUsedColumns));
+        bool bContinuation = false;
+        for (int nColumn = 0; nColumn < nUsedColumns; ++nColumn)
+        {
+            auto tConverted = ConvertCell(pCells[nColumn]);
+            // 回滚行与可见屏幕使用相同的宽字符尾格模型，避免中文历史夹入伪空格。
+            if (bContinuation)
+            {
+                tConverted.codepoint = 0;
+                tConverted.width = 0;
+                bContinuation = false;
+            }
+            else if (tConverted.width == 0)
+            {
+                tConverted.codepoint = U' ';
+                tConverted.width = 1;
+            }
+            else
+            {
+                bContinuation = tConverted.width > 1;
+            }
+            tLine.cells.push_back(tConverted);
+        }
+        pSelf->m_tFallback.push_scrollback_line(std::move(tLine));
+        pSelf->m_bFullDamage = true;
         return 1;
     }
 
-    static VTermScreenCell BlankNativeCell() {
-        VTermScreenCell cell{};
-        cell.width = 1;
-        cell.fg.type = VTERM_COLOR_DEFAULT_FG;
-        cell.bg.type = VTERM_COLOR_DEFAULT_BG;
-        return cell;
+    static int OnScrollbackPop(int nColumns, VTermScreenCell *pCells, int *pContinuation, void *pUser) noexcept
+    {
+        auto *pSelf = static_cast<Impl *>(pUser);
+        TerminalLine tLine;
+        if (!pSelf || nColumns <= 0 || !pCells ||
+            !pSelf->m_tFallback.pop_scrollback_line(static_cast<std::size_t>(nColumns), tLine))
+        {
+            return 0;
+        }
+        *pContinuation = tLine.continuation;
+        // 已从历史移除后不能再为可写访问展开整行；只读解码不分配，也不会抛穿C回调。
+        const auto &tReadCells = std::as_const(tLine.cells);
+        // 每个返回格必须有正步长，包括空格；库内按width递增，不能留下零宽死循环。
+        for (int nCol = 0; nCol < nColumns; ++nCol)
+        {
+            pCells[nCol] =
+                static_cast<std::size_t>(nCol) < tReadCells.size() ? NativeCell(tReadCells[nCol]) : BlankNativeCell();
+        }
+        pSelf->m_bFullDamage = true;
+        return 1;
     }
 
-    static VTermScreenCell NativeCell(const TerminalCell& source) {
-        auto cell = BlankNativeCell();
-        cell.chars[0] = source.codepoint;
-        cell.width = static_cast<char>(std::max<int>(1, source.width));
-        cell.attrs.bold = source.attributes.bold;
-        cell.attrs.italic = source.attributes.italic;
-        cell.attrs.underline = source.attributes.underline;
-        cell.attrs.reverse = source.attributes.inverse;
-        cell.attrs.strike = source.attributes.strike;
-        const auto color = [](const TerminalColor& source, VTermColor& target) {
-            if (source.kind == TerminalColor::Kind::Indexed)
-                vterm_color_indexed(&target, source.index);
-            else if (source.kind == TerminalColor::Kind::Rgb)
-                vterm_color_rgb(&target, source.red, source.green, source.blue);
+    static VTermScreenCell BlankNativeCell()
+    {
+        VTermScreenCell tCell{};
+        tCell.width = 1;
+        tCell.fg.type = VTERM_COLOR_DEFAULT_FG;
+        tCell.bg.type = VTERM_COLOR_DEFAULT_BG;
+        return tCell;
+    }
+
+    static VTermScreenCell NativeCell(const TerminalCell &tSource)
+    {
+        auto tCell = BlankNativeCell();
+        tCell.chars[0] = tSource.codepoint;
+        tCell.width = static_cast<char>(std::max<int>(1, tSource.width));
+        tCell.attrs.bold = tSource.attributes.bold;
+        tCell.attrs.italic = tSource.attributes.italic;
+        tCell.attrs.underline = tSource.attributes.underline;
+        tCell.attrs.reverse = tSource.attributes.inverse;
+        tCell.attrs.strike = tSource.attributes.strike;
+        const auto tColor = [](const TerminalColor &tSource, VTermColor &tTarget)
+        {
+            if (tSource.kind == TerminalColor::Kind::Indexed)
+            {
+                vterm_color_indexed(&tTarget, tSource.index);
+            }
+            else if (tSource.kind == TerminalColor::Kind::Rgb)
+            {
+                vterm_color_rgb(&tTarget, tSource.red, tSource.green, tSource.blue);
+            }
         };
-        color(source.attributes.foreground, cell.fg);
-        color(source.attributes.background, cell.bg);
-        return cell;
+        tColor(tSource.attributes.foreground, tCell.fg);
+        tColor(tSource.attributes.background, tCell.bg);
+        return tCell;
     }
 
-    static bool EmptyNativeCell(const VTermScreenCell& cell) {
-        return !cell.chars[0] && VTERM_COLOR_IS_DEFAULT_FG(&cell.fg) &&
-               VTERM_COLOR_IS_DEFAULT_BG(&cell.bg) && !cell.attrs.bold && !cell.attrs.underline &&
-               !cell.attrs.italic && !cell.attrs.reverse && !cell.attrs.strike && !cell.attrs.blink;
+    static bool EmptyNativeCell(const VTermScreenCell &tCell)
+    {
+        return !tCell.chars[0] && VTERM_COLOR_IS_DEFAULT_FG(&tCell.fg) && VTERM_COLOR_IS_DEFAULT_BG(&tCell.bg) &&
+               !tCell.attrs.bold && !tCell.attrs.underline && !tCell.attrs.italic && !tCell.attrs.reverse &&
+               !tCell.attrs.strike && !tCell.attrs.blink;
     }
 
     // 主屏和应用历史一起重排，避免先把长行整组挤入历史、随后又因没有空余行而无法回填。
     // 流式输出只缓存一屏原生格；更早的行立即压缩为有界历史，不复制整份历史为原生格。
-    static int OnReflowPrimary(VTermScreenReflow* request, void* user) noexcept {
-        auto& self = *static_cast<Impl*>(user);
-        try {
-            auto& r = *request;
-            struct Row {
-                std::vector<VTermScreenCell> cells;
-                int used{};
-                bool continuation{}, padding{};
+    static int OnReflowPrimary(VTermScreenReflow *pRequest, void *pUser) noexcept
+    {
+        auto &tSelf = *static_cast<Impl *>(pUser);
+        try
+        {
+            auto &tR = *pRequest;
+            struct TRow
+            {
+                std::vector<VTermScreenCell> m_arCells;
+                int m_nUsed{};
+                bool m_bContinuation{};
+                bool m_bPadding{};
             };
-            const auto blank = BlankNativeCell();
-            std::deque<Row> visible;
-            std::deque<TerminalLine> history;
+            const auto tBlank = BlankNativeCell();
+            std::deque<TRow> arVisible;
+            std::deque<TerminalLine> arHistory;
             std::size_t history_bytes = 0, history_records = 0, emitted_rows = 0;
-            const auto budget = self.fallback.scrollback_byte_limit();
-            Row row{std::vector<VTermScreenCell>(r.cols, blank)};
+            const auto tBudget = tSelf.m_tFallback.scrollback_byte_limit();
+            TRow tRow{std::vector<VTermScreenCell>(tR.cols, tBlank)};
             bool started = false, cursor_found = false;
-            std::size_t cursor_row = 0;
+            std::size_t nCursorRow = 0;
             int cursor_col = 0, cursor_phantom = 0;
-            const auto mark_cursor = [&] {
+            const auto tMarkCursor = [&]
+            {
                 cursor_found = true;
-                cursor_row = emitted_rows;
-                cursor_col = std::min(row.used, r.cols - 1);
-                cursor_phantom = row.used == r.cols;
+                nCursorRow = emitted_rows;
+                cursor_col = std::min(tRow.m_nUsed, tR.cols - 1);
+                cursor_phantom = tRow.m_nUsed == tR.cols;
             };
-            const auto finish = [&](bool wrapped) {
-                visible.push_back(std::move(row));
+            const auto tFinish = [&](bool bWrapped)
+            {
+                arVisible.push_back(std::move(tRow));
                 ++emitted_rows;
-                if (visible.size() > static_cast<std::size_t>(r.rows)) {
-                    const auto& oldest = visible.front();
-                    if (budget) {
-                        TerminalLine line;
-                        line.continuation = oldest.continuation;
+                if (arVisible.size() > static_cast<std::size_t>(tR.rows))
+                {
+                    const auto &tOldest = arVisible.front();
+                    if (tBudget)
+                    {
+                        TerminalLine tLine;
+                        tLine.continuation = tOldest.m_bContinuation;
                         // 下一行的continuation才是软折行边界，中文补位不进入历史文本。
-                        line.wrapped = visible[1].continuation;
-                        line.cells.reserve(oldest.used);
-                        bool tail = false;
-                        for (int col = 0; col < oldest.used; ++col) {
-                            auto converted = ConvertCell(oldest.cells[col]);
-                            if (tail) {
-                                converted.codepoint = 0;
-                                converted.width = 0;
-                                tail = false;
-                            } else {
-                                tail = converted.width == 2;
+                        tLine.wrapped = arVisible[1].m_bContinuation;
+                        tLine.cells.reserve(tOldest.m_nUsed);
+                        bool bTail = false;
+                        for (int nCol = 0; nCol < tOldest.m_nUsed; ++nCol)
+                        {
+                            auto tConverted = ConvertCell(tOldest.m_arCells[nCol]);
+                            if (bTail)
+                            {
+                                tConverted.codepoint = 0;
+                                tConverted.width = 0;
+                                bTail = false;
                             }
-                            line.cells.push_back(converted);
+                            else
+                            {
+                                bTail = tConverted.width == 2;
+                            }
+                            tLine.cells.push_back(tConverted);
                         }
                         // 重排输出逐行压缩，不能为整个旧回滚区再常驻一份展开单元格。
-                        line.cells.CompactForHistory();
-                        history_bytes += sizeof(TerminalLine) + line.cells.storage_bytes();
-                        if (history.empty() || !line.continuation)
+                        tLine.cells.CompactForHistory();
+                        history_bytes += sizeof(TerminalLine) + tLine.cells.storage_bytes();
+                        if (arHistory.empty() || !tLine.continuation)
+                        {
                             ++history_records;
-                        history.push_back(std::move(line));
-                        while (!history.empty() &&
-                               (history_records > TerminalBuffer::kMaximumScrollbackLines ||
-                                history_bytes > budget)) {
-                            history_bytes -=
-                                sizeof(TerminalLine) + history.front().cells.storage_bytes();
-                            if (history.size() == 1 || !history[1].continuation)
+                        }
+                        arHistory.push_back(std::move(tLine));
+                        while (!arHistory.empty() &&
+                               (history_records > TerminalBuffer::kMaximumScrollbackLines || history_bytes > tBudget))
+                        {
+                            history_bytes -= sizeof(TerminalLine) + arHistory.front().cells.storage_bytes();
+                            if (arHistory.size() == 1 || !arHistory[1].continuation)
+                            {
                                 --history_records;
-                            history.pop_front();
+                            }
+                            arHistory.pop_front();
                         }
                     }
-                    visible.pop_front();
+                    arVisible.pop_front();
                 }
-                row = Row{std::vector<VTermScreenCell>(r.cols, blank), 0, wrapped};
+                tRow = TRow{std::vector<VTermScreenCell>(tR.cols, tBlank), 0, bWrapped};
             };
             // 每个源行都保留显式空格，只有未使用的格和宽字符折行补位不计入逻辑长度。
-            const auto source_row = [&](int used, bool continuation, auto get_cell, int anchor) {
-                if (started && !continuation)
-                    finish(false);
-                if (!started) {
-                    started = true;
-                    row.continuation = continuation;
+            const auto tSourceRow = [&](int nUsed, bool bContinuation, auto tGetCell, int nAnchor)
+            {
+                if (started && !bContinuation)
+                {
+                    tFinish(false);
                 }
-                int col = 0;
-                while (col < used) {
-                    auto cell = get_cell(col);
-                    if (cell.chars[0] == UINT32_MAX) {
-                        ++col;
+                if (!started)
+                {
+                    started = true;
+                    tRow.m_bContinuation = bContinuation;
+                }
+                int nCol = 0;
+                while (nCol < nUsed)
+                {
+                    auto tCell = tGetCell(nCol);
+                    if (tCell.chars[0] == UINT32_MAX)
+                    {
+                        ++nCol;
                         continue;
                     }
-                    const int width = std::clamp<int>(cell.width, 1, std::min(2, r.cols));
-                    if (row.used + width > r.cols) {
-                        row.padding = row.used < r.cols;
-                        finish(true);
+                    const int nWidth = std::clamp<int>(tCell.width, 1, std::min(2, tR.cols));
+                    if (tRow.m_nUsed + nWidth > tR.cols)
+                    {
+                        tRow.m_bPadding = tRow.m_nUsed < tR.cols;
+                        tFinish(true);
                     }
-                    if (anchor >= col && anchor < col + width) {
-                        mark_cursor();
-                        cursor_col += anchor - col;
+                    if (nAnchor >= nCol && nAnchor < nCol + nWidth)
+                    {
+                        tMarkCursor();
+                        cursor_col += nAnchor - nCol;
                     }
-                    cell.width = static_cast<char>(width);
-                    row.cells[row.used++] = cell;
-                    if (width == 2) {
-                        auto tail = cell;
-                        tail.chars[0] = UINT32_MAX;
-                        tail.chars[1] = 0;
-                        tail.width = 1;
-                        row.cells[row.used++] = tail;
+                    tCell.width = static_cast<char>(nWidth);
+                    tRow.m_arCells[tRow.m_nUsed++] = tCell;
+                    if (nWidth == 2)
+                    {
+                        auto tTail = tCell;
+                        tTail.chars[0] = UINT32_MAX;
+                        tTail.chars[1] = 0;
+                        tTail.width = 1;
+                        tRow.m_arCells[tRow.m_nUsed++] = tTail;
                     }
-                    col += std::max<int>(1, cell.width);
+                    nCol += std::max<int>(1, tCell.width);
                 }
-                if (anchor >= used) {
+                if (nAnchor >= nUsed)
+                {
                     // 光标可由Tab/CSI移入未写入的空白列，空白偏移也必须跨行重排。
-                    while (anchor > used) {
-                        if (row.used == r.cols)
-                            finish(true);
-                        ++row.used;
-                        --anchor;
+                    while (nAnchor > nUsed)
+                    {
+                        if (tRow.m_nUsed == tR.cols)
+                        {
+                            tFinish(true);
+                        }
+                        ++tRow.m_nUsed;
+                        --nAnchor;
                     }
-                    mark_cursor();
+                    tMarkCursor();
                 }
             };
-            for (const auto& line : self.fallback.scrollback()) {
-                int used = SafeInt(line.cells.size());
-                while (used > 0 && !line.wrapped && line.cells[used - 1].codepoint == 0 &&
-                       line.cells[used - 1].attributes == CellAttributes{})
-                    --used;
-                source_row(
-                    used,
-                    line.continuation,
-                    [&](int col) {
-                        return NativeCell(line.cells[col]);
+            for (const auto &tLine : tSelf.m_tFallback.scrollback())
+            {
+                int nUsed = SafeInt(tLine.cells.size());
+                while (nUsed > 0 && !tLine.wrapped && tLine.cells[nUsed - 1].codepoint == 0 &&
+                       tLine.cells[nUsed - 1].attributes == CellAttributes{})
+                {
+                    --nUsed;
+                }
+                tSourceRow(
+                    nUsed,
+                    tLine.continuation,
+                    [&](int nCol)
+                    {
+                        return NativeCell(tLine.cells[nCol]);
                     },
                     -1);
             }
-            int last = std::clamp(r.cursor.row, 0, r.old_rows - 1);
-            for (int line = last + 1; line < r.old_rows; ++line)
-                for (int col = 0; col < r.old_cols; ++col)
-                    if (!EmptyNativeCell(r.old_cells[line * r.old_cols + col])) {
-                        last = line;
+            int nLast = std::clamp(tR.cursor.row, 0, tR.old_rows - 1);
+            for (int nLine = nLast + 1; nLine < tR.old_rows; ++nLine)
+            {
+                for (int nCol = 0; nCol < tR.old_cols; ++nCol)
+                {
+                    if (!EmptyNativeCell(tR.old_cells[nLine * tR.old_cols + nCol]))
+                    {
+                        nLast = nLine;
                         break;
                     }
-            for (int line = 0; line <= last; ++line) {
-                const auto* cells = r.old_cells + line * r.old_cols;
-                const bool continuation = r.old_lineinfo && r.old_lineinfo[line].continuation;
-                const bool wrapped = line + 1 < r.old_rows && r.old_lineinfo &&
-                                     r.old_lineinfo[line + 1].continuation;
-                const bool padding = r.old_lineinfo && r.old_lineinfo[line].reflow_padding &&
-                                     EmptyNativeCell(cells[r.old_cols - 1]);
-                int used = r.old_cols - (padding ? 1 : 0);
-                if (!wrapped)
-                    while (used && EmptyNativeCell(cells[used - 1]))
-                        --used;
-                const int anchor = line == r.cursor.row ? r.cursor.col + r.cursor_phantom : -1;
-                source_row(
-                    used,
-                    continuation,
-                    [&](int col) {
-                        return cells[col];
+                }
+            }
+            for (int nLine = 0; nLine <= nLast; ++nLine)
+            {
+                const auto *pCells = tR.old_cells + nLine * tR.old_cols;
+                const bool bContinuation = tR.old_lineinfo && tR.old_lineinfo[nLine].continuation;
+                const bool bWrapped =
+                    nLine + 1 < tR.old_rows && tR.old_lineinfo && tR.old_lineinfo[nLine + 1].continuation;
+                const bool bPadding = tR.old_lineinfo && tR.old_lineinfo[nLine].reflow_padding &&
+                                      EmptyNativeCell(pCells[tR.old_cols - 1]);
+                int nUsed = tR.old_cols - (bPadding ? 1 : 0);
+                if (!bWrapped)
+                {
+                    while (nUsed && EmptyNativeCell(pCells[nUsed - 1]))
+                    {
+                        --nUsed;
+                    }
+                }
+                const int nAnchor = nLine == tR.cursor.row ? tR.cursor.col + tR.cursor_phantom : -1;
+                tSourceRow(
+                    nUsed,
+                    bContinuation,
+                    [&](int nCol)
+                    {
+                        return pCells[nCol];
                     },
-                    anchor);
+                    nAnchor);
             }
-            finish(false);
-            std::fill(r.cells, r.cells + r.rows * r.cols, blank);
-            std::fill(r.lineinfo, r.lineinfo + r.rows, VTermLineInfo{});
-            int line = 0;
-            for (const auto& output : visible) {
-                std::copy(output.cells.begin(), output.cells.end(), r.cells + line * r.cols);
-                r.lineinfo[line].continuation = output.continuation;
-                r.lineinfo[line].reflow_padding = output.padding;
-                ++line;
+            tFinish(false);
+            std::fill(tR.cells, tR.cells + tR.rows * tR.cols, tBlank);
+            std::fill(tR.lineinfo, tR.lineinfo + tR.rows, VTermLineInfo{});
+            int nLine = 0;
+            for (const auto &tOutput : arVisible)
+            {
+                std::copy(tOutput.m_arCells.begin(), tOutput.m_arCells.end(), tR.cells + nLine * tR.cols);
+                tR.lineinfo[nLine].continuation = tOutput.m_bContinuation;
+                tR.lineinfo[nLine].reflow_padding = tOutput.m_bPadding;
+                ++nLine;
             }
-            const auto screen_start = emitted_rows - visible.size();
-            r.cursor.row = cursor_found && cursor_row >= screen_start
-                               ? static_cast<int>(cursor_row - screen_start)
-                               : 0;
-            r.cursor.row = std::clamp(r.cursor.row, 0, r.rows - 1);
-            r.cursor.col = std::clamp(cursor_col, 0, r.cols - 1);
-            r.cursor_phantom = cursor_phantom;
-            self.fallback.replace_scrollback(std::move(history));
+            const auto tScreenStart = emitted_rows - arVisible.size();
+            tR.cursor.row =
+                cursor_found && nCursorRow >= tScreenStart ? static_cast<int>(nCursorRow - tScreenStart) : 0;
+            tR.cursor.row = std::clamp(tR.cursor.row, 0, tR.rows - 1);
+            tR.cursor.col = std::clamp(cursor_col, 0, tR.cols - 1);
+            tR.cursor_phantom = cursor_phantom;
+            tSelf.m_tFallback.replace_scrollback(std::move(arHistory));
             return 1;
-        } catch (...) {
+        }
+        catch (...)
+        {
             // 分配失败不提交历史；原有VT路径仍可保留旧屏幕，异常不能穿过C回调。
             return 0;
         }
     }
 };
 
-LibVTermAdapter::LibVTermAdapter(std::size_t rows, std::size_t columns)
-    : impl_(std::make_unique<Impl>(rows, columns)) {}
+LibVTermAdapter::LibVTermAdapter(std::size_t nRows, std::size_t nColumns)
+    : m_pImpl(std::make_unique<Impl>(nRows, nColumns))
+{
+}
 LibVTermAdapter::~LibVTermAdapter() = default;
-LibVTermAdapter::LibVTermAdapter(LibVTermAdapter&&) noexcept = default;
-LibVTermAdapter& LibVTermAdapter::operator=(LibVTermAdapter&&) noexcept = default;
+LibVTermAdapter::LibVTermAdapter(LibVTermAdapter &&) noexcept = default;
+LibVTermAdapter &LibVTermAdapter::operator=(LibVTermAdapter &&) noexcept = default;
 
-void LibVTermAdapter::feed(std::string_view bytes) {
+void LibVTermAdapter::feed(std::string_view sBytes)
+{
     // The fallback pass retains bounded scrollback and rejects dangerous
     // controls. libvterm remains authoritative for the visible screen.
-    impl_->fallback.feed(bytes);
-    if (impl_->terminal) {
-        impl_->WriteInput(bytes);
-        impl_->FlushRefresh();
-    } else {
-        impl_->full_damage = true;
+    m_pImpl->m_tFallback.feed(sBytes);
+    if (m_pImpl->m_pTerminal)
+    {
+        m_pImpl->WriteInput(sBytes);
+        m_pImpl->FlushRefresh();
+    }
+    else
+    {
+        m_pImpl->m_bFullDamage = true;
     }
 }
 
-void LibVTermAdapter::discard_incomplete_text() noexcept {
+void LibVTermAdapter::discard_incomplete_text() noexcept
+{
     // WriteInput只向native提交完整UTF-8码点，因此无需重置libvterm，也不能用CAN
     // 吞掉合法的未完ANSI串。旧字符仅可能在这两个有界解码尾部中。
-    impl_->pending_utf8_input.clear();
-    impl_->fallback.discard_incomplete_text();
+    m_pImpl->m_sPendingUtf8Input.clear();
+    m_pImpl->m_tFallback.discard_incomplete_text();
 }
 
-std::string LibVTermAdapter::take_output() {
-    if (!impl_->terminal) {
+std::string LibVTermAdapter::take_output()
+{
+    if (!m_pImpl->m_pTerminal)
+    {
         return {};
     }
-    constexpr std::size_t kMaximumResponseBytes = 64U * 1024U;
-    std::string output;
-    output.reserve(
-        (std::min)(vterm_output_get_buffer_current(impl_->terminal), kMaximumResponseBytes));
-    char buffer[4096]{};
-    while (output.size() < kMaximumResponseBytes) {
-        const std::size_t available = kMaximumResponseBytes - output.size();
-        const std::size_t count =
-            vterm_output_read(impl_->terminal, buffer, (std::min)(available, sizeof(buffer)));
-        if (count == 0) {
+    constexpr std::size_t nKMaximumResponseBytes = 64U * 1024U;
+    std::string sOutput;
+    sOutput.reserve((std::min)(vterm_output_get_buffer_current(m_pImpl->m_pTerminal), nKMaximumResponseBytes));
+    char chBuffer[4096]{};
+    while (sOutput.size() < nKMaximumResponseBytes)
+    {
+        const std::size_t nAvailable = nKMaximumResponseBytes - sOutput.size();
+        const std::size_t nCount =
+            vterm_output_read(m_pImpl->m_pTerminal, chBuffer, (std::min)(nAvailable, sizeof(chBuffer)));
+        if (nCount == 0)
+        {
             break;
         }
-        output.append(buffer, count);
+        sOutput.append(chBuffer, nCount);
     }
-    return output;
+    return sOutput;
 }
 
-void LibVTermAdapter::resize(std::size_t rows, std::size_t columns) {
-    rows = std::max<std::size_t>(1, rows);
-    columns = std::max<std::size_t>(1, columns);
-    if (impl_->terminal) {
-        impl_->full_damage = true;
-        vterm_set_size(impl_->terminal, Impl::SafeInt(rows), Impl::SafeInt(columns));
-        vterm_screen_flush_damage(impl_->vterm_screen);
-        impl_->QueueRefresh(0, Impl::SafeInt(rows));
-        impl_->FlushRefresh();
-        impl_->UpdateLineInfo();
-    } else {
-        impl_->fallback.resize(rows, columns);
-        impl_->full_damage = true;
+void LibVTermAdapter::resize(std::size_t nRows, std::size_t nColumns)
+{
+    nRows = std::max<std::size_t>(1, nRows);
+    nColumns = std::max<std::size_t>(1, nColumns);
+    if (m_pImpl->m_pTerminal)
+    {
+        m_pImpl->m_bFullDamage = true;
+        vterm_set_size(m_pImpl->m_pTerminal, Impl::SafeInt(nRows), Impl::SafeInt(nColumns));
+        vterm_screen_flush_damage(m_pImpl->m_pVtermScreen);
+        m_pImpl->QueueRefresh(0, Impl::SafeInt(nRows));
+        m_pImpl->FlushRefresh();
+        m_pImpl->UpdateLineInfo();
+    }
+    else
+    {
+        m_pImpl->m_tFallback.resize(nRows, nColumns);
+        m_pImpl->m_bFullDamage = true;
     }
 }
 
-void LibVTermAdapter::synchronize_cursor_row() {
-    if (!impl_->vterm_screen || impl_->rows == 0 || impl_->columns == 0) {
+void LibVTermAdapter::synchronize_cursor_row()
+{
+    if (!m_pImpl->m_pVtermScreen || m_pImpl->m_nRows == 0 || m_pImpl->m_nColumns == 0)
+    {
         return;
     }
-    const int row = static_cast<int>(std::min(impl_->cursor.row, impl_->rows - 1));
-    impl_->Refresh(VTermRect{row, row + 1, 0, Impl::SafeInt(impl_->columns)});
-    impl_->MarkRows(row, row + 1);
+    const int nRow = static_cast<int>(std::min(m_pImpl->m_tCursor.row, m_pImpl->m_nRows - 1));
+    m_pImpl->Refresh(VTermRect{nRow, nRow + 1, 0, Impl::SafeInt(m_pImpl->m_nColumns)});
+    m_pImpl->MarkRows(nRow, nRow + 1);
 }
 
-TerminalDamage LibVTermAdapter::take_damage() {
-    TerminalDamage result;
-    result.full = std::exchange(impl_->full_damage, false);
-    if (!result.full) {
-        for (std::size_t row = 0; row < impl_->dirty_rows.size(); ++row) {
-            if (impl_->dirty_rows[row]) {
-                result.rows.push_back(row);
+TerminalDamage LibVTermAdapter::take_damage()
+{
+    TerminalDamage tResult;
+    tResult.full = std::exchange(m_pImpl->m_bFullDamage, false);
+    if (!tResult.full)
+    {
+        for (std::size_t nRow = 0; nRow < m_pImpl->m_arDirtyRows.size(); ++nRow)
+        {
+            if (m_pImpl->m_arDirtyRows[nRow])
+            {
+                tResult.rows.push_back(nRow);
             }
         }
     }
-    std::fill(impl_->dirty_rows.begin(), impl_->dirty_rows.end(), static_cast<unsigned char>(0));
-    return result;
+    std::fill(m_pImpl->m_arDirtyRows.begin(), m_pImpl->m_arDirtyRows.end(), static_cast<unsigned char>(0));
+    return tResult;
 }
 
-void LibVTermAdapter::set_event_callback(TerminalEventCallback callback) {
-    impl_->fallback.set_event_callback(std::move(callback));
+void LibVTermAdapter::set_event_callback(TerminalEventCallback tCallback)
+{
+    m_pImpl->m_tFallback.set_event_callback(std::move(tCallback));
 }
-void LibVTermAdapter::set_scrollback_byte_limit(const std::size_t bytes) {
-    impl_->fallback.set_scrollback_byte_limit(bytes);
-}
-
-std::size_t LibVTermAdapter::rows() const noexcept {
-    return impl_->rows;
+void LibVTermAdapter::set_scrollback_byte_limit(const std::size_t nBytes)
+{
+    m_pImpl->m_tFallback.set_scrollback_byte_limit(nBytes);
 }
 
-std::size_t LibVTermAdapter::columns() const noexcept {
-    return impl_->columns;
+std::size_t LibVTermAdapter::rows() const noexcept
+{
+    return m_pImpl->m_nRows;
 }
 
-const std::vector<TerminalLine>& LibVTermAdapter::screen() const noexcept {
-    return impl_->terminal ? impl_->visible : impl_->fallback.screen();
+std::size_t LibVTermAdapter::columns() const noexcept
+{
+    return m_pImpl->m_nColumns;
 }
 
-CursorPosition LibVTermAdapter::cursor() const noexcept {
-    return impl_->terminal ? impl_->cursor : impl_->fallback.cursor();
+const std::vector<TerminalLine> &LibVTermAdapter::screen() const noexcept
+{
+    return m_pImpl->m_pTerminal ? m_pImpl->m_arVisible : m_pImpl->m_tFallback.screen();
 }
 
-const TerminalBuffer& LibVTermAdapter::fallback_state() const noexcept {
-    return impl_->fallback;
+CursorPosition LibVTermAdapter::cursor() const noexcept
+{
+    return m_pImpl->m_pTerminal ? m_pImpl->m_tCursor : m_pImpl->m_tFallback.cursor();
+}
+
+const TerminalBuffer &LibVTermAdapter::fallback_state() const noexcept
+{
+    return m_pImpl->m_tFallback;
 }
 
 #ifdef SLINK_TERMINAL_MODEL_TESTS
-bool LibVTermAdapter::pop_native_history_for_tests(std::size_t columns,
-                                                   void* cells,
-                                                   int& continuation) noexcept {
-    return Impl::OnScrollbackPop(Impl::SafeInt(columns),
-                                 static_cast<VTermScreenCell*>(cells),
-                                 &continuation,
-                                 impl_.get()) != 0;
+bool LibVTermAdapter::pop_native_history_for_tests(std::size_t nColumns, void *pCells, int &nContinuation) noexcept
+{
+    return Impl::OnScrollbackPop(
+               Impl::SafeInt(nColumns), static_cast<VTermScreenCell *>(pCells), &nContinuation, m_pImpl.get()) != 0;
 }
 
-std::size_t LibVTermAdapter::take_refreshed_cell_count_for_tests() noexcept {
-    return std::exchange(impl_->refreshed_cell_count, std::size_t{});
+std::size_t LibVTermAdapter::take_refreshed_cell_count_for_tests() noexcept
+{
+    return std::exchange(m_pImpl->m_nRefreshedCellCount, std::size_t{});
 }
 #endif
 

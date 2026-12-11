@@ -20,17 +20,20 @@
 #include <utility>
 #include <vector>
 
-namespace SLink::app {
-namespace {
+namespace SLink::app
+{
+namespace
+{
 
-constexpr std::uint32_t kProtocolMagic = 0x4B4E4C53U; // SLNK
-constexpr std::uint32_t kProtocolVersion = 2;
-constexpr wchar_t kPipePrefix[] = LR"(\\.\pipe\SLink.Firewall.)";
-constexpr wchar_t kRulePrefix[] = L"SLink Port Forward ";
-constexpr wchar_t kRuleGroup[] = L"SLink";
-constexpr DWORD kIpcTimeoutMs = 15'000;
+constexpr std::uint32_t nKProtocolMagic = 0x4B4E4C53U; // SLNK
+constexpr std::uint32_t nKProtocolVersion = 2;
+constexpr wchar_t chKPipePrefix[] = LR"(\\.\pipe\SLink.Firewall.)";
+constexpr wchar_t chKRulePrefix[] = L"SLink Port Forward ";
+constexpr wchar_t chKRuleGroup[] = L"SLink";
+constexpr DWORD nKIpcTimeoutMs = 15'000;
 
-enum class HelperOperation : std::uint32_t {
+enum class HelperOperation : std::uint32_t
+{
     initialize = 1,
     add_rule = 2,
     remove_rule = 3,
@@ -39,1010 +42,1299 @@ enum class HelperOperation : std::uint32_t {
     cleanup_recovery_rule = 6,
 };
 
-struct HelperRequest {
-    std::uint32_t magic{kProtocolMagic};
-    std::uint32_t version{kProtocolVersion};
-    HelperOperation operation{HelperOperation::initialize};
-    std::uint16_t local_port{};
-    std::uint16_t reserved{};
-    wchar_t cleanup_session[33]{};
+struct THelperRequest
+{
+    std::uint32_t m_nMagic{nKProtocolMagic};
+    std::uint32_t m_nVersion{nKProtocolVersion};
+    HelperOperation m_tOperation{HelperOperation::initialize};
+    std::uint16_t m_nLocalPort{};
+    std::uint16_t m_nReserved{};
+    wchar_t m_chCleanupSession[33]{};
 };
 
-struct HelperResponse {
-    std::uint32_t magic{kProtocolMagic};
-    std::uint32_t version{kProtocolVersion};
-    std::int32_t result{};
-    std::uint32_t enabled{};
-    std::uint32_t cleanup_confirmed{};
-    wchar_t message[192]{};
+struct THelperResponse
+{
+    std::uint32_t m_nMagic{nKProtocolMagic};
+    std::uint32_t m_nVersion{nKProtocolVersion};
+    std::int32_t m_nResult{};
+    std::uint32_t m_nEnabled{};
+    std::uint32_t m_nCleanupConfirmed{};
+    wchar_t m_chMessage[192]{};
 };
 
-static_assert(std::is_trivially_copyable_v<HelperRequest>);
-static_assert(std::is_trivially_copyable_v<HelperResponse>);
+static_assert(std::is_trivially_copyable_v<THelperRequest>);
+static_assert(std::is_trivially_copyable_v<THelperResponse>);
 
-template <typename T> class ComPtr final {
+template <typename T> class CComPtr final
+{
 public:
-    ComPtr() = default;
-    ~ComPtr() {
+    CComPtr() = default;
+    ~CComPtr()
+    {
         Reset();
     }
-    ComPtr(const ComPtr&) = delete;
-    ComPtr& operator=(const ComPtr&) = delete;
-    ComPtr(ComPtr&& other) noexcept : value_(std::exchange(other.value_, nullptr)) {}
-    ComPtr& operator=(ComPtr&& other) noexcept {
-        if (this != &other) {
+    CComPtr(const CComPtr &) = delete;
+    CComPtr &operator=(const CComPtr &) = delete;
+    CComPtr(CComPtr &&tOther) noexcept : m_pValue(std::exchange(tOther.m_pValue, nullptr))
+    {
+    }
+    CComPtr &operator=(CComPtr &&tOther) noexcept
+    {
+        if (this != &tOther)
+        {
             Reset();
-            value_ = std::exchange(other.value_, nullptr);
+            m_pValue = std::exchange(tOther.m_pValue, nullptr);
         }
         return *this;
     }
-    T* operator->() const noexcept {
-        return value_;
+    T *operator->() const noexcept
+    {
+        return m_pValue;
     }
-    T* get() const noexcept {
-        return value_;
+    T *Get() const noexcept
+    {
+        return m_pValue;
     }
-    T** put() noexcept {
+    T **Put() noexcept
+    {
         Reset();
-        return &value_;
+        return &m_pValue;
     }
-    explicit operator bool() const noexcept {
-        return value_ != nullptr;
+    explicit operator bool() const noexcept
+    {
+        return m_pValue != nullptr;
     }
-    void Reset() noexcept {
-        if (value_)
-            value_->Release();
-        value_ = nullptr;
+    void Reset() noexcept
+    {
+        if (m_pValue)
+        {
+            m_pValue->Release();
+        }
+        m_pValue = nullptr;
     }
 
 private:
-    T* value_{};
+    T *m_pValue{};
 };
 
-class UniqueHandle final {
+class CUniqueHandle final
+{
 public:
-    UniqueHandle() = default;
-    explicit UniqueHandle(HANDLE value) : value_(value) {}
-    ~UniqueHandle() {
+    CUniqueHandle() = default;
+    explicit CUniqueHandle(HANDLE hValue) : m_hValue(hValue)
+    {
+    }
+    ~CUniqueHandle()
+    {
         Reset();
     }
-    UniqueHandle(const UniqueHandle&) = delete;
-    UniqueHandle& operator=(const UniqueHandle&) = delete;
-    UniqueHandle(UniqueHandle&& other) noexcept : value_(std::exchange(other.value_, nullptr)) {}
-    UniqueHandle& operator=(UniqueHandle&& other) noexcept {
-        if (this != &other) {
+    CUniqueHandle(const CUniqueHandle &) = delete;
+    CUniqueHandle &operator=(const CUniqueHandle &) = delete;
+    CUniqueHandle(CUniqueHandle &&tOther) noexcept : m_hValue(std::exchange(tOther.m_hValue, nullptr))
+    {
+    }
+    CUniqueHandle &operator=(CUniqueHandle &&tOther) noexcept
+    {
+        if (this != &tOther)
+        {
             Reset();
-            value_ = std::exchange(other.value_, nullptr);
+            m_hValue = std::exchange(tOther.m_hValue, nullptr);
         }
         return *this;
     }
-    HANDLE get() const noexcept {
-        return value_;
+    HANDLE Get() const noexcept
+    {
+        return m_hValue;
     }
-    HANDLE release() noexcept {
-        return std::exchange(value_, nullptr);
+    HANDLE release() noexcept
+    {
+        return std::exchange(m_hValue, nullptr);
     }
-    explicit operator bool() const noexcept {
-        return value_ && value_ != INVALID_HANDLE_VALUE;
+    explicit operator bool() const noexcept
+    {
+        return m_hValue && m_hValue != INVALID_HANDLE_VALUE;
     }
-    void Reset(HANDLE value = nullptr) noexcept {
-        if (value_ && value_ != INVALID_HANDLE_VALUE)
-            CloseHandle(value_);
-        value_ = value;
+    void Reset(HANDLE hValue = nullptr) noexcept
+    {
+        if (m_hValue && m_hValue != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(m_hValue);
+        }
+        m_hValue = hValue;
     }
 
 private:
-    HANDLE value_{};
+    HANDLE m_hValue{};
 };
 
-std::wstring WindowsMessage(HRESULT result) {
-    wchar_t* raw{};
-    const DWORD size = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
-                                          FORMAT_MESSAGE_IGNORE_INSERTS,
-                                      nullptr,
-                                      static_cast<DWORD>(result),
-                                      0,
-                                      reinterpret_cast<wchar_t*>(&raw),
-                                      0,
-                                      nullptr);
-    std::wstring text = size && raw ? std::wstring(raw, size) : L"Windows 防火墙操作失败。";
-    if (raw)
-        LocalFree(raw);
-    while (!text.empty() &&
-           (text.back() == L'\r' || text.back() == L'\n' || iswspace(text.back()))) {
-        text.pop_back();
+std::wstring WindowsMessage(HRESULT tResult)
+{
+    wchar_t *pRaw{};
+    const DWORD nSize =
+        FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                       nullptr,
+                       static_cast<DWORD>(tResult),
+                       0,
+                       reinterpret_cast<wchar_t *>(&pRaw),
+                       0,
+                       nullptr);
+    std::wstring sText = nSize && pRaw ? std::wstring(pRaw, nSize) : L"Windows 防火墙操作失败。";
+    if (pRaw)
+    {
+        LocalFree(pRaw);
     }
-    return text;
-}
-
-void SetResponseMessage(HelperResponse& response, std::wstring_view text) {
-    const std::size_t count = std::min(text.size(), std::size(response.message) - 1);
-    std::copy_n(text.data(), count, response.message);
-    response.message[count] = L'\0';
-}
-
-std::wstring ExecutablePath() {
-    std::wstring path(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (length == 0 || length >= path.size())
-        return {};
-    path.resize(length);
-    return path;
-}
-
-std::wstring MakeSessionId() {
-    GUID id{};
-    if (FAILED(CoCreateGuid(&id)))
-        return {};
-    wchar_t value[40]{};
-    if (StringFromGUID2(id, value, static_cast<int>(std::size(value))) <= 0)
-        return {};
-    std::wstring result;
-    result.reserve(32);
-    for (const wchar_t ch : std::wstring_view(value)) {
-        if (iswxdigit(ch))
-            result.push_back(static_cast<wchar_t>(towlower(ch)));
+    while (!sText.empty() && (sText.back() == L'\r' || sText.back() == L'\n' || iswspace(sText.back())))
+    {
+        sText.pop_back();
     }
-    return result.size() == 32 ? result : std::wstring{};
+    return sText;
 }
 
-bool ValidSessionId(std::wstring_view value) {
-    return value.size() == 32 && std::ranges::all_of(value, [](wchar_t ch) {
-               return iswxdigit(ch);
-           });
+void SetResponseMessage(THelperResponse &tResponse, std::wstring_view sText)
+{
+    const std::size_t nCount = std::min(sText.size(), std::size(tResponse.m_chMessage) - 1);
+    std::copy_n(sText.data(), nCount, tResponse.m_chMessage);
+    tResponse.m_chMessage[nCount] = L'\0';
 }
 
-std::wstring RuleName(std::wstring_view session, std::uint16_t port) {
-    return std::wstring(kRulePrefix) + std::wstring(session) + L" " + std::to_wstring(port);
+std::wstring ExecutablePath()
+{
+    std::wstring sPath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, sPath.data(), static_cast<DWORD>(sPath.size()));
+    if (length == 0 || length >= sPath.size())
+    {
+        return {};
+    }
+    sPath.resize(length);
+    return sPath;
 }
 
-std::wstring SessionMutexName(std::wstring_view session) {
-    return L"Local\\SLink.Firewall.Session." + std::wstring(session);
+std::wstring MakeSessionId()
+{
+    GUID tId{};
+    if (FAILED(CoCreateGuid(&tId)))
+    {
+        return {};
+    }
+    wchar_t chValue[40]{};
+    if (StringFromGUID2(tId, chValue, static_cast<int>(std::size(chValue))) <= 0)
+    {
+        return {};
+    }
+    std::wstring sResult;
+    sResult.reserve(32);
+    for (const wchar_t chCh : std::wstring_view(chValue))
+    {
+        if (iswxdigit(chCh))
+        {
+            sResult.push_back(static_cast<wchar_t>(towlower(chCh)));
+        }
+    }
+    return sResult.size() == 32 ? sResult : std::wstring{};
+}
+
+bool ValidSessionId(std::wstring_view sValue)
+{
+    return sValue.size() == 32 && std::ranges::all_of(sValue,
+                                                      [](wchar_t chCh)
+                                                      {
+                                                          return iswxdigit(chCh);
+                                                      });
+}
+
+std::wstring RuleName(std::wstring_view sSession, std::uint16_t nPort)
+{
+    return std::wstring(chKRulePrefix) + std::wstring(sSession) + L" " + std::to_wstring(nPort);
+}
+
+std::wstring SessionMutexName(std::wstring_view sSession)
+{
+    return L"Local\\SLink.Firewall.Session." + std::wstring(sSession);
 }
 
 // 访问被拒绝等错误不能解释为会话不存在，否则会误删仍在使用的其他实例规则。
-bool SessionDefinitelyInactive(std::wstring_view session) {
-    UniqueHandle active(OpenMutexW(SYNCHRONIZE, FALSE, SessionMutexName(session).c_str()));
-    return !active && GetLastError() == ERROR_FILE_NOT_FOUND;
+bool SessionDefinitelyInactive(std::wstring_view sSession)
+{
+    CUniqueHandle tActive(OpenMutexW(SYNCHRONIZE, FALSE, SessionMutexName(sSession).c_str()));
+    return !tActive && GetLastError() == ERROR_FILE_NOT_FOUND;
 }
 
 // 先完整、可靠地枚举，再开始删除。枚举中断、接口/名称读取失败均不能返回成功。
 template <typename Next, typename ReadName>
-HRESULT CollectRuleNames(Next next, ReadName read_name, std::vector<std::wstring>& names) {
-    for (;;) {
-        const HRESULT result = next();
-        if (result == S_FALSE)
+HRESULT CollectRuleNames(Next tNext, ReadName tReadName, std::vector<std::wstring> &arNames)
+{
+    for (;;)
+    {
+        const HRESULT tResult = tNext();
+        if (tResult == S_FALSE)
+        {
             return S_OK;
-        if (result != S_OK)
-            return FAILED(result) ? result : E_UNEXPECTED;
-        std::wstring name;
-        const HRESULT read = read_name(name);
-        if (read != S_OK)
-            return FAILED(read) ? read : E_UNEXPECTED;
-        names.push_back(std::move(name));
+        }
+        if (tResult != S_OK)
+        {
+            return FAILED(tResult) ? tResult : E_UNEXPECTED;
+        }
+        std::wstring sName;
+        const HRESULT tRead = tReadName(sName);
+        if (tRead != S_OK)
+        {
+            return FAILED(tRead) ? tRead : E_UNEXPECTED;
+        }
+        arNames.push_back(std::move(sName));
     }
 }
 
-class FirewallPolicy final {
+class CFirewallPolicy final
+{
 public:
-    HRESULT Open() {
-        if (rules_)
+    HRESULT Open()
+    {
+        if (m_tRules)
+        {
             return S_OK;
-        HRESULT result = CoCreateInstance(__uuidof(NetFwPolicy2),
-                                          nullptr,
-                                          CLSCTX_INPROC_SERVER,
-                                          __uuidof(INetFwPolicy2),
-                                          reinterpret_cast<void**>(policy_.put()));
-        if (FAILED(result))
-            return result;
-        return policy_->get_Rules(rules_.put());
+        }
+        HRESULT tResult = CoCreateInstance(__uuidof(NetFwPolicy2),
+                                           nullptr,
+                                           CLSCTX_INPROC_SERVER,
+                                           __uuidof(INetFwPolicy2),
+                                           reinterpret_cast<void **>(m_tPolicy.Put()));
+        if (FAILED(tResult))
+        {
+            return tResult;
+        }
+        return m_tPolicy->get_Rules(m_tRules.Put());
     }
 
-    HRESULT Add(std::wstring_view session, std::uint16_t port) {
-        HRESULT result = Open();
-        if (FAILED(result))
-            return result;
-        ComPtr<INetFwRule> rule;
-        result = CoCreateInstance(__uuidof(NetFwRule),
-                                  nullptr,
-                                  CLSCTX_INPROC_SERVER,
-                                  __uuidof(INetFwRule),
-                                  reinterpret_cast<void**>(rule.put()));
-        if (FAILED(result))
-            return result;
+    HRESULT Add(std::wstring_view sSession, std::uint16_t nPort)
+    {
+        HRESULT tResult = Open();
+        if (FAILED(tResult))
+        {
+            return tResult;
+        }
+        CComPtr<INetFwRule> tRule;
+        tResult = CoCreateInstance(__uuidof(NetFwRule),
+                                   nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   __uuidof(INetFwRule),
+                                   reinterpret_cast<void **>(tRule.Put()));
+        if (FAILED(tResult))
+        {
+            return tResult;
+        }
 
-        const std::wstring name = RuleName(session, port);
-        const std::wstring port_text = std::to_wstring(port);
-        const std::wstring executable = ExecutablePath();
-        if (executable.empty())
+        const std::wstring sName = RuleName(sSession, nPort);
+        const std::wstring sPortText = std::to_wstring(nPort);
+        const std::wstring sExecutable = ExecutablePath();
+        if (sExecutable.empty())
+        {
             return E_UNEXPECTED;
+        }
 
-        const auto set_string = [](auto setter, std::wstring_view value) {
-            BSTR text = SysAllocStringLen(value.data(), static_cast<UINT>(value.size()));
-            if (!text)
+        const auto tSetString = [](auto tSetter, std::wstring_view sValue)
+        {
+            BSTR tText = SysAllocStringLen(sValue.data(), static_cast<UINT>(sValue.size()));
+            if (!tText)
+            {
                 return E_OUTOFMEMORY;
-            const HRESULT set_result = setter(text);
-            SysFreeString(text);
-            return set_result;
+            }
+            const HRESULT tSetResult = tSetter(tText);
+            SysFreeString(tText);
+            return tSetResult;
         };
-        if (FAILED(result = set_string(
-                       [&](BSTR text) {
-                           return rule->put_Name(text);
+        if (FAILED(tResult = tSetString(
+                       [&](BSTR tText)
+                       {
+                           return tRule->put_Name(tText);
                        },
-                       name)) ||
-            FAILED(result = set_string(
-                       [&](BSTR text) {
-                           return rule->put_Description(text);
+                       sName)) ||
+            FAILED(tResult = tSetString(
+                       [&](BSTR tText)
+                       {
+                           return tRule->put_Description(tText);
                        },
                        L"SLink 当前运行会话创建的临时端口转发规则")) ||
-            FAILED(result = set_string(
-                       [&](BSTR text) {
-                           return rule->put_ApplicationName(text);
+            FAILED(tResult = tSetString(
+                       [&](BSTR tText)
+                       {
+                           return tRule->put_ApplicationName(tText);
                        },
-                       executable))) {
-            return result;
+                       sExecutable)))
+        {
+            return tResult;
         }
 
         // LocalPorts is protocol-dependent. INetFwRule defaults to ANY and
         // returns E_INVALIDARG if the port list is assigned before TCP/UDP.
-        if (FAILED(result = rule->put_Protocol(NET_FW_IP_PROTOCOL_TCP)) ||
-            FAILED(result = set_string(
-                       [&](BSTR text) {
-                           return rule->put_LocalPorts(text);
+        if (FAILED(tResult = tRule->put_Protocol(NET_FW_IP_PROTOCOL_TCP)) ||
+            FAILED(tResult = tSetString(
+                       [&](BSTR tText)
+                       {
+                           return tRule->put_LocalPorts(tText);
                        },
-                       port_text)) ||
-            FAILED(result = set_string(
-                       [&](BSTR text) {
-                           return rule->put_RemoteAddresses(text);
+                       sPortText)) ||
+            FAILED(tResult = tSetString(
+                       [&](BSTR tText)
+                       {
+                           return tRule->put_RemoteAddresses(tText);
                        },
                        L"LocalSubnet")) ||
-            FAILED(result = set_string(
-                       [&](BSTR text) {
-                           return rule->put_Grouping(text);
+            FAILED(tResult = tSetString(
+                       [&](BSTR tText)
+                       {
+                           return tRule->put_Grouping(tText);
                        },
-                       kRuleGroup))) {
-            return result;
+                       chKRuleGroup)))
+        {
+            return tResult;
         }
-        if (FAILED(result = rule->put_Direction(NET_FW_RULE_DIR_IN)) ||
-            FAILED(result = rule->put_Action(NET_FW_ACTION_ALLOW)) ||
-            FAILED(result = rule->put_Profiles(NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE)) ||
-            FAILED(result = rule->put_EdgeTraversal(VARIANT_FALSE)) ||
-            FAILED(result = rule->put_Enabled(VARIANT_TRUE))) {
-            return result;
+        if (FAILED(tResult = tRule->put_Direction(NET_FW_RULE_DIR_IN)) ||
+            FAILED(tResult = tRule->put_Action(NET_FW_ACTION_ALLOW)) ||
+            FAILED(tResult = tRule->put_Profiles(NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE)) ||
+            FAILED(tResult = tRule->put_EdgeTraversal(VARIANT_FALSE)) ||
+            FAILED(tResult = tRule->put_Enabled(VARIANT_TRUE)))
+        {
+            return tResult;
         }
-        return rules_->Add(rule.get());
+        return m_tRules->Add(tRule.Get());
     }
 
-    HRESULT Remove(std::wstring_view session, std::uint16_t port) {
-        return RemoveByName(RuleName(session, port));
+    HRESULT Remove(std::wstring_view sSession, std::uint16_t nPort)
+    {
+        return RemoveByName(RuleName(sSession, nPort));
     }
 
-    HRESULT CleanupSession(std::wstring_view session) {
-        return RemoveMatching([&](std::wstring_view name) {
-            return name.starts_with(std::wstring(kRulePrefix) + std::wstring(session) + L" ");
-        });
+    HRESULT CleanupSession(std::wstring_view sSession)
+    {
+        return RemoveMatching(
+            [&](std::wstring_view sName)
+            {
+                return sName.starts_with(std::wstring(chKRulePrefix) + std::wstring(sSession) + L" ");
+            });
     }
 
-    HRESULT CleanupStaleSessions(std::wstring_view current_session) {
-        return RemoveMatching([&](std::wstring_view name) {
-            if (!name.starts_with(kRulePrefix))
-                return false;
-            const std::wstring_view rest = name.substr(std::size(kRulePrefix) - 1);
-            const std::size_t separator = rest.find(L' ');
-            if (separator == std::wstring_view::npos)
-                return false;
-            const std::wstring_view session = rest.substr(0, separator);
-            if (!ValidSessionId(session) || session == current_session)
-                return false;
-            return SessionDefinitelyInactive(session);
-        });
+    HRESULT CleanupStaleSessions(std::wstring_view sCurrentSession)
+    {
+        return RemoveMatching(
+            [&](std::wstring_view sName)
+            {
+                if (!sName.starts_with(chKRulePrefix))
+                {
+                    return false;
+                }
+                const std::wstring_view sRest = sName.substr(std::size(chKRulePrefix) - 1);
+                const std::size_t nSeparator = sRest.find(L' ');
+                if (nSeparator == std::wstring_view::npos)
+                {
+                    return false;
+                }
+                const std::wstring_view sSession = sRest.substr(0, nSeparator);
+                if (!ValidSessionId(sSession) || sSession == sCurrentSession)
+                {
+                    return false;
+                }
+                return SessionDefinitelyInactive(sSession);
+            });
     }
 
 private:
-    template <typename Predicate> HRESULT RemoveMatching(Predicate predicate) {
-        HRESULT result = Open();
-        if (FAILED(result))
-            return result;
-        ComPtr<IUnknown> unknown;
-        result = rules_->get__NewEnum(unknown.put());
-        if (FAILED(result))
-            return result;
-        ComPtr<IEnumVARIANT> values;
-        result =
-            unknown->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void**>(values.put()));
-        if (FAILED(result))
-            return result;
-
-        std::vector<std::wstring> names;
-        VARIANT value{};
-        VariantInit(&value);
-        ULONG fetched{};
-        result = CollectRuleNames(
-            [&] {
-                VariantClear(&value);
-                VariantInit(&value);
-                fetched = 0;
-                const auto status = values->Next(1, &value, &fetched);
-                if ((status == S_OK && fetched == 1) || (status == S_FALSE && fetched == 0))
-                    return status;
-                return FAILED(status) ? status : E_UNEXPECTED;
-            },
-            [&](std::wstring& name) -> HRESULT {
-                if (value.vt != VT_DISPATCH || !value.pdispVal)
-                    return E_UNEXPECTED;
-                ComPtr<INetFwRule> rule;
-                auto status = value.pdispVal->QueryInterface(__uuidof(INetFwRule),
-                                                             reinterpret_cast<void**>(rule.put()));
-                if (status != S_OK || !rule)
-                    return FAILED(status) ? status : E_UNEXPECTED;
-                BSTR raw_name{};
-                status = rule->get_Name(&raw_name);
-                if (status == S_OK && raw_name)
-                    name.assign(raw_name, SysStringLen(raw_name));
-                else if (SUCCEEDED(status))
-                    status = E_UNEXPECTED;
-                SysFreeString(raw_name);
-                return status;
-            },
-            names);
-        VariantClear(&value);
-        if (FAILED(result))
-            return result;
-
-        HRESULT first_failure = S_OK;
-        for (const auto& name : names) {
-            if (!predicate(name))
-                continue;
-            const HRESULT removed = RemoveByName(name);
-            if (FAILED(removed) && SUCCEEDED(first_failure))
-                first_failure = removed;
+    template <typename Predicate> HRESULT RemoveMatching(Predicate tPredicate)
+    {
+        HRESULT tResult = Open();
+        if (FAILED(tResult))
+        {
+            return tResult;
         }
-        return first_failure;
+        CComPtr<IUnknown> tUnknown;
+        tResult = m_tRules->get__NewEnum(tUnknown.Put());
+        if (FAILED(tResult))
+        {
+            return tResult;
+        }
+        CComPtr<IEnumVARIANT> tValues;
+        tResult = tUnknown->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void **>(tValues.Put()));
+        if (FAILED(tResult))
+        {
+            return tResult;
+        }
+
+        std::vector<std::wstring> arNames;
+        VARIANT tValue{};
+        VariantInit(&tValue);
+        ULONG nFetched{};
+        tResult = CollectRuleNames(
+            [&]
+            {
+                VariantClear(&tValue);
+                VariantInit(&tValue);
+                nFetched = 0;
+                const auto tStatus = tValues->Next(1, &tValue, &nFetched);
+                if ((tStatus == S_OK && nFetched == 1) || (tStatus == S_FALSE && nFetched == 0))
+                {
+                    return tStatus;
+                }
+                return FAILED(tStatus) ? tStatus : E_UNEXPECTED;
+            },
+            [&](std::wstring &sName) -> HRESULT
+            {
+                if (tValue.vt != VT_DISPATCH || !tValue.pdispVal)
+                {
+                    return E_UNEXPECTED;
+                }
+                CComPtr<INetFwRule> tRule;
+                auto tStatus =
+                    tValue.pdispVal->QueryInterface(__uuidof(INetFwRule), reinterpret_cast<void **>(tRule.Put()));
+                if (tStatus != S_OK || !tRule)
+                {
+                    return FAILED(tStatus) ? tStatus : E_UNEXPECTED;
+                }
+                BSTR tRawName{};
+                tStatus = tRule->get_Name(&tRawName);
+                if (tStatus == S_OK && tRawName)
+                {
+                    sName.assign(tRawName, SysStringLen(tRawName));
+                }
+                else if (SUCCEEDED(tStatus))
+                {
+                    tStatus = E_UNEXPECTED;
+                }
+                SysFreeString(tRawName);
+                return tStatus;
+            },
+            arNames);
+        VariantClear(&tValue);
+        if (FAILED(tResult))
+        {
+            return tResult;
+        }
+
+        HRESULT tFirstFailure = S_OK;
+        for (const auto &tName : arNames)
+        {
+            if (!tPredicate(tName))
+            {
+                continue;
+            }
+            const HRESULT tRemoved = RemoveByName(tName);
+            if (FAILED(tRemoved) && SUCCEEDED(tFirstFailure))
+            {
+                tFirstFailure = tRemoved;
+            }
+        }
+        return tFirstFailure;
     }
 
-    HRESULT RemoveByName(std::wstring_view name) {
-        HRESULT result = Open();
-        if (FAILED(result))
-            return result;
-        BSTR text = SysAllocStringLen(name.data(), static_cast<UINT>(name.size()));
-        if (!text)
+    HRESULT RemoveByName(std::wstring_view sName)
+    {
+        HRESULT tResult = Open();
+        if (FAILED(tResult))
+        {
+            return tResult;
+        }
+        BSTR tText = SysAllocStringLen(sName.data(), static_cast<UINT>(sName.size()));
+        if (!tText)
+        {
             return E_OUTOFMEMORY;
-        result = rules_->Remove(text);
-        SysFreeString(text);
-        if (result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
+        }
+        tResult = m_tRules->Remove(tText);
+        SysFreeString(tText);
+        if (tResult == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
+        {
             return S_OK;
-        return result;
+        }
+        return tResult;
     }
 
-    ComPtr<INetFwPolicy2> policy_;
-    ComPtr<INetFwRules> rules_;
+    CComPtr<INetFwPolicy2> m_tPolicy;
+    CComPtr<INetFwRules> m_tRules;
 };
 
-bool ReadExact(HANDLE pipe, void* data, DWORD size) {
-    DWORD read{};
-    return ReadFile(pipe, data, size, &read, nullptr) && read == size;
+bool ReadExact(HANDLE hPipe, void *pData, DWORD nSize)
+{
+    DWORD nRead{};
+    return ReadFile(hPipe, pData, nSize, &nRead, nullptr) && nRead == nSize;
 }
 
-bool WriteExact(HANDLE pipe, const void* data, DWORD size) {
-    DWORD written{};
-    return WriteFile(pipe, data, size, &written, nullptr) && written == size;
+bool WriteExact(HANDLE hPipe, const void *pData, DWORD nSize)
+{
+    DWORD nWritten{};
+    return WriteFile(hPipe, pData, nSize, &nWritten, nullptr) && nWritten == nSize;
 }
 
-bool SameExecutable(HANDLE process) {
-    std::wstring parent_path(32768, L'\0');
-    DWORD length = static_cast<DWORD>(parent_path.size());
-    if (!QueryFullProcessImageNameW(process, 0, parent_path.data(), &length))
+bool SameExecutable(HANDLE process)
+{
+    std::wstring sParentPath(32768, L'\0');
+    DWORD length = static_cast<DWORD>(sParentPath.size());
+    if (!QueryFullProcessImageNameW(process, 0, sParentPath.data(), &length))
+    {
         return false;
-    parent_path.resize(length);
-    const std::wstring current = ExecutablePath();
-    return !current.empty() && _wcsicmp(current.c_str(), parent_path.c_str()) == 0;
+    }
+    sParentPath.resize(length);
+    const std::wstring sCurrent = ExecutablePath();
+    return !sCurrent.empty() && _wcsicmp(sCurrent.c_str(), sParentPath.c_str()) == 0;
 }
 
-int RunElevatedHelper(DWORD parent_pid, std::wstring pipe_name, std::wstring session) {
+int RunElevatedHelper(DWORD nParentPid, std::wstring sPipeName, std::wstring sSession)
+{
     // 提权边界只接收固定大小、带版本和 magic 的私有协议。辅助进程同时校验父进程
     // 可执行文件、管道名前缀和会话标识，不能被当作通用管理员命令代理使用。
-    if (!pipe_name.starts_with(kPipePrefix) || pipe_name.size() > 240 || !ValidSessionId(session) ||
-        parent_pid == 0) {
+    if (!sPipeName.starts_with(chKPipePrefix) || sPipeName.size() > 240 || !ValidSessionId(sSession) || nParentPid == 0)
+    {
         return ERROR_INVALID_PARAMETER;
     }
-    UniqueHandle parent(
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, parent_pid));
-    if (!parent || !SameExecutable(parent.get()))
+    CUniqueHandle tParent(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, nParentPid));
+    if (!tParent || !SameExecutable(tParent.Get()))
+    {
         return ERROR_ACCESS_DENIED;
+    }
 
-    UniqueHandle session_mutex(CreateMutexW(nullptr, FALSE, SessionMutexName(session).c_str()));
-    if (!session_mutex)
+    CUniqueHandle tSessionMutex(CreateMutexW(nullptr, FALSE, SessionMutexName(sSession).c_str()));
+    if (!tSessionMutex)
+    {
         return static_cast<int>(GetLastError());
+    }
 
-    UniqueHandle pipe;
-    const ULONGLONG deadline = GetTickCount64() + kIpcTimeoutMs;
-    while (GetTickCount64() < deadline) {
-        if (WaitForSingleObject(parent.get(), 0) == WAIT_OBJECT_0)
+    CUniqueHandle tPipe;
+    const ULONGLONG tDeadline = GetTickCount64() + nKIpcTimeoutMs;
+    while (GetTickCount64() < tDeadline)
+    {
+        if (WaitForSingleObject(tParent.Get(), 0) == WAIT_OBJECT_0)
+        {
             return ERROR_BROKEN_PIPE;
-        HANDLE connected = CreateFileW(pipe_name.c_str(),
-                                       GENERIC_READ | GENERIC_WRITE,
-                                       0,
-                                       nullptr,
-                                       OPEN_EXISTING,
-                                       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                                       nullptr);
-        if (connected != INVALID_HANDLE_VALUE) {
-            pipe.Reset(connected);
+        }
+        HANDLE hConnected = CreateFileW(sPipeName.c_str(),
+                                        GENERIC_READ | GENERIC_WRITE,
+                                        0,
+                                        nullptr,
+                                        OPEN_EXISTING,
+                                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                                        nullptr);
+        if (hConnected != INVALID_HANDLE_VALUE)
+        {
+            tPipe.Reset(hConnected);
             break;
         }
         if (GetLastError() != ERROR_PIPE_BUSY)
+        {
             return GetLastError();
-        WaitNamedPipeW(pipe_name.c_str(), 200);
+        }
+        WaitNamedPipeW(sPipeName.c_str(), 200);
     }
-    if (!pipe)
+    if (!tPipe)
+    {
         return ERROR_TIMEOUT;
-    DWORD mode = PIPE_READMODE_MESSAGE;
-    if (!SetNamedPipeHandleState(pipe.get(), &mode, nullptr, nullptr))
+    }
+    DWORD nMode = PIPE_READMODE_MESSAGE;
+    if (!SetNamedPipeHandleState(tPipe.Get(), &nMode, nullptr, nullptr))
+    {
         return static_cast<int>(GetLastError());
+    }
 
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(com) && com != RPC_E_CHANGED_MODE)
-        return static_cast<int>(com);
-    const bool uninitialize = SUCCEEDED(com);
-    FirewallPolicy policy;
-    std::set<std::uint16_t> active_ports;
+    const HRESULT tCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(tCom) && tCom != RPC_E_CHANGED_MODE)
+    {
+        return static_cast<int>(tCom);
+    }
+    const bool bUninitialize = SUCCEEDED(tCom);
+    CFirewallPolicy tPolicy;
+    std::set<std::uint16_t> arActivePorts;
 
-    for (;;) {
-        HelperRequest request{};
-        if (!ReadExact(pipe.get(), &request, sizeof(request)))
+    for (;;)
+    {
+        THelperRequest tRequest{};
+        if (!ReadExact(tPipe.Get(), &tRequest, sizeof(tRequest)))
+        {
             break;
-        HelperResponse response;
-        bool exit_after_response = false;
-        if (request.magic != kProtocolMagic || request.version != kProtocolVersion) {
-            response.result = E_INVALIDARG;
-            SetResponseMessage(response, L"辅助进程通信协议无效。");
-            exit_after_response = true;
-        } else {
-            HRESULT result = S_OK;
-            switch (request.operation) {
+        }
+        THelperResponse tResponse;
+        bool bExitAfterResponse = false;
+        if (tRequest.m_nMagic != nKProtocolMagic || tRequest.m_nVersion != nKProtocolVersion)
+        {
+            tResponse.m_nResult = E_INVALIDARG;
+            SetResponseMessage(tResponse, L"辅助进程通信协议无效。");
+            bExitAfterResponse = true;
+        }
+        else
+        {
+            HRESULT tResult = S_OK;
+            switch (tRequest.m_tOperation)
+            {
             case HelperOperation::initialize:
-                result = policy.CleanupStaleSessions(session);
+                tResult = tPolicy.CleanupStaleSessions(sSession);
                 break;
             case HelperOperation::add_rule:
-                if (request.local_port == 0) {
-                    result = E_INVALIDARG;
-                } else {
-                    result = policy.Add(session, request.local_port);
-                    if (SUCCEEDED(result))
-                        active_ports.insert(request.local_port);
+                if (tRequest.m_nLocalPort == 0)
+                {
+                    tResult = E_INVALIDARG;
                 }
-                response.enabled = SUCCEEDED(result) ? 1U : 0U;
+                else
+                {
+                    tResult = tPolicy.Add(sSession, tRequest.m_nLocalPort);
+                    if (SUCCEEDED(tResult))
+                    {
+                        arActivePorts.insert(tRequest.m_nLocalPort);
+                    }
+                }
+                tResponse.m_nEnabled = SUCCEEDED(tResult) ? 1U : 0U;
                 break;
             case HelperOperation::remove_rule:
-                if (request.local_port == 0) {
-                    result = E_INVALIDARG;
-                } else {
-                    result = policy.Remove(session, request.local_port);
-                    if (SUCCEEDED(result))
-                        active_ports.erase(request.local_port);
+                if (tRequest.m_nLocalPort == 0)
+                {
+                    tResult = E_INVALIDARG;
+                }
+                else
+                {
+                    tResult = tPolicy.Remove(sSession, tRequest.m_nLocalPort);
+                    if (SUCCEEDED(tResult))
+                    {
+                        arActivePorts.erase(tRequest.m_nLocalPort);
+                    }
                 }
                 break;
             case HelperOperation::shutdown_if_clean:
-                result = policy.CleanupSession(session);
-                if (SUCCEEDED(result)) {
-                    response.cleanup_confirmed = 1;
-                    active_ports.clear();
-                    exit_after_response = true;
+                tResult = tPolicy.CleanupSession(sSession);
+                if (SUCCEEDED(tResult))
+                {
+                    tResponse.m_nCleanupConfirmed = 1;
+                    arActivePorts.clear();
+                    bExitAfterResponse = true;
                 }
                 break;
             case HelperOperation::terminate_after_cleanup:
-                result = policy.CleanupSession(session);
-                response.cleanup_confirmed = SUCCEEDED(result) ? 1U : 0U;
-                active_ports.clear();
-                exit_after_response = true;
+                tResult = tPolicy.CleanupSession(sSession);
+                tResponse.m_nCleanupConfirmed = SUCCEEDED(tResult) ? 1U : 0U;
+                arActivePorts.clear();
+                bExitAfterResponse = true;
                 break;
-            case HelperOperation::cleanup_recovery_rule: {
-                const auto end = std::find(
-                    std::begin(request.cleanup_session), std::end(request.cleanup_session), L'\0');
-                const std::wstring_view old_session(request.cleanup_session,
-                                                    end - std::begin(request.cleanup_session));
-                if (!ValidSessionId(old_session) || request.local_port == 0 ||
-                    old_session == session) {
-                    result = E_INVALIDARG;
-                } else if (!SessionDefinitelyInactive(old_session)) {
-                    result = S_FALSE; // 未确认失活，不触碰其他实例，也不确认清理。
-                } else {
-                    result = policy.Remove(old_session, request.local_port);
-                    response.cleanup_confirmed = result == S_OK ? 1U : 0U;
+            case HelperOperation::cleanup_recovery_rule:
+            {
+                const auto tEnd =
+                    std::find(std::begin(tRequest.m_chCleanupSession), std::end(tRequest.m_chCleanupSession), L'\0');
+                const std::wstring_view sOldSession(tRequest.m_chCleanupSession,
+                                                    tEnd - std::begin(tRequest.m_chCleanupSession));
+                if (!ValidSessionId(sOldSession) || tRequest.m_nLocalPort == 0 || sOldSession == sSession)
+                {
+                    tResult = E_INVALIDARG;
+                }
+                else if (!SessionDefinitelyInactive(sOldSession))
+                {
+                    tResult = S_FALSE; // 未确认失活，不触碰其他实例，也不确认清理。
+                }
+                else
+                {
+                    tResult = tPolicy.Remove(sOldSession, tRequest.m_nLocalPort);
+                    tResponse.m_nCleanupConfirmed = tResult == S_OK ? 1U : 0U;
                 }
                 break;
             }
             default:
-                result = E_INVALIDARG;
+                tResult = E_INVALIDARG;
                 break;
             }
-            response.result = result;
-            if (FAILED(result)) {
-                std::wstring context;
-                if (request.operation == HelperOperation::add_rule) {
-                    context =
-                        L"无法创建端口 " + std::to_wstring(request.local_port) + L" 的防火墙规则：";
-                } else if (request.operation == HelperOperation::remove_rule) {
-                    context =
-                        L"无法删除端口 " + std::to_wstring(request.local_port) + L" 的防火墙规则：";
-                } else {
-                    context = L"无法清理 SLink 防火墙规则：";
+            tResponse.m_nResult = tResult;
+            if (FAILED(tResult))
+            {
+                std::wstring sContext;
+                if (tRequest.m_tOperation == HelperOperation::add_rule)
+                {
+                    sContext = L"无法创建端口 " + std::to_wstring(tRequest.m_nLocalPort) + L" 的防火墙规则：";
                 }
-                SetResponseMessage(response, context + WindowsMessage(result));
+                else if (tRequest.m_tOperation == HelperOperation::remove_rule)
+                {
+                    sContext = L"无法删除端口 " + std::to_wstring(tRequest.m_nLocalPort) + L" 的防火墙规则：";
+                }
+                else
+                {
+                    sContext = L"无法清理 SLink 防火墙规则：";
+                }
+                SetResponseMessage(tResponse, sContext + WindowsMessage(tResult));
             }
         }
-        if (!WriteExact(pipe.get(), &response, sizeof(response)))
+        if (!WriteExact(tPipe.Get(), &tResponse, sizeof(tResponse)))
+        {
             break;
-        if (exit_after_response) {
-            if (uninitialize)
+        }
+        if (bExitAfterResponse)
+        {
+            if (bUninitialize)
+            {
                 CoUninitialize();
-            return response.result;
+            }
+            return tResponse.m_nResult;
         }
     }
 
-    (void)policy.CleanupSession(session);
-    if (uninitialize)
+    (void)tPolicy.CleanupSession(sSession);
+    if (bUninitialize)
+    {
         CoUninitialize();
+    }
     return ERROR_BROKEN_PIPE;
 }
 
-bool OverlappedTransfer(HANDLE pipe, bool write, void* data, DWORD size, DWORD timeout_ms) {
-    UniqueHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!event)
+bool OverlappedTransfer(HANDLE hPipe, bool bWrite, void *pData, DWORD nSize, DWORD nTimeoutMs)
+{
+    CUniqueHandle tEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!tEvent)
+    {
         return false;
-    OVERLAPPED overlapped{};
-    overlapped.hEvent = event.get();
-    DWORD transferred{};
-    BOOL started = write ? WriteFile(pipe, data, size, &transferred, &overlapped)
-                         : ReadFile(pipe, data, size, &transferred, &overlapped);
-    if (!started && GetLastError() != ERROR_IO_PENDING)
+    }
+    OVERLAPPED tOverlapped{};
+    tOverlapped.hEvent = tEvent.Get();
+    DWORD nTransferred{};
+    BOOL bStarted = bWrite ? WriteFile(hPipe, pData, nSize, &nTransferred, &tOverlapped)
+                           : ReadFile(hPipe, pData, nSize, &nTransferred, &tOverlapped);
+    if (!bStarted && GetLastError() != ERROR_IO_PENDING)
+    {
         return false;
-    if (!started) {
-        if (WaitForSingleObject(event.get(), timeout_ms) != WAIT_OBJECT_0) {
-            CancelIoEx(pipe, &overlapped);
+    }
+    if (!bStarted)
+    {
+        if (WaitForSingleObject(tEvent.Get(), nTimeoutMs) != WAIT_OBJECT_0)
+        {
+            CancelIoEx(hPipe, &tOverlapped);
             // 取消是异步的；内核不再引用栈上 OVERLAPPED/请求缓冲后才能返回。
-            DWORD ignored{};
-            GetOverlappedResult(pipe, &overlapped, &ignored, TRUE);
+            DWORD nIgnored{};
+            GetOverlappedResult(hPipe, &tOverlapped, &nIgnored, TRUE);
             return false;
         }
-        if (!GetOverlappedResult(pipe, &overlapped, &transferred, FALSE))
+        if (!GetOverlappedResult(hPipe, &tOverlapped, &nTransferred, FALSE))
+        {
             return false;
+        }
     }
-    return transferred == size;
+    return nTransferred == nSize;
 }
 
-bool Exchange(HANDLE pipe,
-              HelperOperation operation,
-              std::uint16_t port,
-              HelperResponse& response,
-              std::wstring_view cleanup_session = {}) {
-    HelperRequest request;
-    request.operation = operation;
-    request.local_port = port;
-    if (!cleanup_session.empty()) {
-        if (!ValidSessionId(cleanup_session))
+bool Exchange(HANDLE hPipe,
+              HelperOperation tOperation,
+              std::uint16_t nPort,
+              THelperResponse &tResponse,
+              std::wstring_view sCleanupSession = {})
+{
+    THelperRequest tRequest;
+    tRequest.m_tOperation = tOperation;
+    tRequest.m_nLocalPort = nPort;
+    if (!sCleanupSession.empty())
+    {
+        if (!ValidSessionId(sCleanupSession))
+        {
             return false;
-        std::copy(cleanup_session.begin(), cleanup_session.end(), request.cleanup_session);
+        }
+        std::copy(sCleanupSession.begin(), sCleanupSession.end(), tRequest.m_chCleanupSession);
     }
-    if (!OverlappedTransfer(pipe, true, &request, sizeof(request), kIpcTimeoutMs)) {
+    if (!OverlappedTransfer(hPipe, true, &tRequest, sizeof(tRequest), nKIpcTimeoutMs))
+    {
         return false;
     }
-    if (!OverlappedTransfer(pipe, false, &response, sizeof(response), kIpcTimeoutMs)) {
+    if (!OverlappedTransfer(hPipe, false, &tResponse, sizeof(tResponse), nKIpcTimeoutMs))
+    {
         return false;
     }
-    return response.magic == kProtocolMagic && response.version == kProtocolVersion;
+    return tResponse.m_nMagic == nKProtocolMagic && tResponse.m_nVersion == nKProtocolVersion;
 }
 
-bool ConnectPipe(HANDLE pipe, HANDLE process, std::stop_token stop) {
-    UniqueHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!event)
+bool ConnectPipe(HANDLE hPipe, HANDLE process, std::stop_token tStop)
+{
+    CUniqueHandle tEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!tEvent)
+    {
         return false;
-    OVERLAPPED overlapped{};
-    overlapped.hEvent = event.get();
-    BOOL connected = ConnectNamedPipe(pipe, &overlapped);
-    if (!connected) {
-        const DWORD error = GetLastError();
-        if (error == ERROR_PIPE_CONNECTED)
+    }
+    OVERLAPPED tOverlapped{};
+    tOverlapped.hEvent = tEvent.Get();
+    BOOL bConnected = ConnectNamedPipe(hPipe, &tOverlapped);
+    if (!bConnected)
+    {
+        const DWORD nError = GetLastError();
+        if (nError == ERROR_PIPE_CONNECTED)
+        {
             return true;
-        if (error != ERROR_IO_PENDING)
+        }
+        if (nError != ERROR_IO_PENDING)
+        {
             return false;
-    } else {
+        }
+    }
+    else
+    {
         return true;
     }
-    const ULONGLONG deadline = GetTickCount64() + kIpcTimeoutMs;
-    while (!stop.stop_requested() && GetTickCount64() < deadline) {
-        HANDLE handles[] = {event.get(), process};
-        const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, 100);
-        if (wait == WAIT_OBJECT_0) {
-            DWORD ignored{};
-            return GetOverlappedResult(pipe, &overlapped, &ignored, FALSE) != FALSE;
+    const ULONGLONG tDeadline = GetTickCount64() + nKIpcTimeoutMs;
+    while (!tStop.stop_requested() && GetTickCount64() < tDeadline)
+    {
+        HANDLE hHandles[] = {tEvent.Get(), process};
+        const DWORD nWait = WaitForMultipleObjects(2, hHandles, FALSE, 100);
+        if (nWait == WAIT_OBJECT_0)
+        {
+            DWORD nIgnored{};
+            return GetOverlappedResult(hPipe, &tOverlapped, &nIgnored, FALSE) != FALSE;
         }
-        if (wait == WAIT_OBJECT_0 + 1)
+        if (nWait == WAIT_OBJECT_0 + 1)
+        {
             break;
+        }
     }
-    CancelIoEx(pipe, &overlapped);
-    DWORD ignored{};
-    GetOverlappedResult(pipe, &overlapped, &ignored, TRUE);
+    CancelIoEx(hPipe, &tOverlapped);
+    DWORD nIgnored{};
+    GetOverlappedResult(hPipe, &tOverlapped, &nIgnored, TRUE);
     return false;
 }
 
 } // namespace
 
-struct FirewallHelperClient::Impl {
-    struct Task {
-        HelperOperation operation{HelperOperation::add_rule};
-        std::uint16_t port{};
+struct FirewallHelperClient::Impl
+{
+    struct TTask
+    {
+        HelperOperation m_tOperation{HelperOperation::add_rule};
+        std::uint16_t m_nPort{};
     };
 
-    std::shared_ptr<ssh::IUiDispatcher> dispatcher;
-    StateCallback state_callback;
-    RuleCallback rule_callback;
-    RecoveryProvider recovery_provider;
-    CleanupCallback cleanup_callback;
-    std::vector<FirewallRuleIdentity> recovery_rules;
-    std::vector<FirewallRuleIdentity> confirmed_cleanups;
-    bool cleanup_notification_pending{};
+    std::shared_ptr<ssh::IUiDispatcher> m_pDispatcher;
+    StateCallback m_tStateCallback;
+    RuleCallback m_tRuleCallback;
+    RecoveryProvider m_tRecoveryProvider;
+    CleanupCallback m_tCleanupCallback;
+    std::vector<FirewallRuleIdentity> m_arRecoveryRules;
+    std::vector<FirewallRuleIdentity> m_arConfirmedCleanups;
+    bool m_bCleanupNotificationPending{};
     mutable std::mutex mutex;
     std::condition_variable changed;
-    std::deque<Task> tasks;
-    FirewallHelperState current_state{FirewallHelperState::off};
-    std::string last_session;
-    bool cleanup_succeeded{true};
-    std::jthread worker;
+    std::deque<TTask> m_arTasks;
+    FirewallHelperState m_tCurrentState{FirewallHelperState::off};
+    std::string m_sLastSession;
+    bool m_bCleanupSucceeded{true};
+    std::jthread m_tWorker;
 
-    void ConfirmCleanup(const HelperResponse& response, std::vector<FirewallRuleIdentity> rules) {
-        if (response.result != S_OK || response.cleanup_confirmed != 1 || rules.empty())
+    void ConfirmCleanup(const THelperResponse &tResponse, std::vector<FirewallRuleIdentity> arRules)
+    {
+        if (tResponse.m_nResult != S_OK || tResponse.m_nCleanupConfirmed != 1 || arRules.empty())
+        {
             return;
-        std::erase_if(rules, [](const auto& rule) {
-            return rule.local_port == 0 ||
-                   !ValidSessionId(std::wstring(rule.session_id.begin(), rule.session_id.end()));
-        });
-        if (rules.empty())
+        }
+        std::erase_if(arRules,
+                      [](const auto &tRule)
+                      {
+                          return tRule.local_port == 0 ||
+                                 !ValidSessionId(std::wstring(tRule.session_id.begin(), tRule.session_id.end()));
+                      });
+        if (arRules.empty())
+        {
             return;
-        bool notify{};
-        {
-            std::scoped_lock lock(mutex);
-            confirmed_cleanups.insert(confirmed_cleanups.end(), rules.begin(), rules.end());
-            notify = !std::exchange(cleanup_notification_pending, true);
         }
-        if (notify && dispatcher && cleanup_callback)
-            dispatcher->post(cleanup_callback);
-    }
-
-    void PostState(FirewallHelperState state, std::wstring message = {}) {
-        std::string session;
+        bool bNotify{};
         {
-            std::scoped_lock lock(mutex);
-            current_state = state;
-            session = last_session;
+            std::scoped_lock tLock(mutex);
+            m_arConfirmedCleanups.insert(m_arConfirmedCleanups.end(), arRules.begin(), arRules.end());
+            bNotify = !std::exchange(m_bCleanupNotificationPending, true);
         }
-        if (dispatcher && state_callback) {
-            dispatcher->post([callback = state_callback,
-                              state,
-                              message = std::move(message),
-                              session = std::move(session)]() mutable {
-                callback({state, std::move(message), std::move(session)});
-            });
+        if (bNotify && m_pDispatcher && m_tCleanupCallback)
+        {
+            m_pDispatcher->post(m_tCleanupCallback);
         }
     }
 
-    void PostRule(std::uint16_t port, bool enabled, bool succeeded, std::wstring message = {}) {
-        std::string session;
+    void PostState(FirewallHelperState tState, std::wstring sMessage = {})
+    {
+        std::string sSession;
         {
-            std::scoped_lock lock(mutex);
-            session = last_session;
+            std::scoped_lock tLock(mutex);
+            m_tCurrentState = tState;
+            sSession = m_sLastSession;
         }
-        const std::string rule_name = "SLink Port Forward " + session + " " + std::to_string(port);
-        if (dispatcher && rule_callback) {
-            dispatcher->post([callback = rule_callback,
-                              port,
-                              enabled,
-                              succeeded,
-                              message = std::move(message),
-                              session,
-                              rule_name]() mutable {
-                callback({port,
-                          enabled,
-                          succeeded,
-                          std::move(message),
-                          std::move(session),
-                          std::move(rule_name)});
-            });
+        if (m_pDispatcher && m_tStateCallback)
+        {
+            m_pDispatcher->post(
+                [tCallback = m_tStateCallback,
+                 tState,
+                 tMessage = std::move(sMessage),
+                 tSession = std::move(sSession)]() mutable
+                {
+                    tCallback({tState, std::move(tMessage), std::move(tSession)});
+                });
         }
     }
 
-    void Run(std::stop_token stop) {
-        const std::wstring session = MakeSessionId();
-        if (session.empty()) {
+    void PostRule(std::uint16_t nPort, bool bEnabled, bool bSucceeded, std::wstring sMessage = {})
+    {
+        std::string sSession;
+        {
+            std::scoped_lock tLock(mutex);
+            sSession = m_sLastSession;
+        }
+        const std::string sRuleName = "SLink Port Forward " + sSession + " " + std::to_string(nPort);
+        if (m_pDispatcher && m_tRuleCallback)
+        {
+            m_pDispatcher->post(
+                [tCallback = m_tRuleCallback,
+                 nPort,
+                 bEnabled,
+                 bSucceeded,
+                 tMessage = std::move(sMessage),
+                 sSession,
+                 sRuleName]() mutable
+                {
+                    tCallback(
+                        {nPort, bEnabled, bSucceeded, std::move(tMessage), std::move(sSession), std::move(sRuleName)});
+                });
+        }
+    }
+
+    void Run(std::stop_token tStop)
+    {
+        const std::wstring sSession = MakeSessionId();
+        if (sSession.empty())
+        {
             PostState(FirewallHelperState::error, L"无法创建防火墙管理会话。");
             return;
         }
         {
-            std::scoped_lock lock(mutex);
-            last_session.clear();
-            last_session.reserve(session.size());
-            for (const wchar_t character : session) {
-                last_session.push_back(static_cast<char>(character));
+            std::scoped_lock tLock(mutex);
+            m_sLastSession.clear();
+            m_sLastSession.reserve(sSession.size());
+            for (const wchar_t chCharacter : sSession)
+            {
+                m_sLastSession.push_back(static_cast<char>(chCharacter));
             }
-            cleanup_succeeded = false;
+            m_bCleanupSucceeded = false;
         }
-        const std::wstring pipe_name =
-            std::wstring(kPipePrefix) + std::to_wstring(GetCurrentProcessId()) + L"." + session;
-        UniqueHandle pipe(CreateNamedPipeW(
-            pipe_name.c_str(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            sizeof(HelperResponse),
-            sizeof(HelperRequest),
-            0,
-            nullptr));
-        if (!pipe || pipe.get() == INVALID_HANDLE_VALUE) {
+        const std::wstring sPipeName =
+            std::wstring(chKPipePrefix) + std::to_wstring(GetCurrentProcessId()) + L"." + sSession;
+        CUniqueHandle tPipe(
+            CreateNamedPipeW(sPipeName.c_str(),
+                             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                             1,
+                             sizeof(THelperResponse),
+                             sizeof(THelperRequest),
+                             0,
+                             nullptr));
+        if (!tPipe || tPipe.Get() == INVALID_HANDLE_VALUE)
+        {
             PostState(FirewallHelperState::error, L"无法创建防火墙辅助进程通信通道。");
             return;
         }
 
-        const std::wstring executable = ExecutablePath();
-        const std::wstring parameters = L"--firewall-helper " +
-                                        std::to_wstring(GetCurrentProcessId()) + L" \"" +
-                                        pipe_name + L"\" " + session;
-        SHELLEXECUTEINFOW execute{sizeof(execute)};
-        execute.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-        execute.lpVerb = L"runas";
-        execute.lpFile = executable.c_str();
-        execute.lpParameters = parameters.c_str();
-        execute.nShow = SW_HIDE;
-        if (!ShellExecuteExW(&execute)) {
-            const DWORD error = GetLastError();
-            PostState(error == ERROR_CANCELLED ? FirewallHelperState::off
-                                               : FirewallHelperState::error,
-                      error == ERROR_CANCELLED ? L"已取消管理员授权。"
-                                               : WindowsMessage(HRESULT_FROM_WIN32(error)));
+        const std::wstring sExecutable = ExecutablePath();
+        const std::wstring sParameters =
+            L"--firewall-helper " + std::to_wstring(GetCurrentProcessId()) + L" \"" + sPipeName + L"\" " + sSession;
+        SHELLEXECUTEINFOW tExecute{sizeof(tExecute)};
+        tExecute.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        tExecute.lpVerb = L"runas";
+        tExecute.lpFile = sExecutable.c_str();
+        tExecute.lpParameters = sParameters.c_str();
+        tExecute.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&tExecute))
+        {
+            const DWORD nError = GetLastError();
+            PostState(nError == ERROR_CANCELLED ? FirewallHelperState::off : FirewallHelperState::error,
+                      nError == ERROR_CANCELLED ? L"已取消管理员授权。" : WindowsMessage(HRESULT_FROM_WIN32(nError)));
             return;
         }
-        UniqueHandle process(execute.hProcess);
-        if (!ConnectPipe(pipe.get(), process.get(), stop)) {
+        CUniqueHandle tProcess(tExecute.hProcess);
+        if (!ConnectPipe(tPipe.Get(), tProcess.Get(), tStop))
+        {
             PostState(FirewallHelperState::error, L"管理员辅助进程未能建立连接。");
             return;
         }
 
-        HelperResponse initialized;
-        if (!Exchange(pipe.get(), HelperOperation::initialize, 0, initialized) ||
-            FAILED(initialized.result)) {
+        THelperResponse tInitialized;
+        if (!Exchange(tPipe.Get(), HelperOperation::initialize, 0, tInitialized) || FAILED(tInitialized.m_nResult))
+        {
             PostState(FirewallHelperState::error,
-                      initialized.message[0] ? initialized.message
-                                             : L"无法初始化 Windows 防火墙接口。");
+                      tInitialized.m_chMessage[0] ? tInitialized.m_chMessage : L"无法初始化 Windows 防火墙接口。");
             return;
         }
         PostState(FirewallHelperState::running);
 
         // 初始化的“运行中”只代表辅助进程可用。恢复记录逐项请求确认；已不存在也可
         // 确认，而其他活跃实例或失败项必须保留。每条请求固定大小，不发送任意规则名。
-        for (const auto& rule : recovery_rules) {
-            if (stop.stop_requested())
+        for (const auto &tRule : m_arRecoveryRules)
+        {
+            if (tStop.stop_requested())
+            {
                 break;
+            }
             {
-                std::scoped_lock lock(mutex);
-                if (std::ranges::any_of(tasks, [](const auto& task) {
-                        return task.operation == HelperOperation::shutdown_if_clean ||
-                               task.operation == HelperOperation::terminate_after_cleanup;
-                    }))
+                std::scoped_lock tLock(mutex);
+                if (std::ranges::any_of(m_arTasks,
+                                        [](const auto &tTask)
+                                        {
+                                            return tTask.m_tOperation == HelperOperation::shutdown_if_clean ||
+                                                   tTask.m_tOperation == HelperOperation::terminate_after_cleanup;
+                                        }))
+                {
                     break;
-            }
-            const std::wstring old_session(rule.session_id.begin(), rule.session_id.end());
-            if (!ValidSessionId(old_session) || rule.local_port == 0)
-                continue;
-            HelperResponse response;
-            if (!Exchange(pipe.get(),
-                          HelperOperation::cleanup_recovery_rule,
-                          rule.local_port,
-                          response,
-                          old_session)) {
-                PostState(FirewallHelperState::error,
-                          L"管理员辅助进程通信已中断；未确认的恢复记录已保留。");
-                return;
-            }
-            ConfirmCleanup(response, {rule});
-            if (FAILED(response.result))
-                PostState(FirewallHelperState::running, response.message);
-        }
-
-        bool done = false;
-        std::set<std::uint16_t> session_ports;
-        while (!done) {
-            Task task;
-            {
-                std::unique_lock lock(mutex);
-                changed.wait(lock, [&] {
-                    return !tasks.empty() || stop.stop_requested();
-                });
-                if (tasks.empty() && stop.stop_requested()) {
-                    task.operation = HelperOperation::terminate_after_cleanup;
-                } else {
-                    task = tasks.front();
-                    tasks.pop_front();
                 }
             }
-            HelperResponse response;
-            if (!Exchange(pipe.get(), task.operation, task.port, response)) {
+            const std::wstring sOldSession(tRule.session_id.begin(), tRule.session_id.end());
+            if (!ValidSessionId(sOldSession) || tRule.local_port == 0)
+            {
+                continue;
+            }
+            THelperResponse tResponse;
+            if (!Exchange(
+                    tPipe.Get(), HelperOperation::cleanup_recovery_rule, tRule.local_port, tResponse, sOldSession))
+            {
+                PostState(FirewallHelperState::error, L"管理员辅助进程通信已中断；未确认的恢复记录已保留。");
+                return;
+            }
+            ConfirmCleanup(tResponse, {tRule});
+            if (FAILED(tResponse.m_nResult))
+            {
+                PostState(FirewallHelperState::running, tResponse.m_chMessage);
+            }
+        }
+
+        bool bDone = false;
+        std::set<std::uint16_t> arSessionPorts;
+        while (!bDone)
+        {
+            TTask tTask;
+            {
+                std::unique_lock tLock(mutex);
+                changed.wait(tLock,
+                             [&]
+                             {
+                                 return !m_arTasks.empty() || tStop.stop_requested();
+                             });
+                if (m_arTasks.empty() && tStop.stop_requested())
+                {
+                    tTask.m_tOperation = HelperOperation::terminate_after_cleanup;
+                }
+                else
+                {
+                    tTask = m_arTasks.front();
+                    m_arTasks.pop_front();
+                }
+            }
+            THelperResponse tResponse;
+            if (!Exchange(tPipe.Get(), tTask.m_tOperation, tTask.m_nPort, tResponse))
+            {
                 PostState(FirewallHelperState::error, L"管理员辅助进程通信已中断。");
                 break;
             }
-            const bool succeeded = SUCCEEDED(response.result);
-            const std::wstring message = response.message;
-            switch (task.operation) {
+            const bool bSucceeded = SUCCEEDED(tResponse.m_nResult);
+            const std::wstring sMessage = tResponse.m_chMessage;
+            switch (tTask.m_tOperation)
+            {
             case HelperOperation::add_rule:
-                if (succeeded)
-                    session_ports.insert(task.port);
-                PostRule(task.port, succeeded, succeeded, message);
+                if (bSucceeded)
+                {
+                    arSessionPorts.insert(tTask.m_nPort);
+                }
+                PostRule(tTask.m_nPort, bSucceeded, bSucceeded, sMessage);
                 break;
             case HelperOperation::remove_rule:
-                if (succeeded)
-                    session_ports.erase(task.port);
-                PostRule(task.port, false, succeeded, message);
+                if (bSucceeded)
+                {
+                    arSessionPorts.erase(tTask.m_nPort);
+                }
+                PostRule(tTask.m_nPort, false, bSucceeded, sMessage);
                 break;
             case HelperOperation::shutdown_if_clean:
-                if (succeeded) {
+                if (bSucceeded)
+                {
                     {
-                        std::scoped_lock lock(mutex);
-                        cleanup_succeeded = true;
+                        std::scoped_lock tLock(mutex);
+                        m_bCleanupSucceeded = true;
                     }
                     PostState(FirewallHelperState::off);
-                    done = true;
-                } else {
-                    PostState(FirewallHelperState::running, message);
+                    bDone = true;
+                }
+                else
+                {
+                    PostState(FirewallHelperState::running, sMessage);
                 }
                 break;
-            case HelperOperation::terminate_after_cleanup: {
-                std::scoped_lock lock(mutex);
-                cleanup_succeeded = succeeded;
+            case HelperOperation::terminate_after_cleanup:
+            {
+                std::scoped_lock tLock(mutex);
+                m_bCleanupSucceeded = bSucceeded;
             }
-                PostState(FirewallHelperState::off, message);
-                done = true;
+                PostState(FirewallHelperState::off, sMessage);
+                bDone = true;
                 break;
             default:
                 break;
             }
-            if (task.operation == HelperOperation::shutdown_if_clean ||
-                task.operation == HelperOperation::terminate_after_cleanup) {
-                std::vector<FirewallRuleIdentity> cleaned;
-                std::string id;
-                id.reserve(session.size());
-                for (const auto ch : session)
-                    id.push_back(static_cast<char>(ch)); // 会话名已限定为 ASCII 十六进制。
-                for (auto port : session_ports)
-                    cleaned.push_back({id, port});
-                ConfirmCleanup(response, std::move(cleaned));
+            if (tTask.m_tOperation == HelperOperation::shutdown_if_clean ||
+                tTask.m_tOperation == HelperOperation::terminate_after_cleanup)
+            {
+                std::vector<FirewallRuleIdentity> arCleaned;
+                std::string sId;
+                sId.reserve(sSession.size());
+                for (const auto tCh : sSession)
+                {
+                    sId.push_back(static_cast<char>(tCh)); // 会话名已限定为 ASCII 十六进制。
+                }
+                for (auto tPort : arSessionPorts)
+                {
+                    arCleaned.push_back({sId, tPort});
+                }
+                ConfirmCleanup(tResponse, std::move(arCleaned));
             }
         }
-        DisconnectNamedPipe(pipe.get());
-        if (process)
-            WaitForSingleObject(process.get(), 3000);
+        DisconnectNamedPipe(tPipe.Get());
+        if (tProcess)
+        {
+            WaitForSingleObject(tProcess.Get(), 3000);
+        }
     }
 
-    void Queue(Task task) {
+    void Queue(TTask tTask)
+    {
         {
-            std::scoped_lock lock(mutex);
-            tasks.push_back(task);
+            std::scoped_lock tLock(mutex);
+            m_arTasks.push_back(tTask);
         }
         changed.notify_one();
     }
 
-    bool Shutdown() noexcept {
-        bool joinable{};
+    bool Shutdown() noexcept
+    {
+        bool bJoinable{};
         {
-            std::scoped_lock lock(mutex);
-            joinable = worker.joinable();
-            if (joinable && (current_state == FirewallHelperState::running ||
-                             current_state == FirewallHelperState::stopping)) {
-                tasks.push_front({HelperOperation::terminate_after_cleanup, 0});
+            std::scoped_lock tLock(mutex);
+            bJoinable = m_tWorker.joinable();
+            if (bJoinable &&
+                (m_tCurrentState == FirewallHelperState::running || m_tCurrentState == FirewallHelperState::stopping))
+            {
+                m_arTasks.push_front({HelperOperation::terminate_after_cleanup, 0});
             }
         }
-        if (!joinable)
-            return cleanup_succeeded;
+        if (!bJoinable)
+        {
+            return m_bCleanupSucceeded;
+        }
         changed.notify_one();
-        worker.request_stop();
-        worker.join();
-        std::scoped_lock lock(mutex);
-        tasks.clear();
-        current_state = FirewallHelperState::off;
-        return cleanup_succeeded;
+        m_tWorker.request_stop();
+        m_tWorker.join();
+        std::scoped_lock tLock(mutex);
+        m_arTasks.clear();
+        m_tCurrentState = FirewallHelperState::off;
+        return m_bCleanupSucceeded;
     }
 };
 
-FirewallHelperClient::FirewallHelperClient(std::shared_ptr<ssh::IUiDispatcher> dispatcher,
-                                           StateCallback state_callback,
-                                           RuleCallback rule_callback,
-                                           RecoveryProvider recovery_provider,
-                                           CleanupCallback cleanup_callback)
-    : impl_(std::make_unique<Impl>()) {
-    impl_->dispatcher = std::move(dispatcher);
-    impl_->state_callback = std::move(state_callback);
-    impl_->rule_callback = std::move(rule_callback);
-    impl_->recovery_provider = std::move(recovery_provider);
-    impl_->cleanup_callback = std::move(cleanup_callback);
+FirewallHelperClient::FirewallHelperClient(std::shared_ptr<ssh::IUiDispatcher> pDispatcher,
+                                           StateCallback tStateCallback,
+                                           RuleCallback tRuleCallback,
+                                           RecoveryProvider tRecoveryProvider,
+                                           CleanupCallback tCleanupCallback)
+    : m_pImpl(std::make_unique<Impl>())
+{
+    m_pImpl->m_pDispatcher = std::move(pDispatcher);
+    m_pImpl->m_tStateCallback = std::move(tStateCallback);
+    m_pImpl->m_tRuleCallback = std::move(tRuleCallback);
+    m_pImpl->m_tRecoveryProvider = std::move(tRecoveryProvider);
+    m_pImpl->m_tCleanupCallback = std::move(tCleanupCallback);
 }
 
-FirewallHelperClient::~FirewallHelperClient() {
+FirewallHelperClient::~FirewallHelperClient()
+{
     (void)Shutdown();
 }
 
-void FirewallHelperClient::SetEnabled(bool enabled) {
-    const FirewallHelperState current = state();
-    if (enabled) {
-        if (current != FirewallHelperState::off && current != FirewallHelperState::error) {
+void FirewallHelperClient::SetEnabled(bool bEnabled)
+{
+    const FirewallHelperState tCurrent = state();
+    if (bEnabled)
+    {
+        if (tCurrent != FirewallHelperState::off && tCurrent != FirewallHelperState::error)
+        {
             return;
         }
-        if (impl_->worker.joinable())
-            impl_->worker.join();
-        // 仓储只在发起操作的 UI 线程读取，工作线程使用非敏感的身份快照。
-        auto recovery = impl_->recovery_provider ? impl_->recovery_provider()
-                                                 : std::vector<FirewallRuleIdentity>{};
+        if (m_pImpl->m_tWorker.joinable())
         {
-            std::scoped_lock lock(impl_->mutex);
-            impl_->tasks.clear();
-            impl_->recovery_rules = std::move(recovery);
-            impl_->current_state = FirewallHelperState::starting;
+            m_pImpl->m_tWorker.join();
         }
-        impl_->PostState(FirewallHelperState::starting);
-        impl_->worker = std::jthread([state = impl_.get()](std::stop_token stop) {
-            state->Run(stop);
-        });
+        // 仓储只在发起操作的 UI 线程读取，工作线程使用非敏感的身份快照。
+        auto tRecovery =
+            m_pImpl->m_tRecoveryProvider ? m_pImpl->m_tRecoveryProvider() : std::vector<FirewallRuleIdentity>{};
+        {
+            std::scoped_lock tLock(m_pImpl->mutex);
+            m_pImpl->m_arTasks.clear();
+            m_pImpl->m_arRecoveryRules = std::move(tRecovery);
+            m_pImpl->m_tCurrentState = FirewallHelperState::starting;
+        }
+        m_pImpl->PostState(FirewallHelperState::starting);
+        m_pImpl->m_tWorker = std::jthread(
+            [tState = m_pImpl.get()](std::stop_token tStop)
+            {
+                tState->Run(tStop);
+            });
         return;
     }
-    if (current != FirewallHelperState::running)
+    if (tCurrent != FirewallHelperState::running)
+    {
         return;
-    impl_->PostState(FirewallHelperState::stopping);
-    impl_->Queue({HelperOperation::shutdown_if_clean, 0});
+    }
+    m_pImpl->PostState(FirewallHelperState::stopping);
+    m_pImpl->Queue({HelperOperation::shutdown_if_clean, 0});
 }
 
-void FirewallHelperClient::SetRule(std::uint16_t local_port, bool enabled) {
-    if (local_port == 0 || state() != FirewallHelperState::running)
+void FirewallHelperClient::SetRule(std::uint16_t nLocalPort, bool bEnabled)
+{
+    if (nLocalPort == 0 || state() != FirewallHelperState::running)
+    {
         return;
-    impl_->Queue({enabled ? HelperOperation::add_rule : HelperOperation::remove_rule, local_port});
+    }
+    m_pImpl->Queue({bEnabled ? HelperOperation::add_rule : HelperOperation::remove_rule, nLocalPort});
 }
 
-FirewallHelperState FirewallHelperClient::state() const noexcept {
-    std::scoped_lock lock(impl_->mutex);
-    return impl_->current_state;
+FirewallHelperState FirewallHelperClient::state() const noexcept
+{
+    std::scoped_lock tLock(m_pImpl->mutex);
+    return m_pImpl->m_tCurrentState;
 }
 
-bool FirewallHelperClient::Shutdown() noexcept {
-    return !impl_ || impl_->Shutdown();
+bool FirewallHelperClient::Shutdown() noexcept
+{
+    return !m_pImpl || m_pImpl->Shutdown();
 }
 
-std::vector<FirewallRuleIdentity> FirewallHelperClient::TakeConfirmedCleanups() {
-    std::scoped_lock lock(impl_->mutex);
-    impl_->cleanup_notification_pending = false;
-    return std::exchange(impl_->confirmed_cleanups, {});
+std::vector<FirewallRuleIdentity> FirewallHelperClient::TakeConfirmedCleanups()
+{
+    std::scoped_lock tLock(m_pImpl->mutex);
+    m_pImpl->m_bCleanupNotificationPending = false;
+    return std::exchange(m_pImpl->m_arConfirmedCleanups, {});
 }
 
-std::optional<int> RunFirewallHelperIfRequested() {
-    int count{};
-    wchar_t** arguments = CommandLineToArgvW(GetCommandLineW(), &count);
-    if (!arguments)
+std::optional<int> RunFirewallHelperIfRequested()
+{
+    int nCount{};
+    wchar_t **pArguments = CommandLineToArgvW(GetCommandLineW(), &nCount);
+    if (!pArguments)
+    {
         return std::nullopt;
-    const auto release = [&] {
-        LocalFree(arguments);
+    }
+    const auto tRelease = [&]
+    {
+        LocalFree(pArguments);
     };
-    if (count < 2 || std::wstring_view(arguments[1]) != L"--firewall-helper") {
-        release();
+    if (nCount < 2 || std::wstring_view(pArguments[1]) != L"--firewall-helper")
+    {
+        tRelease();
         return std::nullopt;
     }
-    if (count != 5) {
-        release();
+    if (nCount != 5)
+    {
+        tRelease();
         return ERROR_INVALID_PARAMETER;
     }
-    wchar_t* end{};
-    const unsigned long parsed = wcstoul(arguments[2], &end, 10);
-    if (!end || *end != L'\0' || parsed == 0 || parsed > MAXDWORD) {
-        release();
+    wchar_t *pEnd{};
+    const unsigned long nParsed = wcstoul(pArguments[2], &pEnd, 10);
+    if (!pEnd || *pEnd != L'\0' || nParsed == 0 || nParsed > MAXDWORD)
+    {
+        tRelease();
         return ERROR_INVALID_PARAMETER;
     }
-    std::wstring pipe = arguments[3];
-    std::wstring session = arguments[4];
-    release();
-    return RunElevatedHelper(static_cast<DWORD>(parsed), std::move(pipe), std::move(session));
+    std::wstring sPipe = pArguments[3];
+    std::wstring sSession = pArguments[4];
+    tRelease();
+    return RunElevatedHelper(static_cast<DWORD>(nParsed), std::move(sPipe), std::move(sSession));
 }
 
 } // namespace SLink::app

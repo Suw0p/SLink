@@ -22,558 +22,649 @@
 #include <vector>
 #include <windowsx.h>
 
-namespace SLink::ui {
-namespace {
+namespace SLink::ui
+{
+namespace
+{
 
 #ifndef WM_DPICHANGED_AFTERPARENT
 #define WM_DPICHANGED_AFTERPARENT 0x02E3
 #endif
 
-constexpr wchar_t kTerminalPageClass[] = L"SLink.TerminalPage";
-constexpr wchar_t kTabDragPreviewClass[] = L"SLink.TerminalTabDragPreview";
-constexpr wchar_t kResizeGuideClass[] = L"SLink.TerminalResizeGuide";
-constexpr int kResizeGuideId = 2106;
-constexpr COLORREF kResizeGuideTransparentColor = RGB(1, 2, 3);
-constexpr int kTabActionFirstId = 2600;
-constexpr int kNativeControlFirstId = 3000;
-constexpr UINT_PTR kTabMotionTimerId = 1;
-constexpr UINT_PTR kDragScrollTimerId = 2;
-constexpr ULONGLONG kTabMotionDurationMs = 120;
+constexpr wchar_t chKTerminalPageClass[] = L"SLink.TerminalPage";
+constexpr wchar_t chKTabDragPreviewClass[] = L"SLink.TerminalTabDragPreview";
+constexpr wchar_t chKResizeGuideClass[] = L"SLink.TerminalResizeGuide";
+constexpr int nKResizeGuideId = 2106;
+constexpr COLORREF tKResizeGuideTransparentColor = RGB(1, 2, 3);
+constexpr int nKTabActionFirstId = 2600;
+constexpr int nKNativeControlFirstId = 3000;
+constexpr UINT_PTR tKTabMotionTimerId = 1;
+constexpr UINT_PTR tKDragScrollTimerId = 2;
+constexpr ULONGLONG tKTabMotionDurationMs = 120;
 
-bool ClientAnimationsEnabled() noexcept {
-    BOOL enabled = TRUE;
-    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) == FALSE ||
-           enabled != FALSE;
+bool ClientAnimationsEnabled() noexcept
+{
+    BOOL bEnabled = TRUE;
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &bEnabled, 0) == FALSE || bEnabled != FALSE;
 }
 
-enum class SplitDropZone {
+enum class SplitDropZone
+{
     none,
     left,
     right,
     center,
 };
 
-enum class TabHitKind {
+enum class TabHitKind
+{
     activate,
     close,
     scroll_left,
     scroll_right
 };
 
-struct TabHitAction {
+struct TTabHitAction
+{
     int id{};
-    TabHitKind kind{};
-    std::size_t pane_index{};
-    unsigned group{};
+    TabHitKind m_tKind{};
+    std::size_t m_nPaneIndex{};
+    unsigned m_nGroup{};
 };
 
-struct PaneTabIds {
-    int activate{};
-    int close{};
+struct TPaneTabIds
+{
+    int m_nActivate{};
+    int m_nClose{};
 };
 
-ATOM RegisterPageClass(HINSTANCE instance, WNDPROC proc) {
-    WNDCLASSEXW wc{sizeof(wc)};
-    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-    wc.lpfnWndProc = proc;
-    wc.hInstance = instance;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = kTerminalPageClass;
-    const ATOM atom = RegisterClassExW(&wc);
-    return atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+ATOM RegisterPageClass(HINSTANCE instance, WNDPROC tProc)
+{
+    WNDCLASSEXW tWc{sizeof(tWc)};
+    tWc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    tWc.lpfnWndProc = tProc;
+    tWc.hInstance = instance;
+    tWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    tWc.lpszClassName = chKTerminalPageClass;
+    const ATOM tAtom = RegisterClassExW(&tWc);
+    return tAtom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-LRESULT CALLBACK ResizeGuideWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (message == WM_ERASEBKGND) {
+LRESULT CALLBACK ResizeGuideWindowProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+{
+    if (nMessage == WM_ERASEBKGND)
+    {
         return 1;
     }
-    if (message == WM_PAINT) {
-        PAINTSTRUCT paint{};
-        const HDC dc = BeginPaint(window, &paint);
-        RECT rect{};
-        GetClientRect(window, &rect);
-        const HBRUSH transparent = CreateSolidBrush(kResizeGuideTransparentColor);
-        FillRect(dc, &rect, transparent);
-        DeleteObject(transparent);
-        const HBRUSH dash = CreateSolidBrush(detail::kMutedTextColor);
-        const int dash_height = std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(window)));
-        const int step =
-            dash_height + std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(window)));
-        for (int y = rect.top; y < rect.bottom; y += step) {
-            RECT mark{rect.left, y, rect.right, std::min<LONG>(y + dash_height, rect.bottom)};
-            FillRect(dc, &mark, dash);
+    if (nMessage == WM_PAINT)
+    {
+        PAINTSTRUCT tPaint{};
+        const HDC hDc = BeginPaint(hWindow, &tPaint);
+        RECT tRect{};
+        GetClientRect(hWindow, &tRect);
+        const HBRUSH hTransparent = CreateSolidBrush(tKResizeGuideTransparentColor);
+        FillRect(hDc, &tRect, hTransparent);
+        DeleteObject(hTransparent);
+        const HBRUSH hDash = CreateSolidBrush(detail::kMutedTextColor);
+        const int nDashHeight = std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(hWindow)));
+        const int nStep = nDashHeight + std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(hWindow)));
+        for (int nY = tRect.top; nY < tRect.bottom; nY += nStep)
+        {
+            RECT tMark{tRect.left, nY, tRect.right, std::min<LONG>(nY + nDashHeight, tRect.bottom)};
+            FillRect(hDc, &tMark, hDash);
         }
-        DeleteObject(dash);
-        EndPaint(window, &paint);
+        DeleteObject(hDash);
+        EndPaint(hWindow, &tPaint);
         return 0;
     }
-    return DefWindowProcW(window, message, wparam, lparam);
+    return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
 }
 
-bool RegisterResizeGuideClass(HINSTANCE instance) {
-    WNDCLASSEXW wc{sizeof(wc)};
-    wc.lpfnWndProc = &ResizeGuideWindowProc;
-    wc.hInstance = instance;
-    wc.hCursor = LoadCursorW(nullptr, IDC_SIZEWE);
-    wc.lpszClassName = kResizeGuideClass;
-    const ATOM atom = RegisterClassExW(&wc);
-    return atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+bool RegisterResizeGuideClass(HINSTANCE instance)
+{
+    WNDCLASSEXW tWc{sizeof(tWc)};
+    tWc.lpfnWndProc = &ResizeGuideWindowProc;
+    tWc.hInstance = instance;
+    tWc.hCursor = LoadCursorW(nullptr, IDC_SIZEWE);
+    tWc.lpszClassName = chKResizeGuideClass;
+    const ATOM tAtom = RegisterClassExW(&tWc);
+    return tAtom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
 } // namespace
 
 // 每个 Pane 代表一个标签组而不是一个连接；标签可在组间移动。分屏拖动只记录最终比例
 // 并绘制一次参考线，松开后才重排终端控件，避免连续 resize PTY 和昂贵重绘。
-struct TerminalPage::Impl {
-    struct PageTab {
-        TerminalTabId id{};
-        unsigned group{};
-        PaneTabIds actions{};
+struct TerminalPage::Impl
+{
+    struct PageTab
+    {
+        TerminalTabId m_tId{};
+        unsigned m_nGroup{};
+        TPaneTabIds m_tActions{};
     };
-    struct ExtractionSnapshot {
-        PageTab slot;
-        std::size_t active{};
-        std::array<std::size_t, 2> group_active{};
-        bool split{};
-        unsigned columns{};
-        std::array<float, 2> weights{1.0F, 1.0F};
-        std::size_t weight_count{};
-        std::array<std::size_t, 2> scroll_first{};
-        std::array<TerminalControl*, 2> reveal{};
-        int native_id{};
-        int selector_id{};
+    struct ExtractionSnapshot
+    {
+        PageTab m_tSlot;
+        std::size_t m_nActive{};
+        std::array<std::size_t, 2> m_arGroupActive{};
+        bool m_bSplit{};
+        unsigned m_nColumns{};
+        std::array<float, 2> m_arWeights{1.0F, 1.0F};
+        std::size_t m_nWeightCount{};
+        std::array<std::size_t, 2> m_arScrollFirst{};
+        std::array<TerminalControl *, 2> m_arReveal{};
+        int m_nNativeId{};
+        int m_nSelectorId{};
     };
-    enum class ResizeMode {
+    enum class ResizeMode
+    {
         none,
         columns,
     };
 
-    struct TabInsertionTarget {
-        std::size_t slot{};
-        unsigned group{};
-        float x{};
-        float top{};
-        float bottom{};
+    struct TabInsertionTarget
+    {
+        std::size_t m_nSlot{};
+        unsigned m_nGroup{};
+        float m_fX{};
+        float m_fTop{};
+        float m_fBottom{};
     };
 
-    TerminalPage* owner{};
-    std::unique_ptr<TerminalWorkspace> owned_workspace;
-    TerminalWorkspace* workspace{};
-    HINSTANCE instance{};
-    HWND hwnd{};
-    bool create_called{};
-    detail::UiSurface surface;
-    detail::TabDragVisual tab_drag_visual;
-    unsigned columns{1};
-    bool split_active{};
-    std::vector<std::string> server_ids;
-    std::vector<std::wstring> server_tab_names;
-    std::vector<bool> server_fixed_first;
-    HWND resize_guide{};
-    HWND tab_tooltip{};
-    std::wstring tab_tooltip_text;
-    std::optional<std::size_t> selected_server;
-    std::vector<PageTab> panes;
-    std::vector<TabHitAction> tab_hit_actions;
-    std::vector<int> pane_tab_element_ids;
+    TerminalPage *m_pOwner{};
+    std::unique_ptr<TerminalWorkspace> m_pOwnedWorkspace;
+    TerminalWorkspace *m_pWorkspace{};
+    HINSTANCE m_hInstance{};
+    HWND m_hHwnd{};
+    bool m_bCreateCalled{};
+    detail::UiSurface m_tSurface;
+    detail::TabDragVisual m_tTabDragVisual;
+    unsigned m_nColumns{1};
+    bool m_bSplitActive{};
+    std::vector<std::string> m_arServerIds;
+    std::vector<std::wstring> m_arServerTabNames;
+    std::vector<bool> m_arServerFixedFirst;
+    HWND m_hResizeGuide{};
+    HWND m_hTabTooltip{};
+    std::wstring m_sTabTooltipText;
+    std::optional<std::size_t> m_nSelectedServer;
+    std::vector<PageTab> m_arPanes;
+    std::vector<TTabHitAction> m_arTabHitActions;
+    std::vector<int> m_arPaneTabElementIds;
     // 稳定的自绘点击 ID 跟随标签移动；连接状态重绘时不会把一次点击映射到别的标签。
-    int next_tab_action_id{kTabActionFirstId + 4};
-    std::array<std::size_t, 2> tab_scroll_first{};
-    std::array<TerminalControl*, 2> reveal_tab{};
-    std::array<RECT, 2> tab_visible_regions{};
-    std::array<bool, 2> tab_overflow{};
-    std::array<std::size_t, 2> tab_visible_counts{};
-    int next_native_control_id{kNativeControlFirstId};
-    POINT tab_drag_current{};
-    std::optional<std::pair<unsigned, int>> drag_scroll_direction;
-    ULONGLONG drag_scroll_next{};
-    TerminalControl* animated_tab{};
-    bool tab_motion_enabled{ClientAnimationsEnabled()};
-    bool tab_motion_active{};
-    ULONGLONG tab_motion_start{};
-    float tab_motion_progress{1.0F};
-    HFONT selector_font{};
-    mutable std::array<std::size_t, 2> group_active{0, 0};
-    mutable std::size_t active_pane{};
-    mutable RECT pane_area{};
-    mutable std::vector<RECT> pane_rects;
-    std::vector<float> column_weights;
-    ResizeMode resize_mode{ResizeMode::none};
-    std::size_t resize_index{};
-    POINT resize_origin{};
-    std::vector<float> resize_start_weights;
-    int resize_preview_position{-1};
-    bool tab_drag_armed{};
-    bool tab_dragging{};
-    int dragged_tab_id{};
-    POINT tab_drag_origin{};
-    SplitDropZone visible_drop_zone{SplitDropZone::none};
-    std::optional<std::size_t> visible_drop_pane;
-    std::optional<TabInsertionTarget> visible_tab_insertion;
-    std::optional<MainTabDropTarget> external_drop_hint;
-    std::optional<ExtractionSnapshot> extraction_snapshot;
-    ServerActivatedCallback server_activated;
+    int m_nNextTabActionId{nKTabActionFirstId + 4};
+    std::array<std::size_t, 2> m_arTabScrollFirst{};
+    std::array<TerminalControl *, 2> m_arRevealTab{};
+    std::array<RECT, 2> m_arTabVisibleRegions{};
+    std::array<bool, 2> m_arTabOverflow{};
+    std::array<std::size_t, 2> m_arTabVisibleCounts{};
+    int m_nNextNativeControlId{nKNativeControlFirstId};
+    POINT m_tTabDragCurrent{};
+    std::optional<std::pair<unsigned, int>> m_nDragScrollDirection;
+    ULONGLONG m_tDragScrollNext{};
+    TerminalControl *m_pAnimatedTab{};
+    bool m_bTabMotionEnabled{ClientAnimationsEnabled()};
+    bool m_bTabMotionActive{};
+    ULONGLONG m_tTabMotionStart{};
+    float m_fTabMotionProgress{1.0F};
+    HFONT m_hSelectorFont{};
+    mutable std::array<std::size_t, 2> m_arGroupActive{0, 0};
+    mutable std::size_t m_nActivePane{};
+    mutable RECT m_tPaneArea{};
+    mutable std::vector<RECT> m_arPaneRects;
+    std::vector<float> m_arColumnWeights;
+    ResizeMode m_tResizeMode{ResizeMode::none};
+    std::size_t m_nResizeIndex{};
+    POINT m_tResizeOrigin{};
+    std::vector<float> m_arResizeStartWeights;
+    int m_nResizePreviewPosition{-1};
+    bool m_bTabDragArmed{};
+    bool m_bTabDragging{};
+    int m_nDraggedTabId{};
+    POINT m_tTabDragOrigin{};
+    SplitDropZone m_tVisibleDropZone{SplitDropZone::none};
+    std::optional<std::size_t> m_nVisibleDropPane;
+    std::optional<TabInsertionTarget> m_tVisibleTabInsertion;
+    std::optional<MainTabDropTarget> m_tExternalDropHint;
+    std::optional<ExtractionSnapshot> m_tExtractionSnapshot;
+    ServerActivatedCallback m_tServerActivated;
 
-    TerminalTab& Tab(std::size_t index) const noexcept {
-        return *workspace->FindTab(panes[index].id);
+    TerminalTab &Tab(std::size_t nIndex) const noexcept
+    {
+        return *m_pWorkspace->FindTab(m_arPanes[nIndex].m_tId);
     }
-    TerminalControl* Pane(std::size_t index) const noexcept {
-        return index < panes.size() ? Tab(index).control.get() : nullptr;
+    TerminalControl *Pane(std::size_t nIndex) const noexcept
+    {
+        return nIndex < m_arPanes.size() ? Tab(nIndex).control.get() : nullptr;
     }
-    std::optional<std::size_t> IndexForId(TerminalTabId id) const noexcept {
-        const auto found = std::ranges::find(panes, id, &PageTab::id);
-        return found == panes.end()
+    std::optional<std::size_t> IndexForId(TerminalTabId tId) const noexcept
+    {
+        const auto tFound = std::ranges::find(m_arPanes, tId, &PageTab::m_tId);
+        return tFound == m_arPanes.end()
                    ? std::nullopt
-                   : std::optional<std::size_t>(static_cast<std::size_t>(found - panes.begin()));
+                   : std::optional<std::size_t>(static_cast<std::size_t>(tFound - m_arPanes.begin()));
     }
-    std::size_t IndexForPane(const TerminalControl* pane) const noexcept {
-        for (std::size_t index = 0; index < panes.size(); ++index)
-            if (Pane(index) == pane)
-                return index;
-        return panes.size();
+    std::size_t IndexForPane(const TerminalControl *pPane) const noexcept
+    {
+        for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
+        {
+            if (Pane(nIndex) == pPane)
+            {
+                return nIndex;
+            }
+        }
+        return m_arPanes.size();
     }
-    void SetAllGroups(unsigned group) noexcept {
-        for (auto& slot : panes)
-            slot.group = group;
-    }
-
-    ~Impl() {
-        DestroyAuxiliaryWindows();
-        DeleteObject(selector_font);
-    }
-
-    void DestroyAuxiliaryWindows() noexcept {
-        // WS_POPUP 的实际 owner 可能是顶层主窗口，不能依赖销毁子页面顺带释放。
-        tab_drag_visual.Destroy();
-        for (HWND* helper : {&tab_tooltip, &resize_guide}) {
-            const HWND window = std::exchange(*helper, nullptr);
-            if (window && IsWindow(window))
-                DestroyWindow(window);
+    void SetAllGroups(unsigned nGroup) noexcept
+    {
+        for (auto &tSlot : m_arPanes)
+        {
+            tSlot.m_nGroup = nGroup;
         }
     }
 
-    void RecreateSelectorFont() {
-        DeleteObject(selector_font);
-        selector_font = detail::CreateUiFont(detail::WindowDpi(hwnd), 8);
-        for (std::size_t index = 0; index < panes.size(); ++index) {
-            const HWND selector = Tab(index).encoding_selector;
-            if (selector) {
-                SendMessageW(selector, WM_SETFONT, reinterpret_cast<WPARAM>(selector_font), TRUE);
+    ~Impl()
+    {
+        DestroyAuxiliaryWindows();
+        DeleteObject(m_hSelectorFont);
+    }
+
+    void DestroyAuxiliaryWindows() noexcept
+    {
+        // WS_POPUP 的实际 owner 可能是顶层主窗口，不能依赖销毁子页面顺带释放。
+        m_tTabDragVisual.Destroy();
+        for (HWND *pHelper : {&m_hTabTooltip, &m_hResizeGuide})
+        {
+            const HWND hWindow = std::exchange(*pHelper, nullptr);
+            if (hWindow && IsWindow(hWindow))
+            {
+                DestroyWindow(hWindow);
             }
         }
     }
 
-    bool EncodingSelectable(const std::size_t index) const noexcept {
-        return index < panes.size() && Tab(index).encoding_selectable;
+    void RecreateSelectorFont()
+    {
+        DeleteObject(m_hSelectorFont);
+        m_hSelectorFont = detail::CreateUiFont(detail::WindowDpi(m_hHwnd), 8);
+        for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
+        {
+            const HWND hSelector = Tab(nIndex).encoding_selector;
+            if (hSelector)
+            {
+                SendMessageW(hSelector, WM_SETFONT, reinterpret_cast<WPARAM>(m_hSelectorFont), TRUE);
+            }
+        }
     }
 
-    void SetPaneEncoding(const std::size_t index, const terminal::TerminalEncoding encoding) {
-        if (index >= panes.size()) {
+    bool EncodingSelectable(const std::size_t nIndex) const noexcept
+    {
+        return nIndex < m_arPanes.size() && Tab(nIndex).encoding_selectable;
+    }
+
+    void SetPaneEncoding(const std::size_t nIndex, const terminal::TerminalEncoding tEncoding)
+    {
+        if (nIndex >= m_arPanes.size())
+        {
             return;
         }
-        Pane(index)->SetTransportEncoding(encoding);
-        if (index < panes.size() && Tab(index).encoding_selector) {
-            SendMessageW(Tab(index).encoding_selector,
-                         CB_SETCURSEL,
-                         encoding == terminal::TerminalEncoding::Utf8 ? 0 : 1,
-                         0);
+        Pane(nIndex)->SetTransportEncoding(tEncoding);
+        if (nIndex < m_arPanes.size() && Tab(nIndex).encoding_selector)
+        {
+            SendMessageW(
+                Tab(nIndex).encoding_selector, CB_SETCURSEL, tEncoding == terminal::TerminalEncoding::Utf8 ? 0 : 1, 0);
         }
     }
 
-    unsigned GroupOf(std::size_t index) const noexcept {
-        return index < panes.size() && split_active ? std::min(panes[index].group, 1U) : 0U;
+    unsigned GroupOf(std::size_t nIndex) const noexcept
+    {
+        return nIndex < m_arPanes.size() && m_bSplitActive ? std::min(m_arPanes[nIndex].m_nGroup, 1U) : 0U;
     }
 
-    std::vector<std::size_t> TabsInGroup(unsigned group) const {
-        std::vector<std::size_t> result;
-        for (std::size_t index = 0; index < panes.size(); ++index) {
-            if (GroupOf(index) == group) {
-                result.push_back(index);
+    std::vector<std::size_t> TabsInGroup(unsigned nGroup) const
+    {
+        std::vector<std::size_t> arResult;
+        for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
+        {
+            if (GroupOf(nIndex) == nGroup)
+            {
+                arResult.push_back(nIndex);
             }
         }
-        return result;
+        return arResult;
     }
 
-    std::optional<std::size_t> FirstTabInGroup(unsigned group) const noexcept {
-        for (std::size_t index = 0; index < panes.size(); ++index) {
-            if (GroupOf(index) == group) {
-                return index;
+    std::optional<std::size_t> FirstTabInGroup(unsigned nGroup) const noexcept
+    {
+        for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
+        {
+            if (GroupOf(nIndex) == nGroup)
+            {
+                return nIndex;
             }
         }
         return std::nullopt;
     }
 
-    std::size_t ActiveTabInGroup(unsigned group) const noexcept {
-        const std::size_t candidate = group_active[std::min(group, 1U)];
-        if (candidate < panes.size() && GroupOf(candidate) == group) {
-            return candidate;
+    std::size_t ActiveTabInGroup(unsigned nGroup) const noexcept
+    {
+        const std::size_t nCandidate = m_arGroupActive[std::min(nGroup, 1U)];
+        if (nCandidate < m_arPanes.size() && GroupOf(nCandidate) == nGroup)
+        {
+            return nCandidate;
         }
-        const auto first = FirstTabInGroup(group);
+        const auto first = FirstTabInGroup(nGroup);
         return first.value_or(0);
     }
 
-    void NormalizeGroups() {
-        if (panes.empty()) {
-            split_active = false;
-            columns = 1;
-            tab_scroll_first = {};
-            reveal_tab = {};
-            group_active = {0, 0};
-            column_weights.assign(1, 1.0F);
+    void NormalizeGroups()
+    {
+        if (m_arPanes.empty())
+        {
+            m_bSplitActive = false;
+            m_nColumns = 1;
+            m_arTabScrollFirst = {};
+            m_arRevealTab = {};
+            m_arGroupActive = {0, 0};
+            m_arColumnWeights.assign(1, 1.0F);
             return;
         }
 
-        active_pane = std::min(active_pane, panes.size() - 1);
-        if (!split_active || panes.size() < 2) {
-            split_active = false;
-            columns = 1;
-            tab_scroll_first[1] = 0;
-            reveal_tab[1] = nullptr;
+        m_nActivePane = std::min(m_nActivePane, m_arPanes.size() - 1);
+        if (!m_bSplitActive || m_arPanes.size() < 2)
+        {
+            m_bSplitActive = false;
+            m_nColumns = 1;
+            m_arTabScrollFirst[1] = 0;
+            m_arRevealTab[1] = nullptr;
             SetAllGroups(0U);
-            group_active[0] = active_pane;
-            group_active[1] = 0;
-            column_weights.assign(1, 1.0F);
+            m_arGroupActive[0] = m_nActivePane;
+            m_arGroupActive[1] = 0;
+            m_arColumnWeights.assign(1, 1.0F);
             return;
         }
 
-        for (auto& slot : panes) {
-            slot.group = std::min(slot.group, 1U);
+        for (auto &tSlot : m_arPanes)
+        {
+            tSlot.m_nGroup = std::min(tSlot.m_nGroup, 1U);
         }
-        const auto left = FirstTabInGroup(0);
-        const auto right = FirstTabInGroup(1);
-        if (!left || !right) {
-            split_active = false;
-            columns = 1;
-            tab_scroll_first[1] = 0;
-            reveal_tab[1] = nullptr;
+        const auto tLeft = FirstTabInGroup(0);
+        const auto tRight = FirstTabInGroup(1);
+        if (!tLeft || !tRight)
+        {
+            m_bSplitActive = false;
+            m_nColumns = 1;
+            m_arTabScrollFirst[1] = 0;
+            m_arRevealTab[1] = nullptr;
             SetAllGroups(0U);
-            group_active[0] = active_pane;
-            group_active[1] = 0;
-            column_weights.assign(1, 1.0F);
+            m_arGroupActive[0] = m_nActivePane;
+            m_arGroupActive[1] = 0;
+            m_arColumnWeights.assign(1, 1.0F);
             return;
         }
 
-        columns = 2;
-        for (unsigned group = 0; group < 2; ++group) {
-            if (group_active[group] >= panes.size() || GroupOf(group_active[group]) != group) {
-                group_active[group] = group == 0 ? *left : *right;
+        m_nColumns = 2;
+        for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+        {
+            if (m_arGroupActive[nGroup] >= m_arPanes.size() || GroupOf(m_arGroupActive[nGroup]) != nGroup)
+            {
+                m_arGroupActive[nGroup] = nGroup == 0 ? *tLeft : *tRight;
             }
         }
-        if (column_weights.size() != 2) {
-            column_weights.assign(2, 1.0F);
+        if (m_arColumnWeights.size() != 2)
+        {
+            m_arColumnWeights.assign(2, 1.0F);
         }
     }
 
-    void MoveTabToGroup(std::size_t index, unsigned group) {
-        if (index >= panes.size()) {
+    void MoveTabToGroup(std::size_t nIndex, unsigned nGroup)
+    {
+        if (nIndex >= m_arPanes.size())
+        {
             return;
         }
-        panes[index].group = std::min(group, 1U);
-        group_active[panes[index].group] = index;
-        active_pane = index;
+        m_arPanes[nIndex].m_nGroup = std::min(nGroup, 1U);
+        m_arGroupActive[m_arPanes[nIndex].m_nGroup] = nIndex;
+        m_nActivePane = nIndex;
         NormalizeGroups();
     }
 
-    static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-        auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-        if (message == WM_NCCREATE) {
-            const auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
-            self = static_cast<Impl*>(create->lpCreateParams);
-            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-            self->hwnd = window;
+    static LRESULT CALLBACK WindowProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+    {
+        auto *pSelf = reinterpret_cast<Impl *>(GetWindowLongPtrW(hWindow, GWLP_USERDATA));
+        if (nMessage == WM_NCCREATE)
+        {
+            const auto *pCreate = reinterpret_cast<CREATESTRUCTW *>(nLparam);
+            pSelf = static_cast<Impl *>(pCreate->lpCreateParams);
+            SetWindowLongPtrW(hWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pSelf));
+            pSelf->m_hHwnd = hWindow;
         }
-        if (!self) {
-            return DefWindowProcW(window, message, wparam, lparam);
+        if (!pSelf)
+        {
+            return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
         }
 
-        switch (message) {
+        switch (nMessage)
+        {
         case WM_MOUSEWHEEL:
-            if (self->RouteMouseWheel(wparam, lparam))
-                return 0;
-            break;
-        case WM_TIMER:
-            if (wparam == kTabMotionTimerId) {
-                self->TickTabMotion();
+            if (pSelf->RouteMouseWheel(nWparam, nLparam))
+            {
                 return 0;
             }
-            if (wparam == kDragScrollTimerId) {
-                self->TickDragScroll();
+            break;
+        case WM_TIMER:
+            if (nWparam == tKTabMotionTimerId)
+            {
+                pSelf->TickTabMotion();
+                return 0;
+            }
+            if (nWparam == tKDragScrollTimerId)
+            {
+                pSelf->TickDragScroll();
                 return 0;
             }
             break;
         case WM_SETTINGCHANGE:
-            self->tab_motion_enabled = ClientAnimationsEnabled();
-            if (!self->tab_motion_enabled) {
-                self->tab_motion_active = false;
-                self->tab_motion_progress = 1.0F;
-                KillTimer(window, kTabMotionTimerId);
-                self->UpdateTabAccent();
-                self->InvalidateTabStrip();
+            pSelf->m_bTabMotionEnabled = ClientAnimationsEnabled();
+            if (!pSelf->m_bTabMotionEnabled)
+            {
+                pSelf->m_bTabMotionActive = false;
+                pSelf->m_fTabMotionProgress = 1.0F;
+                KillTimer(hWindow, tKTabMotionTimerId);
+                pSelf->UpdateTabAccent();
+                pSelf->InvalidateTabStrip();
             }
             break;
         case WM_DESTROY:
-            KillTimer(window, kTabMotionTimerId);
-            KillTimer(window, kDragScrollTimerId);
-            self->DestroyAuxiliaryWindows();
+            KillTimer(hWindow, tKTabMotionTimerId);
+            KillTimer(hWindow, tKDragScrollTimerId);
+            pSelf->DestroyAuxiliaryWindows();
             break;
         case WM_NCDESTROY:
-            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-            self->hwnd = nullptr;
-            return DefWindowProcW(window, message, wparam, lparam);
+            SetWindowLongPtrW(hWindow, GWLP_USERDATA, 0);
+            pSelf->m_hHwnd = nullptr;
+            return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
         case WM_GETDLGCODE:
-            if (self->tab_drag_armed || self->tab_dragging)
+            if (pSelf->m_bTabDragArmed || pSelf->m_bTabDragging)
+            {
                 return DLGC_WANTALLKEYS;
+            }
             break;
         case WM_KEYDOWN:
-            if (self->tab_drag_armed || self->tab_dragging) {
-                if (wparam == VK_ESCAPE)
-                    self->CancelDrag(true);
+            if (pSelf->m_bTabDragArmed || pSelf->m_bTabDragging)
+            {
+                if (nWparam == VK_ESCAPE)
+                {
+                    pSelf->CancelDrag(true);
+                }
                 return 0;
             }
             break;
         case WM_CHAR:
         case WM_SYSCHAR:
-            if (self->tab_drag_armed || self->tab_dragging)
+            if (pSelf->m_bTabDragArmed || pSelf->m_bTabDragging)
+            {
                 return 0;
+            }
             break;
         case WM_CANCELMODE:
-            self->CancelDrag(true);
-            self->surface.CancelPointer();
+            pSelf->CancelDrag(true);
+            pSelf->m_tSurface.CancelPointer();
             return 0;
         case WM_NOTIFY:
-            if (self->tab_tooltip &&
-                reinterpret_cast<NMHDR*>(lparam)->hwndFrom == self->tab_tooltip &&
-                reinterpret_cast<NMHDR*>(lparam)->code == TTN_GETDISPINFOW) {
-                auto* info = reinterpret_cast<NMTTDISPINFOW*>(lparam);
-                POINT cursor{};
-                GetCursorPos(&cursor);
-                ScreenToClient(window, &cursor);
-                const auto* action = self->ActionForId(self->ElementAt(cursor));
-                self->tab_tooltip_text.clear();
-                if (!self->tab_dragging && action && action->kind == TabHitKind::activate &&
-                    action->pane_index < self->panes.size()) {
-                    self->tab_tooltip_text = self->Tab(action->pane_index).title;
+            if (pSelf->m_hTabTooltip && reinterpret_cast<NMHDR *>(nLparam)->hwndFrom == pSelf->m_hTabTooltip &&
+                reinterpret_cast<NMHDR *>(nLparam)->code == TTN_GETDISPINFOW)
+            {
+                auto *pInfo = reinterpret_cast<NMTTDISPINFOW *>(nLparam);
+                POINT tCursor{};
+                GetCursorPos(&tCursor);
+                ScreenToClient(hWindow, &tCursor);
+                const auto *pAction = pSelf->ActionForId(pSelf->ElementAt(tCursor));
+                pSelf->m_sTabTooltipText.clear();
+                if (!pSelf->m_bTabDragging && pAction && pAction->m_tKind == TabHitKind::activate &&
+                    pAction->m_nPaneIndex < pSelf->m_arPanes.size())
+                {
+                    pSelf->m_sTabTooltipText = pSelf->Tab(pAction->m_nPaneIndex).title;
                 }
-                info->lpszText = self->tab_tooltip_text.data();
+                pInfo->lpszText = pSelf->m_sTabTooltipText.data();
                 return 0;
             }
             break;
         case WM_SIZE:
-            self->surface.Resize(LOWORD(lparam), HIWORD(lparam));
-            self->Layout(LOWORD(lparam), HIWORD(lparam));
+            pSelf->m_tSurface.Resize(LOWORD(nLparam), HIWORD(nLparam));
+            pSelf->Layout(LOWORD(nLparam), HIWORD(nLparam));
             return 0;
-        case WM_DPICHANGED_AFTERPARENT: {
-            self->surface.DpiChanged();
-            self->RecreateSelectorFont();
-            RECT rect{};
-            GetClientRect(window, &rect);
-            self->Layout(rect.right, rect.bottom);
+        case WM_DPICHANGED_AFTERPARENT:
+        {
+            pSelf->m_tSurface.DpiChanged();
+            pSelf->RecreateSelectorFont();
+            RECT tRect{};
+            GetClientRect(hWindow, &tRect);
+            pSelf->Layout(tRect.right, tRect.bottom);
             return 0;
         }
         case WM_COMMAND:
-            if (HIWORD(wparam) == CBN_SELCHANGE) {
-                const HWND selector = reinterpret_cast<HWND>(lparam);
-                for (std::size_t index = 0; index < self->panes.size(); ++index) {
-                    if (self->Tab(index).encoding_selector != selector)
+            if (HIWORD(nWparam) == CBN_SELCHANGE)
+            {
+                const HWND hSelector = reinterpret_cast<HWND>(nLparam);
+                for (std::size_t nIndex = 0; nIndex < pSelf->m_arPanes.size(); ++nIndex)
+                {
+                    if (pSelf->Tab(nIndex).encoding_selector != hSelector)
+                    {
                         continue;
-                    const LRESULT selected = SendMessageW(selector, CB_GETCURSEL, 0, 0);
-                    self->SetPaneEncoding(index,
-                                          selected == 1 ? terminal::TerminalEncoding::Gb18030
-                                                        : terminal::TerminalEncoding::Utf8);
-                    if (index < self->panes.size()) {
-                        SetFocus(self->Pane(index)->hwnd());
+                    }
+                    const LRESULT nSelected = SendMessageW(hSelector, CB_GETCURSEL, 0, 0);
+                    pSelf->SetPaneEncoding(nIndex,
+                                           nSelected == 1 ? terminal::TerminalEncoding::Gb18030
+                                                          : terminal::TerminalEncoding::Utf8);
+                    if (nIndex < pSelf->m_arPanes.size())
+                    {
+                        SetFocus(pSelf->Pane(nIndex)->hwnd());
                     }
                     return 0;
                 }
             }
             break;
         case WM_MOUSEMOVE:
-            if (self->resize_mode != ResizeMode::none) {
-                self->UpdateResize({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            if (pSelf->m_tResizeMode != ResizeMode::none)
+            {
+                pSelf->UpdateResize({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
                 return 0;
             }
-            self->HandlePointerMove({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}, wparam);
+            pSelf->HandlePointerMove({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)}, nWparam);
             return 0;
         case WM_MOUSELEAVE:
-            self->surface.PointerLeave();
+            pSelf->m_tSurface.PointerLeave();
             return 0;
         case WM_LBUTTONDOWN:
-            if (self->BeginResize({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)})) {
+            if (pSelf->BeginResize({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)}))
+            {
                 return 0;
             }
-            if (self->HandlePointerDown({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)})) {
+            if (pSelf->HandlePointerDown({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)}))
+            {
                 return 0;
             }
             break;
         case WM_LBUTTONUP:
-            if (self->resize_mode != ResizeMode::none) {
-                self->EndResize();
+            if (pSelf->m_tResizeMode != ResizeMode::none)
+            {
+                pSelf->EndResize();
                 return 0;
             }
-            self->HandlePointerUp({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            pSelf->HandlePointerUp({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
             return 0;
         case WM_CAPTURECHANGED:
-            if (self->resize_mode != ResizeMode::none) {
-                ShowWindow(self->resize_guide, SW_HIDE);
-                if (self->resize_start_weights.size() == 2) {
-                    self->column_weights = self->resize_start_weights;
+            if (pSelf->m_tResizeMode != ResizeMode::none)
+            {
+                ShowWindow(pSelf->m_hResizeGuide, SW_HIDE);
+                if (pSelf->m_arResizeStartWeights.size() == 2)
+                {
+                    pSelf->m_arColumnWeights = pSelf->m_arResizeStartWeights;
                 }
             }
-            self->resize_preview_position = -1;
-            self->resize_mode = ResizeMode::none;
-            self->resize_start_weights.clear();
-            self->CancelDrag(true);
-            self->surface.CancelPointer();
+            pSelf->m_nResizePreviewPosition = -1;
+            pSelf->m_tResizeMode = ResizeMode::none;
+            pSelf->m_arResizeStartWeights.clear();
+            pSelf->CancelDrag(true);
+            pSelf->m_tSurface.CancelPointer();
             return 0;
         case WM_SETCURSOR:
-            if (self->SetResizeCursor()) {
+            if (pSelf->SetResizeCursor())
+            {
                 return TRUE;
             }
-            if (self->tab_dragging) {
+            if (pSelf->m_bTabDragging)
+            {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                 return TRUE;
             }
-            if (self->surface.hovered_id() != 0) {
+            if (pSelf->m_tSurface.hovered_id() != 0)
+            {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
             break;
-        case WM_DRAWITEM: {
-            const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
-            if (draw && draw->CtlID == kResizeGuideId && draw->hDC) {
-                const HBRUSH background = CreateSolidBrush(kResizeGuideTransparentColor);
-                FillRect(draw->hDC, &draw->rcItem, background);
-                DeleteObject(background);
-                const HBRUSH dash = CreateSolidBrush(detail::kMutedTextColor);
-                const int dash_height =
-                    std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(window)));
-                const int step =
-                    dash_height + std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(window)));
-                for (int y = draw->rcItem.top; y < draw->rcItem.bottom; y += step) {
-                    RECT mark{draw->rcItem.left,
-                              y,
-                              draw->rcItem.right,
-                              std::min<LONG>(y + dash_height, draw->rcItem.bottom)};
-                    FillRect(draw->hDC, &mark, dash);
+        case WM_DRAWITEM:
+        {
+            const auto *pDraw = reinterpret_cast<const DRAWITEMSTRUCT *>(nLparam);
+            if (pDraw && pDraw->CtlID == nKResizeGuideId && pDraw->hDC)
+            {
+                const HBRUSH hBackground = CreateSolidBrush(tKResizeGuideTransparentColor);
+                FillRect(pDraw->hDC, &pDraw->rcItem, hBackground);
+                DeleteObject(hBackground);
+                const HBRUSH hDash = CreateSolidBrush(detail::kMutedTextColor);
+                const int nDashHeight = std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(hWindow)));
+                const int nStep = nDashHeight + std::max(2, detail::ScaleForDpi(3, detail::WindowDpi(hWindow)));
+                for (int nY = pDraw->rcItem.top; nY < pDraw->rcItem.bottom; nY += nStep)
+                {
+                    RECT tMark{pDraw->rcItem.left,
+                               nY,
+                               pDraw->rcItem.right,
+                               std::min<LONG>(nY + nDashHeight, pDraw->rcItem.bottom)};
+                    FillRect(pDraw->hDC, &tMark, hDash);
                 }
-                DeleteObject(dash);
+                DeleteObject(hDash);
                 return TRUE;
             }
             break;
         }
         case WM_PAINT:
-            self->surface.Paint(detail::UiColor(detail::kWindowColor));
+            pSelf->m_tSurface.Paint(detail::UiColor(detail::kWindowColor));
             return 0;
-        case WM_CTLCOLOREDIT: {
-            const HDC dc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(dc, detail::kTextColor);
-            SetBkColor(dc, detail::kPanelColor);
+        case WM_CTLCOLOREDIT:
+        {
+            const HDC hDc = reinterpret_cast<HDC>(nWparam);
+            SetTextColor(hDc, detail::kTextColor);
+            SetBkColor(hDc, detail::kPanelColor);
             return reinterpret_cast<LRESULT>(detail::PanelThemeBrush());
         }
-        case WM_CTLCOLORBTN: {
-            const HDC dc = reinterpret_cast<HDC>(wparam);
-            SetTextColor(dc, detail::kTextColor);
-            SetBkColor(dc, detail::kPanelColor);
+        case WM_CTLCOLORBTN:
+        {
+            const HDC hDc = reinterpret_cast<HDC>(nWparam);
+            SetTextColor(hDc, detail::kTextColor);
+            SetBkColor(hDc, detail::kPanelColor);
             return reinterpret_cast<LRESULT>(detail::PanelThemeBrush());
         }
         case WM_ERASEBKGND:
@@ -581,1875 +672,2252 @@ struct TerminalPage::Impl {
         default:
             break;
         }
-        return DefWindowProcW(window, message, wparam, lparam);
+        return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     }
 
-    int ElementAt(POINT point) const noexcept {
-        for (auto iterator = surface.elements().rbegin(); iterator != surface.elements().rend();
-             ++iterator) {
-            const auto& element = *iterator;
-            if (element.id != 0 && element.visible && element.enabled &&
-                point.x >= element.bounds.left && point.x < element.bounds.right &&
-                point.y >= element.bounds.top && point.y < element.bounds.bottom) {
-                return element.id;
+    int ElementAt(POINT tPoint) const noexcept
+    {
+        for (auto tIterator = m_tSurface.elements().rbegin(); tIterator != m_tSurface.elements().rend(); ++tIterator)
+        {
+            const auto &tElement = *tIterator;
+            if (tElement.id != 0 && tElement.visible && tElement.enabled && tPoint.x >= tElement.bounds.left &&
+                tPoint.x < tElement.bounds.right && tPoint.y >= tElement.bounds.top &&
+                tPoint.y < tElement.bounds.bottom)
+            {
+                return tElement.id;
             }
         }
         return 0;
     }
 
-    int AddTabAction(TabHitAction action) {
-        switch (action.kind) {
+    int AddTabAction(TTabHitAction tAction)
+    {
+        switch (tAction.m_tKind)
+        {
         case TabHitKind::activate:
-            action.id = panes[action.pane_index].actions.activate;
+            tAction.id = m_arPanes[tAction.m_nPaneIndex].m_tActions.m_nActivate;
             break;
         case TabHitKind::close:
-            action.id = panes[action.pane_index].actions.close;
+            tAction.id = m_arPanes[tAction.m_nPaneIndex].m_tActions.m_nClose;
             break;
         case TabHitKind::scroll_left:
-            action.id = kTabActionFirstId + static_cast<int>(action.group) * 2;
+            tAction.id = nKTabActionFirstId + static_cast<int>(tAction.m_nGroup) * 2;
             break;
         case TabHitKind::scroll_right:
-            action.id = kTabActionFirstId + static_cast<int>(action.group) * 2 + 1;
+            tAction.id = nKTabActionFirstId + static_cast<int>(tAction.m_nGroup) * 2 + 1;
             break;
         }
-        tab_hit_actions.push_back(action);
-        return action.id;
+        m_arTabHitActions.push_back(tAction);
+        return tAction.id;
     }
 
-    [[nodiscard]] const TabHitAction* ActionForId(const int id) const noexcept {
-        const auto found = std::ranges::find(tab_hit_actions, id, &TabHitAction::id);
-        return found == tab_hit_actions.end() ? nullptr : &*found;
+    [[nodiscard]] const TTabHitAction *ActionForId(const int nId) const noexcept
+    {
+        const auto tFound = std::ranges::find(m_arTabHitActions, nId, &TTabHitAction::id);
+        return tFound == m_arTabHitActions.end() ? nullptr : &*tFound;
     }
 
-    void RequestReveal(const std::size_t index) noexcept {
-        if (index < panes.size()) {
-            for (TerminalControl*& pending : reveal_tab) {
-                if (pending == Pane(index)) {
-                    pending = nullptr;
+    void RequestReveal(const std::size_t nIndex) noexcept
+    {
+        if (nIndex < m_arPanes.size())
+        {
+            for (TerminalControl *&tPending : m_arRevealTab)
+            {
+                if (tPending == Pane(nIndex))
+                {
+                    tPending = nullptr;
                 }
             }
-            reveal_tab[GroupOf(index)] = Pane(index);
+            m_arRevealTab[GroupOf(nIndex)] = Pane(nIndex);
         }
     }
 
-    void ShowPaneCreationFailure() const {
-        const HWND previous_focus = GetFocus();
-        ::SLink::ui::ShowMessageDialog(
-            hwnd, L"无法创建终端，请检查系统资源。", L"SLink", MB_OK | MB_ICONERROR);
-        if (previous_focus && IsWindow(previous_focus)) {
-            SetFocus(previous_focus);
+    void ShowPaneCreationFailure() const
+    {
+        const HWND hPreviousFocus = GetFocus();
+        ::SLink::ui::ShowMessageDialog(m_hHwnd, L"无法创建终端，请检查系统资源。", L"SLink", MB_OK | MB_ICONERROR);
+        if (hPreviousFocus && IsWindow(hPreviousFocus))
+        {
+            SetFocus(hPreviousFocus);
         }
     }
 
-    std::pair<ResizeMode, std::size_t> ResizeHandleAt(POINT point) const noexcept {
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const int hit = detail::ScaleForDpi(9, dpi);
-        if (!split_active || pane_rects.size() < 2) {
+    std::pair<ResizeMode, std::size_t> ResizeHandleAt(POINT tPoint) const noexcept
+    {
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        const int nHit = detail::ScaleForDpi(9, nDpi);
+        if (!m_bSplitActive || m_arPaneRects.size() < 2)
+        {
             return {ResizeMode::none, 0};
         }
-        if (const auto left = FirstTabInGroup(0)) {
-            const RECT& pane = pane_rects[*left];
-            if (std::abs(point.x - pane.right) <= hit && point.y >= pane_area.top &&
-                point.y <= pane_area.bottom) {
+        if (const auto tLeft = FirstTabInGroup(0))
+        {
+            const RECT &tPane = m_arPaneRects[*tLeft];
+            if (std::abs(tPoint.x - tPane.right) <= nHit && tPoint.y >= m_tPaneArea.top &&
+                tPoint.y <= m_tPaneArea.bottom)
+            {
                 return {ResizeMode::columns, 0};
             }
         }
         return {ResizeMode::none, 0};
     }
 
-    bool BeginResize(POINT point) {
-        const auto [mode, index] = ResizeHandleAt(point);
-        if (mode == ResizeMode::none) {
+    bool BeginResize(POINT tPoint)
+    {
+        const auto [mode, index] = ResizeHandleAt(tPoint);
+        if (mode == ResizeMode::none)
+        {
             return false;
         }
-        resize_mode = mode;
-        resize_index = index;
-        resize_origin = point;
-        resize_start_weights.clear();
-        if (mode == ResizeMode::columns) {
-            resize_start_weights.assign(2, 1.0F);
-            for (unsigned group = 0; group < 2; ++group) {
-                const auto tab = FirstTabInGroup(group);
-                if (tab) {
-                    resize_start_weights[group] =
-                        static_cast<float>(pane_rects[*tab].right - pane_rects[*tab].left);
+        m_tResizeMode = mode;
+        m_nResizeIndex = index;
+        m_tResizeOrigin = tPoint;
+        m_arResizeStartWeights.clear();
+        if (mode == ResizeMode::columns)
+        {
+            m_arResizeStartWeights.assign(2, 1.0F);
+            for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+            {
+                const auto tTab = FirstTabInGroup(nGroup);
+                if (tTab)
+                {
+                    m_arResizeStartWeights[nGroup] =
+                        static_cast<float>(m_arPaneRects[*tTab].right - m_arPaneRects[*tTab].left);
                 }
             }
-            if (const auto left = FirstTabInGroup(0)) {
-                resize_preview_position = pane_rects[*left].right;
+            if (const auto tLeft = FirstTabInGroup(0))
+            {
+                m_nResizePreviewPosition = m_arPaneRects[*tLeft].right;
             }
         }
-        SetCapture(hwnd);
+        SetCapture(m_hHwnd);
         SetResizeCursor();
         ToggleResizeGuide();
         return true;
     }
 
-    void ToggleResizeGuide() const {
-        if (!resize_guide) {
+    void ToggleResizeGuide() const
+    {
+        if (!m_hResizeGuide)
+        {
             return;
         }
-        if (resize_mode != ResizeMode::columns || resize_preview_position < 0) {
-            ShowWindow(resize_guide, SW_HIDE);
+        if (m_tResizeMode != ResizeMode::columns || m_nResizePreviewPosition < 0)
+        {
+            ShowWindow(m_hResizeGuide, SW_HIDE);
             return;
         }
-        const int thickness = std::max(1, detail::ScaleForDpi(2, detail::WindowDpi(hwnd)));
-        const int guide_top = pane_area.top;
-        const int guide_bottom = pane_area.bottom;
-        POINT origin{resize_preview_position - thickness / 2, guide_top};
-        ClientToScreen(hwnd, &origin);
-        SetWindowPos(resize_guide,
+        const int nThickness = std::max(1, detail::ScaleForDpi(2, detail::WindowDpi(m_hHwnd)));
+        const int nGuideTop = m_tPaneArea.top;
+        const int nGuideBottom = m_tPaneArea.bottom;
+        POINT tOrigin{m_nResizePreviewPosition - nThickness / 2, nGuideTop};
+        ClientToScreen(m_hHwnd, &tOrigin);
+        SetWindowPos(m_hResizeGuide,
                      HWND_TOPMOST,
-                     origin.x,
-                     origin.y,
-                     thickness,
-                     std::max(1, guide_bottom - guide_top),
+                     tOrigin.x,
+                     tOrigin.y,
+                     nThickness,
+                     std::max(1, nGuideBottom - nGuideTop),
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(resize_guide, nullptr, FALSE);
-        UpdateWindow(resize_guide);
+        InvalidateRect(m_hResizeGuide, nullptr, FALSE);
+        UpdateWindow(m_hResizeGuide);
     }
 
-    void UpdateResize(POINT point) {
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const int minimum_pane = detail::ScaleForDpi(120, dpi);
-        if (resize_mode == ResizeMode::columns && resize_index + 1 < resize_start_weights.size()) {
-            const int delta = point.x - resize_origin.x;
-            const float combined =
-                resize_start_weights[resize_index] + resize_start_weights[resize_index + 1];
-            const float first =
-                std::clamp(resize_start_weights[resize_index] + static_cast<float>(delta),
-                           static_cast<float>(minimum_pane),
-                           std::max(static_cast<float>(minimum_pane), combined - minimum_pane));
-            const int next_preview = pane_area.left + static_cast<int>(std::lround(first));
-            if (next_preview != resize_preview_position) {
-                resize_preview_position = next_preview;
+    void UpdateResize(POINT tPoint)
+    {
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        const int nMinimumPane = detail::ScaleForDpi(120, nDpi);
+        if (m_tResizeMode == ResizeMode::columns && m_nResizeIndex + 1 < m_arResizeStartWeights.size())
+        {
+            const int nDelta = tPoint.x - m_tResizeOrigin.x;
+            const float fCombined = m_arResizeStartWeights[m_nResizeIndex] + m_arResizeStartWeights[m_nResizeIndex + 1];
+            const float fFirst = std::clamp(m_arResizeStartWeights[m_nResizeIndex] + static_cast<float>(nDelta),
+                                            static_cast<float>(nMinimumPane),
+                                            std::max(static_cast<float>(nMinimumPane), fCombined - nMinimumPane));
+            const int nNextPreview = m_tPaneArea.left + static_cast<int>(std::lround(fFirst));
+            if (nNextPreview != m_nResizePreviewPosition)
+            {
+                m_nResizePreviewPosition = nNextPreview;
                 ToggleResizeGuide();
             }
-            auto weights = resize_start_weights;
-            weights[resize_index] = first;
-            weights[resize_index + 1] = combined - first;
-            column_weights = std::move(weights);
+            auto tWeights = m_arResizeStartWeights;
+            tWeights[m_nResizeIndex] = fFirst;
+            tWeights[m_nResizeIndex + 1] = fCombined - fFirst;
+            m_arColumnWeights = std::move(tWeights);
         }
         // Keep terminal grids stable while the divider is dragged and commit
         // the final geometry on mouse-up.
     }
 
-    void EndResize() {
-        ShowWindow(resize_guide, SW_HIDE);
-        resize_preview_position = -1;
-        resize_mode = ResizeMode::none;
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        Layout(client.right, client.bottom);
-        RedrawWindow(hwnd, &pane_area, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
-        resize_start_weights.clear();
-        if (GetCapture() == hwnd) {
+    void EndResize()
+    {
+        ShowWindow(m_hResizeGuide, SW_HIDE);
+        m_nResizePreviewPosition = -1;
+        m_tResizeMode = ResizeMode::none;
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        Layout(tClient.right, tClient.bottom);
+        RedrawWindow(m_hHwnd, &m_tPaneArea, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+        m_arResizeStartWeights.clear();
+        if (GetCapture() == m_hHwnd)
+        {
             ReleaseCapture();
         }
     }
 
-    bool SetResizeCursor() const {
-        POINT point{};
-        GetCursorPos(&point);
-        ScreenToClient(hwnd, &point);
-        const auto [mode, index] = ResizeHandleAt(point);
+    bool SetResizeCursor() const
+    {
+        POINT tPoint{};
+        GetCursorPos(&tPoint);
+        ScreenToClient(m_hHwnd, &tPoint);
+        const auto [mode, index] = ResizeHandleAt(tPoint);
         (void)index;
-        if (resize_mode == ResizeMode::columns || mode == ResizeMode::columns) {
+        if (m_tResizeMode == ResizeMode::columns || mode == ResizeMode::columns)
+        {
             SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             return true;
         }
         return false;
     }
 
-    bool HandlePointerDown(POINT point) {
-        const int id = ElementAt(point);
-        if (const auto* action = ActionForId(id); action && action->kind == TabHitKind::activate) {
-            const auto index = action->pane_index;
-            Focus(index);
-            dragged_tab_id = panes[index].actions.activate;
-            tab_drag_origin = point;
-            tab_drag_current = point;
-            tab_drag_armed = true;
-            tab_dragging = false;
+    bool HandlePointerDown(POINT tPoint)
+    {
+        const int nId = ElementAt(tPoint);
+        if (const auto *pAction = ActionForId(nId); pAction && pAction->m_tKind == TabHitKind::activate)
+        {
+            const auto tIndex = pAction->m_nPaneIndex;
+            Focus(tIndex);
+            m_nDraggedTabId = m_arPanes[tIndex].m_tActions.m_nActivate;
+            m_tTabDragOrigin = tPoint;
+            m_tTabDragCurrent = tPoint;
+            m_bTabDragArmed = true;
+            m_bTabDragging = false;
         }
-        const bool captured = surface.PointerDown(point);
-        if (tab_drag_armed)
-            SetFocus(hwnd); // 拖动期间键盘属于页面，不能进入 SSH/本地 CMD。
-        return captured;
+        const bool bCaptured = m_tSurface.PointerDown(tPoint);
+        if (m_bTabDragArmed)
+        {
+            SetFocus(m_hHwnd); // 拖动期间键盘属于页面，不能进入 SSH/本地 CMD。
+        }
+        return bCaptured;
     }
 
-    std::optional<std::size_t> TabIndexForId(int id) const noexcept {
-        if (id == 0)
+    std::optional<std::size_t> TabIndexForId(int nId) const noexcept
+    {
+        if (nId == 0)
+        {
             return std::nullopt;
-        for (std::size_t index = 0; index < panes.size(); ++index)
-            if (panes[index].actions.activate == id)
-                return index;
+        }
+        for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
+        {
+            if (m_arPanes[nIndex].m_tActions.m_nActivate == nId)
+            {
+                return nIndex;
+            }
+        }
         return std::nullopt;
     }
 
-    void HandlePointerMove(POINT point, WPARAM key_state) {
-        if (!tab_dragging)
-            surface.PointerMove(point);
-        if (!tab_drag_armed || (key_state & MK_LBUTTON) == 0) {
+    void HandlePointerMove(POINT tPoint, WPARAM nKeyState)
+    {
+        if (!m_bTabDragging)
+        {
+            m_tSurface.PointerMove(tPoint);
+        }
+        if (!m_bTabDragArmed || (nKeyState & MK_LBUTTON) == 0)
+        {
             return;
         }
-        const auto source = TabIndexForId(dragged_tab_id);
-        if (!source) {
+        const auto tSource = TabIndexForId(m_nDraggedTabId);
+        if (!tSource)
+        {
             CancelDrag(true);
             return;
         }
-        if (!tab_dragging && (std::abs(point.x - tab_drag_origin.x) >=
-                                  detail::ScaleForDpi(6, detail::WindowDpi(hwnd)) ||
-                              std::abs(point.y - tab_drag_origin.y) >=
-                                  detail::ScaleForDpi(6, detail::WindowDpi(hwnd)))) {
-            tab_dragging = true;
-            BeginTabDragPreview(point);
+        if (!m_bTabDragging &&
+            (std::abs(tPoint.x - m_tTabDragOrigin.x) >= detail::ScaleForDpi(6, detail::WindowDpi(m_hHwnd)) ||
+             std::abs(tPoint.y - m_tTabDragOrigin.y) >= detail::ScaleForDpi(6, detail::WindowDpi(m_hHwnd))))
+        {
+            m_bTabDragging = true;
+            BeginTabDragPreview(tPoint);
         }
-        if (!tab_dragging) {
+        if (!m_bTabDragging)
+        {
             return;
         }
-        tab_drag_current = point;
-        UpdateEdgeScroll(point);
-        MoveTabDragPreview(point);
-        const auto next_insertion = TabInsertionAt(point, *source);
-        const auto next_pane = next_insertion ? std::nullopt : PaneAt(point);
-        const SplitDropZone next = next_insertion ? SplitDropZone::none : DropZoneAt(point);
-        if (next != visible_drop_zone || next_pane != visible_drop_pane ||
-            !SameInsertion(next_insertion, visible_tab_insertion)) {
-            visible_drop_zone = next;
-            visible_drop_pane = next_pane;
-            visible_tab_insertion = next_insertion;
+        m_tTabDragCurrent = tPoint;
+        UpdateEdgeScroll(tPoint);
+        MoveTabDragPreview(tPoint);
+        const auto tNextInsertion = TabInsertionAt(tPoint, *tSource);
+        const auto tNextPane = tNextInsertion ? std::nullopt : PaneAt(tPoint);
+        const SplitDropZone tNext = tNextInsertion ? SplitDropZone::none : DropZoneAt(tPoint);
+        if (tNext != m_tVisibleDropZone || tNextPane != m_nVisibleDropPane ||
+            !SameInsertion(tNextInsertion, m_tVisibleTabInsertion))
+        {
+            m_tVisibleDropZone = tNext;
+            m_nVisibleDropPane = tNextPane;
+            m_tVisibleTabInsertion = tNextInsertion;
             BuildElements();
             InvalidateTabStrip();
         }
     }
 
-    void HandlePointerUp(POINT point) {
-        const bool dragged = tab_dragging;
-        const int tab = dragged_tab_id;
-        const auto clicked = surface.PointerUp(point);
-        if (dragged) {
-            if (const auto source = TabIndexForId(tab))
-                HandleTabDrop(*source, point);
+    void HandlePointerUp(POINT tPoint)
+    {
+        const bool bDragged = m_bTabDragging;
+        const int nTab = m_nDraggedTabId;
+        const auto tClicked = m_tSurface.PointerUp(tPoint);
+        if (bDragged)
+        {
+            if (const auto tSource = TabIndexForId(nTab))
+            {
+                HandleTabDrop(*tSource, tPoint);
+            }
             CancelDrag(true);
             return;
         }
         CancelDrag(true);
-        if (clicked) {
-            HandleClick(*clicked);
+        if (tClicked)
+        {
+            HandleClick(*tClicked);
         }
     }
 
-    void HandleClick(int id) {
-        const auto* found = ActionForId(id);
-        if (!found) {
+    void HandleClick(int nId)
+    {
+        const auto *pFound = ActionForId(nId);
+        if (!pFound)
+        {
             return;
         }
-        const TabHitAction action = *found;
-        switch (action.kind) {
+        const TTabHitAction tAction = *pFound;
+        switch (tAction.m_tKind)
+        {
         case TabHitKind::activate:
-            Focus(action.pane_index);
+            Focus(tAction.m_nPaneIndex);
             break;
         case TabHitKind::close:
-            ClosePane(action.pane_index);
+            ClosePane(tAction.m_nPaneIndex);
             break;
         case TabHitKind::scroll_left:
         case TabHitKind::scroll_right:
-            ScrollGroup(action.group, action.kind == TabHitKind::scroll_left ? -1 : 1, true);
+            ScrollGroup(tAction.m_nGroup, tAction.m_tKind == TabHitKind::scroll_left ? -1 : 1, true);
             break;
         }
     }
 
-    bool ScrollGroup(unsigned group, int direction, bool restore_focus) {
-        if (group > 1 || !tab_overflow[group]) {
+    bool ScrollGroup(unsigned nGroup, int nDirection, bool bRestoreFocus)
+    {
+        if (nGroup > 1 || !m_arTabOverflow[nGroup])
+        {
             return false;
         }
-        const std::size_t total = TabsInGroup(group).size();
-        const std::size_t count = tab_visible_counts[group];
-        const std::size_t maximum = total > count ? total - count : 0;
-        std::size_t& first = tab_scroll_first[group];
-        if (direction < 0 && first > 0) {
-            --first;
-        } else if (direction > 0 && first < maximum) {
-            ++first;
-        } else {
+        const std::size_t nTotal = TabsInGroup(nGroup).size();
+        const std::size_t nCount = m_arTabVisibleCounts[nGroup];
+        const std::size_t nMaximum = nTotal > nCount ? nTotal - nCount : 0;
+        std::size_t &nFirst = m_arTabScrollFirst[nGroup];
+        if (nDirection < 0 && nFirst > 0)
+        {
+            --nFirst;
+        }
+        else if (nDirection > 0 && nFirst < nMaximum)
+        {
+            ++nFirst;
+        }
+        else
+        {
             return false;
         }
         BuildElements();
         InvalidateTabStrip();
-        if (restore_focus && active_pane < panes.size()) {
-            SetFocus(Pane(active_pane)->hwnd());
+        if (bRestoreFocus && m_nActivePane < m_arPanes.size())
+        {
+            SetFocus(Pane(m_nActivePane)->hwnd());
         }
         return true;
     }
 
-    [[nodiscard]] std::optional<std::pair<unsigned, int>> ScrollZoneAt(POINT point) const {
-        const auto strip = TabStripAt(point);
-        if (!strip) {
+    [[nodiscard]] std::optional<std::pair<unsigned, int>> ScrollZoneAt(POINT tPoint) const
+    {
+        const auto tStrip = TabStripAt(tPoint);
+        if (!tStrip)
+        {
             return std::nullopt;
         }
-        const unsigned group = GroupOf(*strip);
-        if (!tab_overflow[group]) {
+        const unsigned nGroup = GroupOf(*tStrip);
+        if (!m_arTabOverflow[nGroup])
+        {
             return std::nullopt;
         }
-        if (const auto* action = ActionForId(ElementAt(point));
-            action &&
-            (action->kind == TabHitKind::scroll_left || action->kind == TabHitKind::scroll_right)) {
-            return {{group, action->kind == TabHitKind::scroll_left ? -1 : 1}};
+        if (const auto *pAction = ActionForId(ElementAt(tPoint));
+            pAction && (pAction->m_tKind == TabHitKind::scroll_left || pAction->m_tKind == TabHitKind::scroll_right))
+        {
+            return {{nGroup, pAction->m_tKind == TabHitKind::scroll_left ? -1 : 1}};
         }
-        const RECT& region = tab_visible_regions[group];
-        const int threshold = detail::ScaleForDpi(16, detail::WindowDpi(hwnd));
-        if (point.x <= region.left + threshold) {
-            return {{group, -1}};
+        const RECT &tRegion = m_arTabVisibleRegions[nGroup];
+        const int nThreshold = detail::ScaleForDpi(16, detail::WindowDpi(m_hHwnd));
+        if (tPoint.x <= tRegion.left + nThreshold)
+        {
+            return {{nGroup, -1}};
         }
-        if (point.x >= region.right - threshold) {
-            return {{group, 1}};
+        if (tPoint.x >= tRegion.right - nThreshold)
+        {
+            return {{nGroup, 1}};
         }
         return std::nullopt;
     }
 
-    void UpdateEdgeScroll(POINT point) {
-        const auto requested = ScrollZoneAt(point);
-        if (requested == drag_scroll_direction) {
+    void UpdateEdgeScroll(POINT tPoint)
+    {
+        const auto tRequested = ScrollZoneAt(tPoint);
+        if (tRequested == m_nDragScrollDirection)
+        {
             return;
         }
-        drag_scroll_direction = requested;
-        KillTimer(hwnd, kDragScrollTimerId);
-        if (requested) {
-            drag_scroll_next = GetTickCount64() + 300;
-            SetTimer(hwnd, kDragScrollTimerId, 50, nullptr);
+        m_nDragScrollDirection = tRequested;
+        KillTimer(m_hHwnd, tKDragScrollTimerId);
+        if (tRequested)
+        {
+            m_tDragScrollNext = GetTickCount64() + 300;
+            SetTimer(m_hHwnd, tKDragScrollTimerId, 50, nullptr);
         }
     }
 
-    void TickDragScroll() {
-        if (!tab_dragging || !drag_scroll_direction) {
-            KillTimer(hwnd, kDragScrollTimerId);
+    void TickDragScroll()
+    {
+        if (!m_bTabDragging || !m_nDragScrollDirection)
+        {
+            KillTimer(m_hHwnd, tKDragScrollTimerId);
             return;
         }
-        const ULONGLONG now = GetTickCount64();
-        if (now < drag_scroll_next) {
+        const ULONGLONG tNow = GetTickCount64();
+        if (tNow < m_tDragScrollNext)
+        {
             return;
         }
-        const auto [group, direction] = *drag_scroll_direction;
-        if (!ScrollGroup(group, direction, false)) {
-            KillTimer(hwnd, kDragScrollTimerId);
-            drag_scroll_direction.reset();
+        const auto [group, direction] = *m_nDragScrollDirection;
+        if (!ScrollGroup(group, direction, false))
+        {
+            KillTimer(m_hHwnd, tKDragScrollTimerId);
+            m_nDragScrollDirection.reset();
             return;
         }
-        drag_scroll_next = now + 150;
-        HandlePointerMove(tab_drag_current, MK_LBUTTON);
+        m_tDragScrollNext = tNow + 150;
+        HandlePointerMove(m_tTabDragCurrent, MK_LBUTTON);
     }
 
-    void CancelDrag(bool restore_focus = false) {
-        const bool had_drag = tab_drag_armed || tab_dragging;
-        const bool had_drop_visual =
-            visible_drop_zone != SplitDropZone::none || visible_tab_insertion.has_value();
-        tab_drag_armed = false;
-        tab_dragging = false;
-        drag_scroll_direction.reset();
-        KillTimer(hwnd, kDragScrollTimerId);
-        dragged_tab_id = 0;
-        visible_drop_pane.reset();
-        visible_tab_insertion.reset();
-        tab_drag_visual.Hide();
-        if (had_drop_visual) {
-            visible_drop_zone = SplitDropZone::none;
+    void CancelDrag(bool bRestoreFocus = false)
+    {
+        const bool bHadDrag = m_bTabDragArmed || m_bTabDragging;
+        const bool bHadDropVisual = m_tVisibleDropZone != SplitDropZone::none || m_tVisibleTabInsertion.has_value();
+        m_bTabDragArmed = false;
+        m_bTabDragging = false;
+        m_nDragScrollDirection.reset();
+        KillTimer(m_hHwnd, tKDragScrollTimerId);
+        m_nDraggedTabId = 0;
+        m_nVisibleDropPane.reset();
+        m_tVisibleTabInsertion.reset();
+        m_tTabDragVisual.Hide();
+        if (bHadDropVisual)
+        {
+            m_tVisibleDropZone = SplitDropZone::none;
             BuildElements();
             InvalidateTabStrip();
         }
-        if (had_drag)
-            surface.CancelPointer();
-        if (restore_focus && had_drag && GetFocus() == hwnd && active_pane < panes.size())
-            SetFocus(Pane(active_pane)->hwnd());
+        if (bHadDrag)
+        {
+            m_tSurface.CancelPointer();
+        }
+        if (bRestoreFocus && bHadDrag && GetFocus() == m_hHwnd && m_nActivePane < m_arPanes.size())
+        {
+            SetFocus(Pane(m_nActivePane)->hwnd());
+        }
     }
 
-    void BeginTabDragPreview(POINT point) {
-        const auto source = TabIndexForId(dragged_tab_id);
-        if (!source)
+    void BeginTabDragPreview(POINT tPoint)
+    {
+        const auto tSource = TabIndexForId(m_nDraggedTabId);
+        if (!tSource)
+        {
             return;
-        const auto id = pane_tab_element_ids[*source];
-        for (const auto& element : surface.elements())
-            if (element.id == id && element.role == detail::UiRole::file_tab) {
-                tab_drag_visual.Begin(hwnd,
-                                      kTabDragPreviewClass,
-                                      Tab(*source).title,
-                                      detail::UiIcon::terminal,
-                                      element.bounds,
-                                      tab_drag_origin,
-                                      point);
+        }
+        const auto tId = m_arPaneTabElementIds[*tSource];
+        for (const auto &tElement : m_tSurface.elements())
+        {
+            if (tElement.id == tId && tElement.role == detail::UiRole::file_tab)
+            {
+                m_tTabDragVisual.Begin(m_hHwnd,
+                                       chKTabDragPreviewClass,
+                                       Tab(*tSource).title,
+                                       detail::UiIcon::terminal,
+                                       tElement.bounds,
+                                       m_tTabDragOrigin,
+                                       tPoint);
                 return;
             }
+        }
     }
 
-    void MoveTabDragPreview(POINT point) {
-        tab_drag_visual.Move(point);
+    void MoveTabDragPreview(POINT tPoint)
+    {
+        m_tTabDragVisual.Move(tPoint);
     }
 
-    std::optional<std::size_t> PaneAt(POINT point) const noexcept {
-        if (pane_rects.size() != panes.size() || panes.empty()) {
+    std::optional<std::size_t> PaneAt(POINT tPoint) const noexcept
+    {
+        if (m_arPaneRects.size() != m_arPanes.size() || m_arPanes.empty())
+        {
             return std::nullopt;
         }
-        if (!split_active) {
-            const std::size_t selected = std::min(active_pane, panes.size() - 1);
-            return PtInRect(&pane_rects[selected], point) ? std::optional<std::size_t>(selected)
-                                                          : std::nullopt;
+        if (!m_bSplitActive)
+        {
+            const std::size_t nSelected = std::min(m_nActivePane, m_arPanes.size() - 1);
+            return PtInRect(&m_arPaneRects[nSelected], tPoint) ? std::optional<std::size_t>(nSelected) : std::nullopt;
         }
-        for (unsigned group = 0; group < 2; ++group) {
-            const std::size_t index = ActiveTabInGroup(group);
-            if (index < pane_rects.size() && PtInRect(&pane_rects[index], point)) {
-                return index;
+        for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+        {
+            const std::size_t nIndex = ActiveTabInGroup(nGroup);
+            if (nIndex < m_arPaneRects.size() && PtInRect(&m_arPaneRects[nIndex], tPoint))
+            {
+                return nIndex;
             }
         }
         return std::nullopt;
     }
 
-    std::optional<std::size_t> TabStripAt(POINT point) const noexcept {
-        if (pane_rects.size() != panes.size() || panes.empty()) {
+    std::optional<std::size_t> TabStripAt(POINT tPoint) const noexcept
+    {
+        if (m_arPaneRects.size() != m_arPanes.size() || m_arPanes.empty())
+        {
             return std::nullopt;
         }
-        const int tab_height = detail::ScaleForDpi(34, detail::WindowDpi(hwnd));
-        const unsigned group_count = split_active ? 2U : 1U;
-        for (unsigned group = 0; group < group_count; ++group) {
-            const std::size_t index =
-                split_active ? ActiveTabInGroup(group) : std::min(active_pane, panes.size() - 1);
-            if (index >= pane_rects.size()) {
+        const int nTabHeight = detail::ScaleForDpi(34, detail::WindowDpi(m_hHwnd));
+        const unsigned nGroupCount = m_bSplitActive ? 2U : 1U;
+        for (unsigned nGroup = 0; nGroup < nGroupCount; ++nGroup)
+        {
+            const std::size_t nIndex =
+                m_bSplitActive ? ActiveTabInGroup(nGroup) : std::min(m_nActivePane, m_arPanes.size() - 1);
+            if (nIndex >= m_arPaneRects.size())
+            {
                 continue;
             }
-            RECT strip = pane_rects[index];
-            strip.top =
-                std::max<LONG>(0, strip.top - detail::ScaleForDpi(8, detail::WindowDpi(hwnd)));
-            strip.bottom = std::min(strip.bottom,
-                                    pane_rects[index].top + tab_height +
-                                        detail::ScaleForDpi(12, detail::WindowDpi(hwnd)));
-            if (PtInRect(&strip, point)) {
-                return index;
+            RECT tStrip = m_arPaneRects[nIndex];
+            tStrip.top = std::max<LONG>(0, tStrip.top - detail::ScaleForDpi(8, detail::WindowDpi(m_hHwnd)));
+            tStrip.bottom =
+                std::min(tStrip.bottom,
+                         m_arPaneRects[nIndex].top + nTabHeight + detail::ScaleForDpi(12, detail::WindowDpi(m_hHwnd)));
+            if (PtInRect(&tStrip, tPoint))
+            {
+                return nIndex;
             }
         }
         return std::nullopt;
     }
 
-    static bool SameInsertion(const std::optional<TabInsertionTarget>& left,
-                              const std::optional<TabInsertionTarget>& right) noexcept {
-        if (left.has_value() != right.has_value()) {
+    static bool SameInsertion(const std::optional<TabInsertionTarget> &tLeft,
+                              const std::optional<TabInsertionTarget> &tRight) noexcept
+    {
+        if (tLeft.has_value() != tRight.has_value())
+        {
             return false;
         }
-        return !left ||
-               (left->slot == right->slot && left->group == right->group && left->x == right->x &&
-                left->top == right->top && left->bottom == right->bottom);
+        return !tLeft || (tLeft->m_nSlot == tRight->m_nSlot && tLeft->m_nGroup == tRight->m_nGroup &&
+                          tLeft->m_fX == tRight->m_fX && tLeft->m_fTop == tRight->m_fTop &&
+                          tLeft->m_fBottom == tRight->m_fBottom);
     }
 
-    static std::size_t DestinationForSlot(const std::size_t source,
-                                          const std::size_t slot) noexcept {
-        return slot > source ? slot - 1 : slot;
+    static std::size_t DestinationForSlot(const std::size_t nSource, const std::size_t nSlot) noexcept
+    {
+        return nSlot > nSource ? nSlot - 1 : nSlot;
     }
 
-    std::optional<TabInsertionTarget> TabInsertionAt(const POINT point,
-                                                     const std::size_t source) const {
-        const auto strip = TabStripAt(point);
-        if (!strip || source >= panes.size()) {
+    std::optional<TabInsertionTarget> TabInsertionAt(const POINT tPoint, const std::size_t nSource) const
+    {
+        const auto tStrip = TabStripAt(tPoint);
+        if (!tStrip || nSource >= m_arPanes.size())
+        {
             return std::nullopt;
         }
-        const RECT& visible_region = tab_visible_regions[GroupOf(*strip)];
-        if (point.x < visible_region.left || point.x >= visible_region.right) {
+        const RECT &tVisibleRegion = m_arTabVisibleRegions[GroupOf(*tStrip)];
+        if (tPoint.x < tVisibleRegion.left || tPoint.x >= tVisibleRegion.right)
+        {
             return std::nullopt;
         }
 
-        std::vector<const detail::UiElement*> tabs;
-        for (const auto& element : surface.elements()) {
-            const auto* action = ActionForId(element.id);
-            if (element.role != detail::UiRole::file_tab || !action ||
-                action->kind != TabHitKind::activate) {
+        std::vector<const detail::UiElement *> arTabs;
+        for (const auto &tElement : m_tSurface.elements())
+        {
+            const auto *pAction = ActionForId(tElement.id);
+            if (tElement.role != detail::UiRole::file_tab || !pAction || pAction->m_tKind != TabHitKind::activate)
+            {
                 continue;
             }
-            const std::size_t index = action->pane_index;
-            if (GroupOf(index) == GroupOf(*strip)) {
-                tabs.push_back(&element);
+            const std::size_t nIndex = pAction->m_nPaneIndex;
+            if (GroupOf(nIndex) == GroupOf(*tStrip))
+            {
+                arTabs.push_back(&tElement);
             }
         }
-        if (tabs.empty()) {
+        if (arTabs.empty())
+        {
             return std::nullopt;
         }
-        std::ranges::sort(tabs, {}, [](const detail::UiElement* element) {
-            return element->bounds.left;
-        });
+        std::ranges::sort(arTabs,
+                          {},
+                          [](const detail::UiElement *pElement)
+                          {
+                              return pElement->bounds.left;
+                          });
 
-        TabInsertionTarget target{};
-        target.group = GroupOf(*strip);
-        const detail::UiElement* edge = tabs.back();
-        target.slot = ActionForId(edge->id)->pane_index + 1;
-        target.x = edge->bounds.right;
-        target.top = edge->bounds.top;
-        target.bottom = edge->bounds.bottom;
-        for (const detail::UiElement* tab : tabs) {
-            const float midpoint = (tab->bounds.left + tab->bounds.right) / 2.0F;
-            if (static_cast<float>(point.x) < midpoint) {
-                target.slot = ActionForId(tab->id)->pane_index;
-                target.x = tab->bounds.left;
-                target.top = tab->bounds.top;
-                target.bottom = tab->bounds.bottom;
+        TabInsertionTarget tTarget{};
+        tTarget.m_nGroup = GroupOf(*tStrip);
+        const detail::UiElement *pEdge = arTabs.back();
+        tTarget.m_nSlot = ActionForId(pEdge->id)->m_nPaneIndex + 1;
+        tTarget.m_fX = pEdge->bounds.right;
+        tTarget.m_fTop = pEdge->bounds.top;
+        tTarget.m_fBottom = pEdge->bounds.bottom;
+        for (const detail::UiElement *pTab : arTabs)
+        {
+            const float fMidpoint = (pTab->bounds.left + pTab->bounds.right) / 2.0F;
+            if (static_cast<float>(tPoint.x) < fMidpoint)
+            {
+                tTarget.m_nSlot = ActionForId(pTab->id)->m_nPaneIndex;
+                tTarget.m_fX = pTab->bounds.left;
+                tTarget.m_fTop = pTab->bounds.top;
+                tTarget.m_fBottom = pTab->bounds.bottom;
                 break;
             }
         }
-        if (target.group == GroupOf(source) && DestinationForSlot(source, target.slot) == source) {
+        if (tTarget.m_nGroup == GroupOf(nSource) && DestinationForSlot(nSource, tTarget.m_nSlot) == nSource)
+        {
             return std::nullopt;
         }
-        return target;
+        return tTarget;
     }
 
-    SplitDropZone DropZoneAt(const POINT point, const int source_tab = -1) const noexcept {
-        const auto source = source_tab >= 0 ? std::optional<std::size_t>(source_tab)
-                                            : TabIndexForId(dragged_tab_id);
-        if (const auto strip = TabStripAt(point))
-            return split_active && source && GroupOf(*strip) != GroupOf(*source)
-                       ? SplitDropZone::center
-                       : SplitDropZone::none;
-        const auto target = PaneAt(point);
-        if (!target)
+    SplitDropZone DropZoneAt(const POINT tPoint, const int nSourceTab = -1) const noexcept
+    {
+        const auto tSource = nSourceTab >= 0 ? std::optional<std::size_t>(nSourceTab) : TabIndexForId(m_nDraggedTabId);
+        if (const auto tStrip = TabStripAt(tPoint))
+        {
+            return m_bSplitActive && tSource && GroupOf(*tStrip) != GroupOf(*tSource) ? SplitDropZone::center
+                                                                                      : SplitDropZone::none;
+        }
+        const auto tTarget = PaneAt(tPoint);
+        if (!tTarget)
+        {
             return SplitDropZone::none;
-        if (split_active)
-            return source && GroupOf(*target) != GroupOf(*source) ? SplitDropZone::center
-                                                                  : SplitDropZone::none;
-        const auto& rect = pane_rects[*target];
+        }
+        if (m_bSplitActive)
+        {
+            return tSource && GroupOf(*tTarget) != GroupOf(*tSource) ? SplitDropZone::center : SplitDropZone::none;
+        }
+        const auto &tRect = m_arPaneRects[*tTarget];
         // 标签栏负责排序；离开标签栏后，内容区左右两侧都可分屏。
         // 不再把落点压缩到外缘 96 DIP，仅在中心留少量取消区防止误放。
-        const LONG midpoint = rect.left + (rect.right - rect.left) / 2;
-        const int center_gap =
-            std::min(detail::ScaleForDpi(12, detail::WindowDpi(hwnd)),
-                     std::max(1, static_cast<int>((rect.right - rect.left) / 20)));
-        if (point.x < midpoint - center_gap)
+        const LONG nMidpoint = tRect.left + (tRect.right - tRect.left) / 2;
+        const int nCenterGap = std::min(detail::ScaleForDpi(12, detail::WindowDpi(m_hHwnd)),
+                                        std::max(1, static_cast<int>((tRect.right - tRect.left) / 20)));
+        if (tPoint.x < nMidpoint - nCenterGap)
+        {
             return SplitDropZone::left;
-        if (point.x >= midpoint + center_gap)
+        }
+        if (tPoint.x >= nMidpoint + nCenterGap)
+        {
             return SplitDropZone::right;
+        }
         return SplitDropZone::none;
     }
 
-    RECT DropZoneRect() const noexcept {
-        if (!visible_drop_pane || *visible_drop_pane >= pane_rects.size())
+    RECT DropZoneRect() const noexcept
+    {
+        if (!m_nVisibleDropPane || *m_nVisibleDropPane >= m_arPaneRects.size())
+        {
             return {};
-        RECT rect = pane_rects[*visible_drop_pane];
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const int inset = detail::ScaleForDpi(5, dpi),
-                  line = std::max(1, detail::ScaleForDpi(2, dpi));
-        rect.bottom = std::min(rect.bottom, rect.top + detail::ScaleForDpi(34, dpi));
-        if (visible_drop_zone == SplitDropZone::left)
-            return {
-                rect.left + inset, rect.top + inset, rect.left + inset + line, rect.bottom - inset};
-        if (visible_drop_zone == SplitDropZone::right)
-            return {rect.right - inset - line,
-                    rect.top + inset,
-                    rect.right - inset,
-                    rect.bottom - inset};
-        if (visible_drop_zone == SplitDropZone::center)
-            return {rect.left + inset, rect.bottom - line, rect.right - inset, rect.bottom};
+        }
+        RECT tRect = m_arPaneRects[*m_nVisibleDropPane];
+        const UINT dpi = detail::WindowDpi(m_hHwnd);
+        const int inset = detail::ScaleForDpi(5, dpi), line = std::max(1, detail::ScaleForDpi(2, dpi));
+        tRect.bottom = std::min(tRect.bottom, tRect.top + detail::ScaleForDpi(34, dpi));
+        if (m_tVisibleDropZone == SplitDropZone::left)
+        {
+            return {tRect.left + inset, tRect.top + inset, tRect.left + inset + line, tRect.bottom - inset};
+        }
+        if (m_tVisibleDropZone == SplitDropZone::right)
+        {
+            return {tRect.right - inset - line, tRect.top + inset, tRect.right - inset, tRect.bottom - inset};
+        }
+        if (m_tVisibleDropZone == SplitDropZone::center)
+        {
+            return {tRect.left + inset, tRect.bottom - line, tRect.right - inset, tRect.bottom};
+        }
         return {};
     }
 
-    void HandleTabDrop(std::size_t index, POINT point) {
-        if (index >= panes.size()) {
+    void HandleTabDrop(std::size_t nIndex, POINT tPoint)
+    {
+        if (nIndex >= m_arPanes.size())
+        {
             return;
         }
-        POINT screen = point;
-        ClientToScreen(hwnd, &screen);
-        RECT main_bounds{};
-        RECT page_bounds{};
-        GetClientRect(hwnd, &page_bounds);
-        const HWND main_window = GetAncestor(hwnd, GA_ROOT);
-        if (main_window && GetWindowRect(main_window, &main_bounds) &&
-            !PtInRect(&main_bounds, screen) && !PtInRect(&page_bounds, point)) {
+        POINT tScreen = tPoint;
+        ClientToScreen(m_hHwnd, &tScreen);
+        RECT tMainBounds{};
+        RECT tPageBounds{};
+        GetClientRect(m_hHwnd, &tPageBounds);
+        const HWND hMainWindow = GetAncestor(m_hHwnd, GA_ROOT);
+        if (hMainWindow && GetWindowRect(hMainWindow, &tMainBounds) && !PtInRect(&tMainBounds, tScreen) &&
+            !PtInRect(&tPageBounds, tPoint))
+        {
             // 仅已有连接身份的标签可拖出。占位页不创建空独立窗口，也不复用关闭逻辑。
-            if (Tab(index).assigned) {
-                const TerminalTabId id = panes[index].id;
+            if (Tab(nIndex).assigned)
+            {
+                const TerminalTabId tId = m_arPanes[nIndex].m_tId;
                 CancelDrag();
-                if (!workspace->DetachTab(id, screen))
-                    if (const auto source = IndexForId(id))
-                        Focus(*source);
+                if (!m_pWorkspace->DetachTab(tId, tScreen))
+                {
+                    if (const auto tSource = IndexForId(tId))
+                    {
+                        Focus(*tSource);
+                    }
+                }
             }
             return;
         }
-        if (const auto insertion = TabInsertionAt(point, index)) {
-            ReorderTab(index, insertion->slot, insertion->group);
+        if (const auto tInsertion = TabInsertionAt(tPoint, nIndex))
+        {
+            ReorderTab(nIndex, tInsertion->m_nSlot, tInsertion->m_nGroup);
             return;
         }
-        const SplitDropZone zone = DropZoneAt(point, static_cast<int>(index));
-        if (zone == SplitDropZone::none) {
+        const SplitDropZone tZone = DropZoneAt(tPoint, static_cast<int>(nIndex));
+        if (tZone == SplitDropZone::none)
+        {
             return;
         }
-        auto target = TabStripAt(point);
-        if (!target)
-            target = PaneAt(point);
-        if (zone == SplitDropZone::center) {
-            if (split_active && target) {
-                const unsigned target_group = GroupOf(*target);
-                if (target_group != GroupOf(index)) {
-                    MoveTabToGroup(index, target_group);
+        auto tTarget = TabStripAt(tPoint);
+        if (!tTarget)
+        {
+            tTarget = PaneAt(tPoint);
+        }
+        if (tZone == SplitDropZone::center)
+        {
+            if (m_bSplitActive && tTarget)
+            {
+                const unsigned nTargetGroup = GroupOf(*tTarget);
+                if (nTargetGroup != GroupOf(nIndex))
+                {
+                    MoveTabToGroup(nIndex, nTargetGroup);
                 }
-                RECT rect{};
-                GetClientRect(hwnd, &rect);
-                Layout(rect.right, rect.bottom);
-                Focus(index);
+                RECT tRect{};
+                GetClientRect(m_hHwnd, &tRect);
+                Layout(tRect.right, tRect.bottom);
+                Focus(nIndex);
             }
             return;
         }
 
-        if (!split_active) {
-            if (panes.size() == 1) {
-                if (!AppendPane()) {
+        if (!m_bSplitActive)
+        {
+            if (m_arPanes.size() == 1)
+            {
+                if (!AppendPane())
+                {
                     ShowPaneCreationFailure();
                     return;
                 }
                 SetAllGroups(0U);
-                panes[1].group = 1U;
-                if (zone == SplitDropZone::right) {
-                    panes[0].group = 1U;
-                    panes[1].group = 0U;
+                m_arPanes[1].m_nGroup = 1U;
+                if (tZone == SplitDropZone::right)
+                {
+                    m_arPanes[0].m_nGroup = 1U;
+                    m_arPanes[1].m_nGroup = 0U;
                 }
-            } else {
-                SetAllGroups(0U);
-                const unsigned dragged_group = zone == SplitDropZone::left ? 0U : 1U;
-                const unsigned remaining_group = 1U - dragged_group;
-                SetAllGroups(remaining_group);
-                panes[index].group = dragged_group;
             }
-            split_active = true;
-            columns = 2;
-            column_weights.assign(2, 1.0F);
-            group_active[0] = FirstTabInGroup(0).value_or(index);
-            group_active[1] = FirstTabInGroup(1).value_or(index);
-        } else {
-            const unsigned target_group = zone == SplitDropZone::left ? 0U : 1U;
-            if (GroupOf(index) == target_group) {
+            else
+            {
+                SetAllGroups(0U);
+                const unsigned nDraggedGroup = tZone == SplitDropZone::left ? 0U : 1U;
+                const unsigned nRemainingGroup = 1U - nDraggedGroup;
+                SetAllGroups(nRemainingGroup);
+                m_arPanes[nIndex].m_nGroup = nDraggedGroup;
+            }
+            m_bSplitActive = true;
+            m_nColumns = 2;
+            m_arColumnWeights.assign(2, 1.0F);
+            m_arGroupActive[0] = FirstTabInGroup(0).value_or(nIndex);
+            m_arGroupActive[1] = FirstTabInGroup(1).value_or(nIndex);
+        }
+        else
+        {
+            const unsigned nTargetGroup = tZone == SplitDropZone::left ? 0U : 1U;
+            if (GroupOf(nIndex) == nTargetGroup)
+            {
                 return;
             }
-            panes[index].group = target_group;
+            m_arPanes[nIndex].m_nGroup = nTargetGroup;
         }
-        group_active[GroupOf(index)] = index;
-        active_pane = index;
+        m_arGroupActive[GroupOf(nIndex)] = nIndex;
+        m_nActivePane = nIndex;
         NormalizeGroups();
-        RECT rect{};
-        GetClientRect(hwnd, &rect);
-        Layout(rect.right, rect.bottom);
-        Focus(index);
+        RECT tRect{};
+        GetClientRect(m_hHwnd, &tRect);
+        Layout(tRect.right, tRect.bottom);
+        Focus(nIndex);
     }
 
     template <typename Value>
-    static void
-    MoveItem(std::vector<Value>& values, const std::size_t source, const std::size_t destination) {
-        if (source == destination || source >= values.size() || destination >= values.size()) {
+    static void MoveItem(std::vector<Value> &arValues, const std::size_t nSource, const std::size_t nDestination)
+    {
+        if (nSource == nDestination || nSource >= arValues.size() || nDestination >= arValues.size())
+        {
             return;
         }
-        if (source < destination) {
-            std::rotate(values.begin() + static_cast<std::ptrdiff_t>(source),
-                        values.begin() + static_cast<std::ptrdiff_t>(source + 1),
-                        values.begin() + static_cast<std::ptrdiff_t>(destination + 1));
-        } else {
-            std::rotate(values.begin() + static_cast<std::ptrdiff_t>(destination),
-                        values.begin() + static_cast<std::ptrdiff_t>(source),
-                        values.begin() + static_cast<std::ptrdiff_t>(source + 1));
+        if (nSource < nDestination)
+        {
+            std::rotate(arValues.begin() + static_cast<std::ptrdiff_t>(nSource),
+                        arValues.begin() + static_cast<std::ptrdiff_t>(nSource + 1),
+                        arValues.begin() + static_cast<std::ptrdiff_t>(nDestination + 1));
+        }
+        else
+        {
+            std::rotate(arValues.begin() + static_cast<std::ptrdiff_t>(nDestination),
+                        arValues.begin() + static_cast<std::ptrdiff_t>(nSource),
+                        arValues.begin() + static_cast<std::ptrdiff_t>(nSource + 1));
         }
     }
 
-    void ReorderTab(const std::size_t source,
-                    const std::size_t slot,
-                    const std::optional<unsigned> target_group = std::nullopt) {
-        if (source >= panes.size() || slot > panes.size()) {
+    void ReorderTab(const std::size_t nSource,
+                    const std::size_t nSlot,
+                    const std::optional<unsigned> nTargetGroup = std::nullopt)
+    {
+        if (nSource >= m_arPanes.size() || nSlot > m_arPanes.size())
+        {
             return;
         }
-        const std::size_t destination = DestinationForSlot(source, slot);
-        if ((destination == source && (!target_group || *target_group == GroupOf(source))) ||
-            destination >= panes.size()) {
+        const std::size_t nDestination = DestinationForSlot(nSource, nSlot);
+        if ((nDestination == nSource && (!nTargetGroup || *nTargetGroup == GroupOf(nSource))) ||
+            nDestination >= m_arPanes.size())
+        {
             return;
         }
 
-        std::array<TerminalControl*, 2> selected_by_group{};
-        for (unsigned group = 0; group < 2; ++group) {
-            const std::size_t selected = ActiveTabInGroup(group);
-            if (selected < panes.size() && GroupOf(selected) == group) {
-                selected_by_group[group] = Pane(selected);
+        std::array<TerminalControl *, 2> arSelectedByGroup{};
+        for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+        {
+            const std::size_t nSelected = ActiveTabInGroup(nGroup);
+            if (nSelected < m_arPanes.size() && GroupOf(nSelected) == nGroup)
+            {
+                arSelectedByGroup[nGroup] = Pane(nSelected);
             }
         }
-        TerminalControl* moved = Pane(source);
-        if (target_group)
-            panes[source].group = *target_group;
-        MoveItem(panes, source, destination);
-
-        const auto index_of = [&](const TerminalControl* pane) {
-            return IndexForPane(pane);
-        };
-        for (unsigned group = 0; group < 2; ++group) {
-            group_active[group] = index_of(selected_by_group[group]);
+        TerminalControl *pMoved = Pane(nSource);
+        if (nTargetGroup)
+        {
+            m_arPanes[nSource].m_nGroup = *nTargetGroup;
         }
-        active_pane = index_of(moved);
-        if (active_pane >= panes.size()) {
+        MoveItem(m_arPanes, nSource, nDestination);
+
+        const auto tIndexOf = [&](const TerminalControl *pPane)
+        {
+            return IndexForPane(pPane);
+        };
+        for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+        {
+            m_arGroupActive[nGroup] = tIndexOf(arSelectedByGroup[nGroup]);
+        }
+        m_nActivePane = tIndexOf(pMoved);
+        if (m_nActivePane >= m_arPanes.size())
+        {
             return;
         }
-        group_active[GroupOf(active_pane)] = active_pane;
+        m_arGroupActive[GroupOf(m_nActivePane)] = m_nActivePane;
         NormalizeGroups();
-        RequestReveal(active_pane);
-        RECT rect{};
-        GetClientRect(hwnd, &rect);
-        Layout(rect.right, rect.bottom);
-        SetFocus(Pane(active_pane)->hwnd());
+        RequestReveal(m_nActivePane);
+        RECT tRect{};
+        GetClientRect(m_hHwnd, &tRect);
+        Layout(tRect.right, tRect.bottom);
+        SetFocus(Pane(m_nActivePane)->hwnd());
     }
 
-    bool AppendPane() {
+    bool AppendPane()
+    {
         // 控件、选择器和布局容量都准备好后才交给工作区；任何预提交失败都只释放
         // 临时Tab，不能覆盖已有终端，也不能留下没有布局槽位的半个会话。
-        if (next_native_control_id > std::numeric_limits<int>::max() - 2 ||
-            next_tab_action_id > std::numeric_limits<int>::max() - 2)
-            return false;
-        const std::size_t index = panes.size();
-        const unsigned group =
-            split_active && active_pane < panes.size() ? GroupOf(active_pane) : 0U;
-        TerminalTabId id{};
-        try {
-            panes.reserve(index + 1);
-            pane_rects.reserve(index + 1);
-            pane_tab_element_ids.reserve(index + 1);
-            column_weights.reserve(2);
-            TerminalTab tab;
-            tab.title = L"终端 " + std::to_wstring(index + 1);
-            tab.view_state = {ViewPhase::Idle, {}, ViewRecoveryAction::None};
-            tab.control = std::make_unique<TerminalControl>();
-            if (!tab.control->Create(hwnd, instance, next_native_control_id))
-                return false;
-            tab.encoding_selector = CreateWindowExW(
-                0,
-                selector::kClassName,
-                L"",
-                WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS,
-                0,
-                0,
-                0,
-                0,
-                hwnd,
-                reinterpret_cast<HMENU>(static_cast<INT_PTR>(next_native_control_id + 1)),
-                instance,
-                nullptr);
-            if (!tab.encoding_selector)
-                return false;
-            SendMessageW(
-                tab.encoding_selector, WM_SETFONT, reinterpret_cast<WPARAM>(selector_font), FALSE);
-            SendMessageW(
-                tab.encoding_selector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"UTF-8"));
-            SendMessageW(
-                tab.encoding_selector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"GB18030"));
-            SendMessageW(tab.encoding_selector, CB_SETCURSEL, 0, 0);
-            SendMessageW(tab.encoding_selector,
-                         CB_SETITEMHEIGHT,
-                         0,
-                         detail::ScaleForDpi(19, detail::WindowDpi(hwnd)));
-            selector::SetTerminalOverlayStyle(tab.encoding_selector, true);
-            detail::ApplySelfDrawnTheme(tab.encoding_selector);
-            tab.control->FeedUtf8("请在左侧选择服务器并双击连接。\r\n");
-            id = workspace->AddTab(std::move(tab), *owner);
-        } catch (const std::exception&) {
+        if (m_nNextNativeControlId > std::numeric_limits<int>::max() - 2 ||
+            m_nNextTabActionId > std::numeric_limits<int>::max() - 2)
+        {
             return false;
         }
-        panes.push_back({id, group, {next_tab_action_id, next_tab_action_id + 1}});
-        next_native_control_id += 2;
-        next_tab_action_id += 2;
-        workspace->NotifyCreated(id);
+        const std::size_t nIndex = m_arPanes.size();
+        const unsigned nGroup = m_bSplitActive && m_nActivePane < m_arPanes.size() ? GroupOf(m_nActivePane) : 0U;
+        TerminalTabId tId{};
+        try
+        {
+            m_arPanes.reserve(nIndex + 1);
+            m_arPaneRects.reserve(nIndex + 1);
+            m_arPaneTabElementIds.reserve(nIndex + 1);
+            m_arColumnWeights.reserve(2);
+            TerminalTab tTab;
+            tTab.title = L"终端 " + std::to_wstring(nIndex + 1);
+            tTab.view_state = {ViewPhase::Idle, {}, ViewRecoveryAction::None};
+            tTab.control = std::make_unique<TerminalControl>();
+            if (!tTab.control->Create(m_hHwnd, m_hInstance, m_nNextNativeControlId))
+            {
+                return false;
+            }
+            tTab.encoding_selector =
+                CreateWindowExW(0,
+                                selector::kClassName,
+                                L"",
+                                WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS,
+                                0,
+                                0,
+                                0,
+                                0,
+                                m_hHwnd,
+                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(m_nNextNativeControlId + 1)),
+                                m_hInstance,
+                                nullptr);
+            if (!tTab.encoding_selector)
+            {
+                return false;
+            }
+            SendMessageW(tTab.encoding_selector, WM_SETFONT, reinterpret_cast<WPARAM>(m_hSelectorFont), FALSE);
+            SendMessageW(tTab.encoding_selector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"UTF-8"));
+            SendMessageW(tTab.encoding_selector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"GB18030"));
+            SendMessageW(tTab.encoding_selector, CB_SETCURSEL, 0, 0);
+            SendMessageW(
+                tTab.encoding_selector, CB_SETITEMHEIGHT, 0, detail::ScaleForDpi(19, detail::WindowDpi(m_hHwnd)));
+            selector::SetTerminalOverlayStyle(tTab.encoding_selector, true);
+            detail::ApplySelfDrawnTheme(tTab.encoding_selector);
+            tTab.control->FeedUtf8("请在左侧选择服务器并双击连接。\r\n");
+            tId = m_pWorkspace->AddTab(std::move(tTab), *m_pOwner);
+        }
+        catch (const std::exception &)
+        {
+            return false;
+        }
+        m_arPanes.push_back({tId, nGroup, {m_nNextTabActionId, m_nNextTabActionId + 1}});
+        m_nNextNativeControlId += 2;
+        m_nNextTabActionId += 2;
+        m_pWorkspace->NotifyCreated(tId);
         return true;
     }
-    void BuildPanes() {
-        if (panes.empty()) {
+    void BuildPanes()
+    {
+        if (m_arPanes.empty())
+        {
             AppendPane();
         }
-        active_pane = panes.empty() ? 0 : std::min(active_pane, panes.size() - 1);
+        m_nActivePane = m_arPanes.empty() ? 0 : std::min(m_nActivePane, m_arPanes.size() - 1);
         NormalizeGroups();
-        RequestReveal(active_pane);
-        RECT rect{};
-        GetClientRect(hwnd, &rect);
-        Layout(rect.right, rect.bottom);
+        RequestReveal(m_nActivePane);
+        RECT tRect{};
+        GetClientRect(m_hHwnd, &tRect);
+        Layout(tRect.right, tRect.bottom);
     }
 
-    std::size_t ActivePane() const noexcept {
-        const HWND focused = GetFocus();
-        for (std::size_t index = 0; index < panes.size(); ++index) {
-            const HWND pane = Pane(index)->hwnd();
-            if (focused == pane || IsChild(pane, focused)) {
-                active_pane = index;
-                group_active[GroupOf(index)] = index;
-                return index;
+    std::size_t ActivePane() const noexcept
+    {
+        const HWND hFocused = GetFocus();
+        for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
+        {
+            const HWND hPane = Pane(nIndex)->hwnd();
+            if (hFocused == hPane || IsChild(hPane, hFocused))
+            {
+                m_nActivePane = nIndex;
+                m_arGroupActive[GroupOf(nIndex)] = nIndex;
+                return nIndex;
             }
         }
-        return panes.empty() ? 0 : std::min(active_pane, panes.size() - 1);
+        return m_arPanes.empty() ? 0 : std::min(m_nActivePane, m_arPanes.size() - 1);
     }
 
-    bool RouteMouseWheel(WPARAM keys_and_delta, LPARAM screen_point) {
-        if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) ||
-            IsIconic(GetAncestor(hwnd, GA_ROOT)))
+    bool RouteMouseWheel(WPARAM nKeysAndDelta, LPARAM nScreenPoint)
+    {
+        if (!(GetWindowLongPtrW(m_hHwnd, GWL_STYLE) & WS_VISIBLE) || IsIconic(GetAncestor(m_hHwnd, GA_ROOT)))
+        {
             return false;
-        const POINT point{GET_X_LPARAM(screen_point), GET_Y_LPARAM(screen_point)};
-        const auto count = split_active ? 2U : 1U;
-        for (unsigned group = 0; group < count; ++group) {
-            const auto index = split_active ? ActiveTabInGroup(group) : ActivePane();
-            if (index >= panes.size())
+        }
+        const POINT tPoint{GET_X_LPARAM(nScreenPoint), GET_Y_LPARAM(nScreenPoint)};
+        const auto tCount = m_bSplitActive ? 2U : 1U;
+        for (unsigned nGroup = 0; nGroup < tCount; ++nGroup)
+        {
+            const auto tIndex = m_bSplitActive ? ActiveTabInGroup(nGroup) : ActivePane();
+            if (tIndex >= m_arPanes.size())
+            {
                 continue;
-            const auto target = Pane(index)->hwnd();
-            RECT bounds{};
+            }
+            const auto tTarget = Pane(tIndex)->hwnd();
+            RECT tBounds{};
             // 不能遍历所有标签的旧矩形：隐藏标签可能仍保留与当前标签相同的边界。
-            if ((GetWindowLongPtrW(target, GWL_STYLE) & WS_VISIBLE) &&
-                GetWindowRect(target, &bounds) && PtInRect(&bounds, point)) {
-                SendMessageW(target, WM_MOUSEWHEEL, keys_and_delta, screen_point);
+            if ((GetWindowLongPtrW(tTarget, GWL_STYLE) & WS_VISIBLE) && GetWindowRect(tTarget, &tBounds) &&
+                PtInRect(&tBounds, tPoint))
+            {
+                SendMessageW(tTarget, WM_MOUSEWHEEL, nKeysAndDelta, nScreenPoint);
                 return true;
             }
         }
         return false;
     }
 
-    void Focus(std::size_t index) {
-        if (index >= panes.size()) {
+    void Focus(std::size_t nIndex)
+    {
+        if (nIndex >= m_arPanes.size())
+        {
             return;
         }
-        active_pane = index;
-        group_active[GroupOf(index)] = index;
-        RequestReveal(index);
-        RECT rect{};
-        GetClientRect(hwnd, &rect);
-        Layout(rect.right, rect.bottom);
-        SetFocus(Pane(index)->hwnd());
+        m_nActivePane = nIndex;
+        m_arGroupActive[GroupOf(nIndex)] = nIndex;
+        RequestReveal(nIndex);
+        RECT tRect{};
+        GetClientRect(m_hHwnd, &tRect);
+        Layout(tRect.right, tRect.bottom);
+        SetFocus(Pane(nIndex)->hwnd());
     }
 
-    bool ActivateSelectedServer() {
-        if (!selected_server || *selected_server >= server_ids.size() || !server_activated) {
+    bool ActivateSelectedServer()
+    {
+        if (!m_nSelectedServer || *m_nSelectedServer >= m_arServerIds.size() || !m_tServerActivated)
+        {
             return false;
         }
         CancelDrag(true);
-        const std::size_t server_index = *selected_server;
-        if (panes.empty() && !AppendPane()) {
+        const std::size_t nServerIndex = *m_nSelectedServer;
+        if (m_arPanes.empty() && !AppendPane())
+        {
             ShowPaneCreationFailure();
             return false;
         }
-        std::size_t pane_index = ActivePane();
-        if (pane_index < panes.size() && Tab(pane_index).assigned) {
-            if (!AppendPane()) {
+        std::size_t nPaneIndex = ActivePane();
+        if (nPaneIndex < m_arPanes.size() && Tab(nPaneIndex).assigned)
+        {
+            if (!AppendPane())
+            {
                 ShowPaneCreationFailure();
                 return false;
             }
-            pane_index = panes.size() - 1;
-            active_pane = pane_index;
+            nPaneIndex = m_arPanes.size() - 1;
+            m_nActivePane = nPaneIndex;
         }
-        if (server_index < server_tab_names.size()) {
-            if (pane_index < panes.size()) {
-                Tab(pane_index).title = server_tab_names[server_index];
+        if (nServerIndex < m_arServerTabNames.size())
+        {
+            if (nPaneIndex < m_arPanes.size())
+            {
+                Tab(nPaneIndex).title = m_arServerTabNames[nServerIndex];
             }
-            if (pane_index < panes.size()) {
-                Tab(pane_index).assigned = true;
+            if (nPaneIndex < m_arPanes.size())
+            {
+                Tab(nPaneIndex).assigned = true;
             }
-            if (pane_index < panes.size()) {
-                Tab(pane_index).encoding_selectable =
-                    server_index >= server_fixed_first.size() || !server_fixed_first[server_index];
+            if (nPaneIndex < m_arPanes.size())
+            {
+                Tab(nPaneIndex).encoding_selectable =
+                    nServerIndex >= m_arServerFixedFirst.size() || !m_arServerFixedFirst[nServerIndex];
             }
-            SetPaneEncoding(pane_index, terminal::TerminalEncoding::Utf8);
+            SetPaneEncoding(nPaneIndex, terminal::TerminalEncoding::Utf8);
         }
-        Tab(pane_index).view_state = {ViewPhase::Connecting, {}, ViewRecoveryAction::None};
-        server_activated(server_ids[server_index], panes[pane_index].id);
-        Focus(pane_index);
+        Tab(nPaneIndex).view_state = {ViewPhase::Connecting, {}, ViewRecoveryAction::None};
+        m_tServerActivated(m_arServerIds[nServerIndex], m_arPanes[nPaneIndex].m_tId);
+        Focus(nPaneIndex);
         return true;
     }
 
-    void AddHorizontal() {
+    void AddHorizontal()
+    {
         CancelDrag(true);
-        const std::size_t previous_active = ActivePane();
-        const std::size_t previous_left_active = group_active[0];
-        const bool was_split = split_active;
-        if (AppendPane()) {
-            const std::size_t added = panes.size() - 1;
-            if (!split_active) {
+        const std::size_t nPreviousActive = ActivePane();
+        const std::size_t nPreviousLeftActive = m_arGroupActive[0];
+        const bool bWasSplit = m_bSplitActive;
+        if (AppendPane())
+        {
+            const std::size_t nAdded = m_arPanes.size() - 1;
+            if (!m_bSplitActive)
+            {
                 SetAllGroups(0U);
-                panes[added].group = 1U;
-            } else {
-                panes[added].group = 1U;
+                m_arPanes[nAdded].m_nGroup = 1U;
             }
-            split_active = true;
-            columns = 2;
-            column_weights.assign(2, 1.0F);
+            else
+            {
+                m_arPanes[nAdded].m_nGroup = 1U;
+            }
+            m_bSplitActive = true;
+            m_nColumns = 2;
+            m_arColumnWeights.assign(2, 1.0F);
             // 新增右侧分屏时保持左侧当前标签不变。旧逻辑总是跳到左组第一个标签，
             // 不但改变用户正在看的终端，本地标签还会让远程编码选择器随之消失。
-            if (!was_split && previous_active < added && GroupOf(previous_active) == 0U) {
-                group_active[0] = previous_active;
-            } else if (was_split && previous_left_active < added &&
-                       GroupOf(previous_left_active) == 0U) {
-                group_active[0] = previous_left_active;
-            } else {
-                group_active[0] = FirstTabInGroup(0).value_or(0);
+            if (!bWasSplit && nPreviousActive < nAdded && GroupOf(nPreviousActive) == 0U)
+            {
+                m_arGroupActive[0] = nPreviousActive;
             }
-            group_active[1] = added;
-            Focus(added);
-        } else {
+            else if (bWasSplit && nPreviousLeftActive < nAdded && GroupOf(nPreviousLeftActive) == 0U)
+            {
+                m_arGroupActive[0] = nPreviousLeftActive;
+            }
+            else
+            {
+                m_arGroupActive[0] = FirstTabInGroup(0).value_or(0);
+            }
+            m_arGroupActive[1] = nAdded;
+            Focus(nAdded);
+        }
+        else
+        {
             ShowPaneCreationFailure();
         }
     }
 
-    void CloseActive() {
+    void CloseActive()
+    {
         ClosePane(ActivePane());
     }
 
-    std::optional<TerminalTabPlacement> ExtractSlot(TerminalTabId id) noexcept {
-        const auto position = IndexForId(id);
-        if (!position)
+    std::optional<TerminalTabPlacement> ExtractSlot(TerminalTabId tId) noexcept
+    {
+        const auto tPosition = IndexForId(tId);
+        if (!tPosition)
+        {
             return std::nullopt;
-        const auto index = *position;
-        ExtractionSnapshot snapshot;
-        snapshot.slot = panes[index];
-        snapshot.active = active_pane;
-        snapshot.group_active = group_active;
-        snapshot.split = split_active;
-        snapshot.columns = columns;
-        snapshot.weight_count = std::min(column_weights.size(), std::size_t{2});
-        for (std::size_t weight = 0; weight < std::min(column_weights.size(), std::size_t{2});
-             ++weight)
-            snapshot.weights[weight] = column_weights[weight];
-        snapshot.scroll_first = tab_scroll_first;
-        snapshot.reveal = reveal_tab;
-        snapshot.native_id = GetDlgCtrlID(Pane(index)->hwnd());
-        snapshot.selector_id = GetDlgCtrlID(Tab(index).encoding_selector);
-        extraction_snapshot = snapshot;
-        TerminalTabPlacement placement{index,
-                                       GroupOf(index),
-                                       active_pane == index,
-                                       index + 1 < panes.size() ? panes[index + 1].id : 0};
-        const auto removed = Pane(index);
-        for (auto*& pending : reveal_tab)
-            if (pending == removed)
-                pending = nullptr;
-        if (animated_tab == removed) {
-            animated_tab = nullptr;
-            tab_motion_active = false;
-            KillTimer(hwnd, kTabMotionTimerId);
         }
-        panes.erase(panes.begin() + static_cast<std::ptrdiff_t>(index));
-        for (auto& selected : group_active) {
-            if (selected == index)
-                selected = panes.size();
-            else if (selected > index)
-                --selected;
+        const auto tIndex = *tPosition;
+        ExtractionSnapshot tSnapshot;
+        tSnapshot.m_tSlot = m_arPanes[tIndex];
+        tSnapshot.m_nActive = m_nActivePane;
+        tSnapshot.m_arGroupActive = m_arGroupActive;
+        tSnapshot.m_bSplit = m_bSplitActive;
+        tSnapshot.m_nColumns = m_nColumns;
+        tSnapshot.m_nWeightCount = std::min(m_arColumnWeights.size(), std::size_t{2});
+        for (std::size_t nWeight = 0; nWeight < std::min(m_arColumnWeights.size(), std::size_t{2}); ++nWeight)
+        {
+            tSnapshot.m_arWeights[nWeight] = m_arColumnWeights[nWeight];
         }
-        if (panes.empty()) {
-            active_pane = 0;
-        } else if (snapshot.active != index) {
-            active_pane = snapshot.active > index ? snapshot.active - 1 : snapshot.active;
-        } else if (split_active) {
-            active_pane =
-                FirstTabInGroup(placement.group).value_or(std::min(index, panes.size() - 1));
-        } else {
-            active_pane = std::min(index, panes.size() - 1);
+        tSnapshot.m_arScrollFirst = m_arTabScrollFirst;
+        tSnapshot.m_arReveal = m_arRevealTab;
+        tSnapshot.m_nNativeId = GetDlgCtrlID(Pane(tIndex)->hwnd());
+        tSnapshot.m_nSelectorId = GetDlgCtrlID(Tab(tIndex).encoding_selector);
+        m_tExtractionSnapshot = tSnapshot;
+        TerminalTabPlacement tPlacement{tIndex,
+                                        GroupOf(tIndex),
+                                        m_nActivePane == tIndex,
+                                        tIndex + 1 < m_arPanes.size() ? m_arPanes[tIndex + 1].m_tId : 0};
+        const auto tRemoved = Pane(tIndex);
+        for (auto *&tPending : m_arRevealTab)
+        {
+            if (tPending == tRemoved)
+            {
+                tPending = nullptr;
+            }
+        }
+        if (m_pAnimatedTab == tRemoved)
+        {
+            m_pAnimatedTab = nullptr;
+            m_bTabMotionActive = false;
+            KillTimer(m_hHwnd, tKTabMotionTimerId);
+        }
+        m_arPanes.erase(m_arPanes.begin() + static_cast<std::ptrdiff_t>(tIndex));
+        for (auto &tSelected : m_arGroupActive)
+        {
+            if (tSelected == tIndex)
+            {
+                tSelected = m_arPanes.size();
+            }
+            else if (tSelected > tIndex)
+            {
+                --tSelected;
+            }
+        }
+        if (m_arPanes.empty())
+        {
+            m_nActivePane = 0;
+        }
+        else if (tSnapshot.m_nActive != tIndex)
+        {
+            m_nActivePane = tSnapshot.m_nActive > tIndex ? tSnapshot.m_nActive - 1 : tSnapshot.m_nActive;
+        }
+        else if (m_bSplitActive)
+        {
+            m_nActivePane = FirstTabInGroup(tPlacement.group).value_or(std::min(tIndex, m_arPanes.size() - 1));
+        }
+        else
+        {
+            m_nActivePane = std::min(tIndex, m_arPanes.size() - 1);
         }
         // 事务提交前不折叠空组/重排其它控件。失败Insert回源时可还原完整分屏与选中状态。
-        return placement;
+        return tPlacement;
     }
 
-    void ClosePane(std::size_t active) {
-        if (active >= panes.size())
+    void ClosePane(std::size_t nActive)
+    {
+        if (nActive >= m_arPanes.size())
+        {
             return;
+        }
         CancelDrag();
-        const auto id = panes[active].id;
-        if (!workspace->CloseTab(id))
+        const auto tId = m_arPanes[nActive].m_tId;
+        if (!m_pWorkspace->CloseTab(tId))
+        {
             return;
+        }
         // 只有用户真正关闭最后标签才补一个占位；Detach/Extract不走这里。
-        if (panes.empty())
+        if (m_arPanes.empty())
+        {
             AppendPane();
-        RECT rect{};
-        GetClientRect(hwnd, &rect);
-        Layout(rect.right, rect.bottom);
-        if (GetFocus() == hwnd && !panes.empty())
-            SetFocus(Pane(active_pane)->hwnd());
+        }
+        RECT tRect{};
+        GetClientRect(m_hHwnd, &tRect);
+        Layout(tRect.right, tRect.bottom);
+        if (GetFocus() == m_hHwnd && !m_arPanes.empty())
+        {
+            SetFocus(Pane(m_nActivePane)->hwnd());
+        }
     }
-    void BuildElements() {
-        surface.ClearElements();
-        tab_hit_actions.clear();
-        pane_tab_element_ids.assign(panes.size(), 0);
-        tab_visible_regions = {};
-        tab_overflow = {};
-        tab_visible_counts = {};
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const float scale = static_cast<float>(dpi) / 96.0F;
-        const float width = static_cast<float>(std::max(0L, pane_area.right));
-        const float strip_height = 34.0F * scale;
-        const auto add_tab = [&](const std::size_t index,
-                                 const float left,
-                                 const float top,
-                                 const float right,
-                                 const bool selected) {
-            const float inset = 3.0F * scale;
-            const float tab_bottom = top + strip_height - 1.0F * scale;
-            const unsigned group = GroupOf(index);
-            const int tab_id = AddTabAction({0, TabHitKind::activate, index, group});
-            pane_tab_element_ids[index] = tab_id;
-            surface.Add({
-                .id = tab_id,
+    void BuildElements()
+    {
+        m_tSurface.ClearElements();
+        m_arTabHitActions.clear();
+        m_arPaneTabElementIds.assign(m_arPanes.size(), 0);
+        m_arTabVisibleRegions = {};
+        m_arTabOverflow = {};
+        m_arTabVisibleCounts = {};
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        const float fScale = static_cast<float>(nDpi) / 96.0F;
+        const float fWidth = static_cast<float>(std::max(0L, m_tPaneArea.right));
+        const float fStripHeight = 34.0F * fScale;
+        const auto tAddTab =
+            [&](const std::size_t nIndex, const float fLeft, const float fTop, const float fRight, const bool bSelected)
+        {
+            const float fInset = 3.0F * fScale;
+            const float fTabBottom = fTop + fStripHeight - 1.0F * fScale;
+            const unsigned nGroup = GroupOf(nIndex);
+            const int nTabId = AddTabAction({0, TabHitKind::activate, nIndex, nGroup});
+            m_arPaneTabElementIds[nIndex] = nTabId;
+            m_tSurface.Add({
+                .id = nTabId,
                 .role = detail::UiRole::file_tab,
-                .bounds = detail::UiRect(left, top + inset, right, tab_bottom),
-                .text = Tab(index).title +
-                        (Tab(index).view_state.phase == ViewPhase::Connecting     ? L" · 连接中"
-                         : Tab(index).view_state.phase == ViewPhase::Disconnected ? L" · 已断开"
-                         : Tab(index).view_state.phase == ViewPhase::Error        ? L" · 连接失败"
-                                                                                  : L""),
+                .bounds = detail::UiRect(fLeft, fTop + fInset, fRight, fTabBottom),
+                .text = Tab(nIndex).title + (Tab(nIndex).view_state.phase == ViewPhase::Connecting     ? L" · 连接中"
+                                             : Tab(nIndex).view_state.phase == ViewPhase::Disconnected ? L" · 已断开"
+                                             : Tab(nIndex).view_state.phase == ViewPhase::Error        ? L" · 连接失败"
+                                                                                                       : L""),
                 .icon = detail::UiIcon::terminal,
                 .alignment = detail::UiTextAlign::leading,
-                .selected = selected,
+                .selected = bSelected,
                 .compact_text = true,
             });
-            if (right - left >= 48.0F * scale) {
-                const float close_size = 18.0F * scale;
-                surface.Add({
-                    .id = AddTabAction({0, TabHitKind::close, index, group}),
+            if (fRight - fLeft >= 48.0F * fScale)
+            {
+                const float fCloseSize = 18.0F * fScale;
+                m_tSurface.Add({
+                    .id = AddTabAction({0, TabHitKind::close, nIndex, nGroup}),
                     .role = detail::UiRole::tab_close,
-                    .bounds = detail::UiRect(right - close_size - 5.0F * scale,
-                                             top + (strip_height - close_size) / 2.0F,
-                                             right - 5.0F * scale,
-                                             top + (strip_height + close_size) / 2.0F),
+                    .bounds = detail::UiRect(fRight - fCloseSize - 5.0F * fScale,
+                                             fTop + (fStripHeight - fCloseSize) / 2.0F,
+                                             fRight - 5.0F * fScale,
+                                             fTop + (fStripHeight + fCloseSize) / 2.0F),
                     .icon = detail::UiIcon::close,
                     .alignment = detail::UiTextAlign::center,
                 });
             }
         };
-        const auto has_area = [](const RECT& rect) noexcept {
-            return rect.right > rect.left && rect.bottom > rect.top;
+        const auto tHasArea = [](const RECT &tRect) noexcept
+        {
+            return tRect.right > tRect.left && tRect.bottom > tRect.top;
         };
-        const auto add_strip = [&](const unsigned group_id,
-                                   const RECT& group_rect,
-                                   const std::vector<std::size_t>& tabs) {
-            if (!has_area(group_rect) || tabs.empty()) {
+        const auto tAddStrip =
+            [&](const unsigned nGroupId, const RECT &tGroupRect, const std::vector<std::size_t> &arTabs)
+        {
+            if (!tHasArea(tGroupRect) || arTabs.empty())
+            {
                 return;
             }
-            const float left = static_cast<float>(group_rect.left);
-            const float top = static_cast<float>(group_rect.top);
-            const float right = static_cast<float>(group_rect.right);
-            surface.Add({
+            const float fLeft = static_cast<float>(tGroupRect.left);
+            const float fTop = static_cast<float>(tGroupRect.top);
+            const float fRight = static_cast<float>(tGroupRect.right);
+            m_tSurface.Add({
                 .role = detail::UiRole::panel,
-                .bounds = detail::UiRect(left, top, right, top + strip_height),
+                .bounds = detail::UiRect(fLeft, fTop, fRight, fTop + fStripHeight),
             });
-            const float margin = std::min(5.0F * scale, (right - left) / 8.0F);
-            const float usable_width = std::max(1.0F, right - left - 2.0F * margin);
-            const float button_width = std::min(22.0F * scale, usable_width / 4.0F);
-            const float button_gap = std::min(2.0F * scale, usable_width / 16.0F);
-            const float arrow_pair_width = 2.0F * button_width + button_gap;
-            const int inner_width = std::max(1, static_cast<int>(usable_width));
-            auto viewport = ComputeTerminalTabViewport(inner_width,
-                                                       detail::ScaleForDpi(78, dpi),
-                                                       detail::ScaleForDpi(147, dpi),
-                                                       detail::ScaleForDpi(2, dpi),
-                                                       static_cast<int>(arrow_pair_width),
-                                                       tabs.size(),
-                                                       tab_scroll_first[group_id]);
-            if (TerminalControl* target = reveal_tab[group_id]) {
-                const auto found = std::ranges::find_if(tabs, [this, target](std::size_t index) {
-                    return Pane(index) == target;
-                });
-                if (found != tabs.end()) {
-                    viewport.Reveal(static_cast<std::size_t>(found - tabs.begin()), tabs.size());
+            const float fMargin = std::min(5.0F * fScale, (fRight - fLeft) / 8.0F);
+            const float fUsableWidth = std::max(1.0F, fRight - fLeft - 2.0F * fMargin);
+            const float fButtonWidth = std::min(22.0F * fScale, fUsableWidth / 4.0F);
+            const float fButtonGap = std::min(2.0F * fScale, fUsableWidth / 16.0F);
+            const float fArrowPairWidth = 2.0F * fButtonWidth + fButtonGap;
+            const int nInnerWidth = std::max(1, static_cast<int>(fUsableWidth));
+            auto tViewport = ComputeTerminalTabViewport(nInnerWidth,
+                                                        detail::ScaleForDpi(78, nDpi),
+                                                        detail::ScaleForDpi(147, nDpi),
+                                                        detail::ScaleForDpi(2, nDpi),
+                                                        static_cast<int>(fArrowPairWidth),
+                                                        arTabs.size(),
+                                                        m_arTabScrollFirst[nGroupId]);
+            if (TerminalControl *pTarget = m_arRevealTab[nGroupId])
+            {
+                const auto tFound = std::ranges::find_if(arTabs,
+                                                         [this, pTarget](std::size_t nIndex)
+                                                         {
+                                                             return Pane(nIndex) == pTarget;
+                                                         });
+                if (tFound != arTabs.end())
+                {
+                    tViewport.Reveal(static_cast<std::size_t>(tFound - arTabs.begin()), arTabs.size());
                 }
-                reveal_tab[group_id] = nullptr;
+                m_arRevealTab[nGroupId] = nullptr;
             }
-            tab_scroll_first[group_id] = viewport.first;
-            tab_overflow[group_id] = viewport.overflow;
-            tab_visible_counts[group_id] = viewport.count;
-            const float tab_right_edge =
-                right - margin - (viewport.overflow ? arrow_pair_width : 0.0F);
-            tab_visible_regions[group_id] = {static_cast<LONG>(left + margin),
-                                             static_cast<LONG>(top),
-                                             static_cast<LONG>(tab_right_edge),
-                                             static_cast<LONG>(top + strip_height)};
-            float tab_left = left + margin;
-            for (std::size_t ordinal = viewport.first; ordinal < viewport.first + viewport.count;
-                 ++ordinal) {
-                const std::size_t index = tabs[ordinal];
-                if (index >= panes.size() || tab_left >= tab_right_edge) {
+            m_arTabScrollFirst[nGroupId] = tViewport.first;
+            m_arTabOverflow[nGroupId] = tViewport.overflow;
+            m_arTabVisibleCounts[nGroupId] = tViewport.count;
+            const float fTabRightEdge = fRight - fMargin - (tViewport.overflow ? fArrowPairWidth : 0.0F);
+            m_arTabVisibleRegions[nGroupId] = {static_cast<LONG>(fLeft + fMargin),
+                                               static_cast<LONG>(fTop),
+                                               static_cast<LONG>(fTabRightEdge),
+                                               static_cast<LONG>(fTop + fStripHeight)};
+            float fTabLeft = fLeft + fMargin;
+            for (std::size_t nOrdinal = tViewport.first; nOrdinal < tViewport.first + tViewport.count; ++nOrdinal)
+            {
+                const std::size_t nIndex = arTabs[nOrdinal];
+                if (nIndex >= m_arPanes.size() || fTabLeft >= fTabRightEdge)
+                {
                     break;
                 }
-                const float tab_right = std::min(tab_left + viewport.tab_width, tab_right_edge);
-                add_tab(index, tab_left, top, tab_right, index == ActiveTabInGroup(GroupOf(index)));
-                tab_left = tab_right + 2.0F * scale;
+                const float fTabRight = std::min(fTabLeft + tViewport.tab_width, fTabRightEdge);
+                tAddTab(nIndex, fTabLeft, fTop, fTabRight, nIndex == ActiveTabInGroup(GroupOf(nIndex)));
+                fTabLeft = fTabRight + 2.0F * fScale;
             }
-            if (viewport.overflow) {
-                const float arrows_left = right - margin - arrow_pair_width;
-                const auto add_arrow =
-                    [&](TabHitKind kind, float arrow_left, bool enabled, detail::UiIcon icon) {
-                        surface.Add({
-                            .id = AddTabAction({0, kind, 0, group_id}),
-                            .role = detail::UiRole::icon_button,
-                            .bounds = detail::UiRect(arrow_left,
-                                                     top + 5.0F * scale,
-                                                     arrow_left + button_width,
-                                                     top + strip_height - 5.0F * scale),
-                            .icon = icon,
-                            .alignment = detail::UiTextAlign::center,
-                            .enabled = enabled,
-                        });
-                    };
-                add_arrow(TabHitKind::scroll_left,
-                          arrows_left,
-                          viewport.first > 0,
-                          detail::UiIcon::chevron_left);
-                add_arrow(TabHitKind::scroll_right,
-                          arrows_left + button_width + button_gap,
-                          viewport.first + viewport.count < tabs.size(),
+            if (tViewport.overflow)
+            {
+                const float fArrowsLeft = fRight - fMargin - fArrowPairWidth;
+                const auto tAddArrow = [&](TabHitKind tKind, float fArrowLeft, bool bEnabled, detail::UiIcon tIcon)
+                {
+                    m_tSurface.Add({
+                        .id = AddTabAction({0, tKind, 0, nGroupId}),
+                        .role = detail::UiRole::icon_button,
+                        .bounds = detail::UiRect(fArrowLeft,
+                                                 fTop + 5.0F * fScale,
+                                                 fArrowLeft + fButtonWidth,
+                                                 fTop + fStripHeight - 5.0F * fScale),
+                        .icon = tIcon,
+                        .alignment = detail::UiTextAlign::center,
+                        .enabled = bEnabled,
+                    });
+                };
+                tAddArrow(TabHitKind::scroll_left, fArrowsLeft, tViewport.first > 0, detail::UiIcon::chevron_left);
+                tAddArrow(TabHitKind::scroll_right,
+                          fArrowsLeft + fButtonWidth + fButtonGap,
+                          tViewport.first + tViewport.count < arTabs.size(),
                           detail::UiIcon::chevron);
             }
         };
-        const bool geometry_ready = !panes.empty() && pane_rects.size() == panes.size();
-        if (panes.empty() && pane_area.right > pane_area.left) {
+        const bool bGeometryReady = !m_arPanes.empty() && m_arPaneRects.size() == m_arPanes.size();
+        if (m_arPanes.empty() && m_tPaneArea.right > m_tPaneArea.left)
+        {
             // 最后标签拖出后留空，不创建假会话；保留同样紧凑的标签栏作为拖回落点。
-            surface.Add({.role = detail::UiRole::panel,
-                         .bounds = detail::UiRect(0.0F, 0.0F, width, strip_height)});
+            m_tSurface.Add({.role = detail::UiRole::panel, .bounds = detail::UiRect(0.0F, 0.0F, fWidth, fStripHeight)});
         }
-        if (geometry_ready) {
-            if (split_active) {
-                for (unsigned group = 0; group < 2; ++group) {
-                    const auto tabs = TabsInGroup(group);
-                    if (!tabs.empty() && has_area(pane_rects[tabs.front()])) {
-                        add_strip(group, pane_rects[tabs.front()], tabs);
+        if (bGeometryReady)
+        {
+            if (m_bSplitActive)
+            {
+                for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+                {
+                    const auto tTabs = TabsInGroup(nGroup);
+                    if (!tTabs.empty() && tHasArea(m_arPaneRects[tTabs.front()]))
+                    {
+                        tAddStrip(nGroup, m_arPaneRects[tTabs.front()], tTabs);
                     }
                 }
-            } else {
-                const std::size_t selected = std::min(active_pane, panes.size() - 1);
-                if (has_area(pane_rects[selected])) {
-                    std::vector<std::size_t> tabs(panes.size());
-                    for (std::size_t index = 0; index < tabs.size(); ++index) {
-                        tabs[index] = index;
+            }
+            else
+            {
+                const std::size_t nSelected = std::min(m_nActivePane, m_arPanes.size() - 1);
+                if (tHasArea(m_arPaneRects[nSelected]))
+                {
+                    std::vector<std::size_t> arTabs(m_arPanes.size());
+                    for (std::size_t nIndex = 0; nIndex < arTabs.size(); ++nIndex)
+                    {
+                        arTabs[nIndex] = nIndex;
                     }
-                    add_strip(0, pane_rects[selected], tabs);
+                    tAddStrip(0, m_arPaneRects[nSelected], arTabs);
                 }
             }
         }
 
-        if (split_active && !pane_rects.empty()) {
-            const float splitter = std::max(2.0F, 2.0F * scale);
-            if (const auto left = FirstTabInGroup(0)) {
-                const float x = static_cast<float>(pane_rects[*left].right);
-                surface.Add({
+        if (m_bSplitActive && !m_arPaneRects.empty())
+        {
+            const float fSplitter = std::max(2.0F, 2.0F * fScale);
+            if (const auto tLeft = FirstTabInGroup(0))
+            {
+                const float fX = static_cast<float>(m_arPaneRects[*tLeft].right);
+                m_tSurface.Add({
                     .role = detail::UiRole::separator,
-                    .bounds = detail::UiRect(x,
-                                             static_cast<float>(pane_area.top),
-                                             x + splitter,
-                                             static_cast<float>(pane_area.bottom)),
+                    .bounds = detail::UiRect(fX,
+                                             static_cast<float>(m_tPaneArea.top),
+                                             fX + fSplitter,
+                                             static_cast<float>(m_tPaneArea.bottom)),
                 });
             }
         }
 
-        if (visible_drop_zone != SplitDropZone::none) {
-            const RECT drop = DropZoneRect();
-            surface.Add({
+        if (m_tVisibleDropZone != SplitDropZone::none)
+        {
+            const RECT tDrop = DropZoneRect();
+            m_tSurface.Add({
                 .role = detail::UiRole::separator,
-                .bounds = detail::UiRect(static_cast<float>(drop.left),
-                                         static_cast<float>(drop.top),
-                                         static_cast<float>(drop.right),
-                                         static_cast<float>(drop.bottom)),
+                .bounds = detail::UiRect(static_cast<float>(tDrop.left),
+                                         static_cast<float>(tDrop.top),
+                                         static_cast<float>(tDrop.right),
+                                         static_cast<float>(tDrop.bottom)),
             });
         }
-        if (visible_tab_insertion) {
-            const float half_width = std::max(1.0F, 1.5F * scale);
-            surface.Add({
+        if (m_tVisibleTabInsertion)
+        {
+            const float fHalfWidth = std::max(1.0F, 1.5F * fScale);
+            m_tSurface.Add({
                 .role = detail::UiRole::tab_insert,
-                .bounds = detail::UiRect(visible_tab_insertion->x - half_width,
-                                         visible_tab_insertion->top + 2.0F * scale,
-                                         visible_tab_insertion->x + half_width,
-                                         visible_tab_insertion->bottom - 2.0F * scale),
+                .bounds = detail::UiRect(m_tVisibleTabInsertion->m_fX - fHalfWidth,
+                                         m_tVisibleTabInsertion->m_fTop + 2.0F * fScale,
+                                         m_tVisibleTabInsertion->m_fX + fHalfWidth,
+                                         m_tVisibleTabInsertion->m_fBottom - 2.0F * fScale),
             });
         }
-        if (external_drop_hint) {
-            const auto& hint = *external_drop_hint;
-            float x = 5.0F * scale;
-            float top = 0.0F;
-            float bottom = strip_height;
-            bool located = panes.empty();
-            for (const auto& element : surface.elements()) {
-                const auto* action = ActionForId(element.id);
-                if (!action || action->kind != TabHitKind::activate ||
-                    GroupOf(action->pane_index) != hint.group)
+        if (m_tExternalDropHint)
+        {
+            const auto &tHint = *m_tExternalDropHint;
+            float fX = 5.0F * fScale;
+            float fTop = 0.0F;
+            float fBottom = fStripHeight;
+            bool bLocated = m_arPanes.empty();
+            for (const auto &tElement : m_tSurface.elements())
+            {
+                const auto *pAction = ActionForId(tElement.id);
+                if (!pAction || pAction->m_tKind != TabHitKind::activate ||
+                    GroupOf(pAction->m_nPaneIndex) != tHint.group)
+                {
                     continue;
-                top = element.bounds.top;
-                bottom = element.bounds.bottom;
-                if (!hint.before_tab_id) {
-                    x = element.bounds.right;
-                    located = true;
-                } else if (panes[action->pane_index].id == hint.before_tab_id) {
-                    x = element.bounds.left;
-                    located = true;
+                }
+                fTop = tElement.bounds.top;
+                fBottom = tElement.bounds.bottom;
+                if (!tHint.before_tab_id)
+                {
+                    fX = tElement.bounds.right;
+                    bLocated = true;
+                }
+                else if (m_arPanes[pAction->m_nPaneIndex].m_tId == tHint.before_tab_id)
+                {
+                    fX = tElement.bounds.left;
+                    bLocated = true;
                     break;
                 }
             }
-            if (located) {
-                const float half_width = std::max(1.0F, 1.5F * scale);
-                surface.Add({.role = detail::UiRole::tab_insert,
-                             .bounds = detail::UiRect(x - half_width,
-                                                      top + 2.0F * scale,
-                                                      x + half_width,
-                                                      bottom - 2.0F * scale)});
+            if (bLocated)
+            {
+                const float fHalfWidth = std::max(1.0F, 1.5F * fScale);
+                m_tSurface.Add({.role = detail::UiRole::tab_insert,
+                                .bounds = detail::UiRect(
+                                    fX - fHalfWidth, fTop + 2.0F * fScale, fX + fHalfWidth, fBottom - 2.0F * fScale)});
             }
         }
         StartTabMotionIfNeeded();
-        (void)width;
+        (void)fWidth;
     }
 
-    void InvalidateTabStrip() const {
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const RECT strip{0, 0, client.right, detail::ScaleForDpi(35, detail::WindowDpi(hwnd))};
-        InvalidateRect(hwnd, &strip, FALSE);
+    void InvalidateTabStrip() const
+    {
+        RECT tClient{};
+        GetClientRect(m_hHwnd, &tClient);
+        const RECT tStrip{0, 0, tClient.right, detail::ScaleForDpi(35, detail::WindowDpi(m_hHwnd))};
+        InvalidateRect(m_hHwnd, &tStrip, FALSE);
     }
 
-    void UpdateTabAccent() {
-        if (panes.empty() || active_pane >= panes.size()) {
-            surface.SetOverlayAccent(std::nullopt);
+    void UpdateTabAccent()
+    {
+        if (m_arPanes.empty() || m_nActivePane >= m_arPanes.size())
+        {
+            m_tSurface.SetOverlayAccent(std::nullopt);
             return;
         }
-        const int tab_id =
-            active_pane < pane_tab_element_ids.size() ? pane_tab_element_ids[active_pane] : 0;
-        if (tab_id == 0) {
-            surface.SetOverlayAccent(std::nullopt);
+        const int nTabId = m_nActivePane < m_arPaneTabElementIds.size() ? m_arPaneTabElementIds[m_nActivePane] : 0;
+        if (nTabId == 0)
+        {
+            m_tSurface.SetOverlayAccent(std::nullopt);
             return;
         }
-        for (const auto& element : surface.elements()) {
-            if (element.id != tab_id || element.role != detail::UiRole::file_tab) {
+        for (const auto &tElement : m_tSurface.elements())
+        {
+            if (tElement.id != nTabId || tElement.role != detail::UiRole::file_tab)
+            {
                 continue;
             }
-            const float scale = static_cast<float>(detail::WindowDpi(hwnd)) / 96.0F;
-            const float half_width = 14.0F * scale * tab_motion_progress;
-            const float center = (element.bounds.left + element.bounds.right) / 2.0F;
-            surface.SetOverlayAccent(detail::UiRect(center - half_width,
-                                                    element.bounds.bottom - 2.0F * scale,
-                                                    center + half_width,
-                                                    element.bounds.bottom));
+            const float fScale = static_cast<float>(detail::WindowDpi(m_hHwnd)) / 96.0F;
+            const float fHalfWidth = 14.0F * fScale * m_fTabMotionProgress;
+            const float fCenter = (tElement.bounds.left + tElement.bounds.right) / 2.0F;
+            m_tSurface.SetOverlayAccent(detail::UiRect(fCenter - fHalfWidth,
+                                                       tElement.bounds.bottom - 2.0F * fScale,
+                                                       fCenter + fHalfWidth,
+                                                       tElement.bounds.bottom));
             return;
         }
-        surface.SetOverlayAccent(std::nullopt);
+        m_tSurface.SetOverlayAccent(std::nullopt);
     }
 
-    void StartTabMotionIfNeeded() {
-        TerminalControl* current =
-            panes.empty() || active_pane >= panes.size() ? nullptr : Pane(active_pane);
-        if (animated_tab != current) {
-            animated_tab = current;
-            tab_motion_start = GetTickCount64();
-            tab_motion_active = current != nullptr && tab_motion_enabled &&
-                                SetTimer(hwnd, kTabMotionTimerId, 16, nullptr) != 0;
-            tab_motion_progress = tab_motion_active ? 0.0F : 1.0F;
-            if (!tab_motion_active) {
-                KillTimer(hwnd, kTabMotionTimerId);
+    void StartTabMotionIfNeeded()
+    {
+        TerminalControl *pCurrent =
+            m_arPanes.empty() || m_nActivePane >= m_arPanes.size() ? nullptr : Pane(m_nActivePane);
+        if (m_pAnimatedTab != pCurrent)
+        {
+            m_pAnimatedTab = pCurrent;
+            m_tTabMotionStart = GetTickCount64();
+            m_bTabMotionActive =
+                pCurrent != nullptr && m_bTabMotionEnabled && SetTimer(m_hHwnd, tKTabMotionTimerId, 16, nullptr) != 0;
+            m_fTabMotionProgress = m_bTabMotionActive ? 0.0F : 1.0F;
+            if (!m_bTabMotionActive)
+            {
+                KillTimer(m_hHwnd, tKTabMotionTimerId);
             }
         }
         UpdateTabAccent();
     }
 
-    void TickTabMotion() {
-        if (!tab_motion_active) {
-            KillTimer(hwnd, kTabMotionTimerId);
+    void TickTabMotion()
+    {
+        if (!m_bTabMotionActive)
+        {
+            KillTimer(m_hHwnd, tKTabMotionTimerId);
             return;
         }
-        const float fraction = std::min(1.0F,
-                                        static_cast<float>(GetTickCount64() - tab_motion_start) /
-                                            static_cast<float>(kTabMotionDurationMs));
-        tab_motion_progress = 1.0F - (1.0F - fraction) * (1.0F - fraction);
-        tab_motion_active = fraction < 1.0F;
-        if (!tab_motion_active) {
-            KillTimer(hwnd, kTabMotionTimerId);
+        const float fFraction = std::min(
+            1.0F, static_cast<float>(GetTickCount64() - m_tTabMotionStart) / static_cast<float>(tKTabMotionDurationMs));
+        m_fTabMotionProgress = 1.0F - (1.0F - fFraction) * (1.0F - fFraction);
+        m_bTabMotionActive = fFraction < 1.0F;
+        if (!m_bTabMotionActive)
+        {
+            KillTimer(m_hHwnd, tKTabMotionTimerId);
         }
         UpdateTabAccent();
         InvalidateTabStrip();
     }
 
-    void Layout(int width, int height) {
+    void Layout(int nWidth, int nHeight)
+    {
         // 历史预算由整个工作区统一管理；移动窗口不改变标签总数，不能在这里按页
         // 重算/裁剪历史，否则多个独立窗口会放大上限并破坏正在搬移的回滚内容。
-        if (width <= 0 || height <= 0) {
-            pane_area = {};
-            pane_rects.clear();
+        if (nWidth <= 0 || nHeight <= 0)
+        {
+            m_tPaneArea = {};
+            m_arPaneRects.clear();
             return;
         }
-        const UINT dpi = detail::WindowDpi(hwnd);
-        const int padding = detail::ScaleForDpi(10, dpi);
-        const int gap = detail::ScaleForDpi(5, dpi);
-        const int tab_height = detail::ScaleForDpi(34, dpi);
-        pane_area = {0, 0, width - padding, height - padding};
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        const int nPadding = detail::ScaleForDpi(10, nDpi);
+        const int nGap = detail::ScaleForDpi(5, nDpi);
+        const int nTabHeight = detail::ScaleForDpi(34, nDpi);
+        m_tPaneArea = {0, 0, nWidth - nPadding, nHeight - nPadding};
 
-        const int content_width = std::max(0, static_cast<int>(pane_area.right - pane_area.left));
-        const int content_height = std::max(0, static_cast<int>(pane_area.bottom - pane_area.top));
+        const int nContentWidth = std::max(0, static_cast<int>(m_tPaneArea.right - m_tPaneArea.left));
+        const int nContentHeight = std::max(0, static_cast<int>(m_tPaneArea.bottom - m_tPaneArea.top));
         NormalizeGroups();
-        pane_rects.assign(panes.size(), RECT{});
-        for (std::size_t index = 0; index < panes.size(); ++index) {
-            const HWND selector = Tab(index).encoding_selector;
-            if (selector && IsWindowVisible(selector)) {
-                ShowWindow(selector, SW_HIDE);
+        m_arPaneRects.assign(m_arPanes.size(), RECT{});
+        for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
+        {
+            const HWND hSelector = Tab(nIndex).encoding_selector;
+            if (hSelector && IsWindowVisible(hSelector))
+            {
+                ShowWindow(hSelector, SW_HIDE);
             }
         }
-        if (!split_active) {
-            const std::size_t selected =
-                panes.empty() ? 0 : std::min(active_pane, panes.size() - 1);
-            for (std::size_t index = 0; index < panes.size(); ++index) {
-                const bool should_show = index == selected;
-                if ((IsWindowVisible(Pane(index)->hwnd()) != FALSE) != should_show) {
-                    Pane(index)->Show(should_show);
+        if (!m_bSplitActive)
+        {
+            const std::size_t nSelected = m_arPanes.empty() ? 0 : std::min(m_nActivePane, m_arPanes.size() - 1);
+            for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
+            {
+                const bool bShouldShow = nIndex == nSelected;
+                if ((IsWindowVisible(Pane(nIndex)->hwnd()) != FALSE) != bShouldShow)
+                {
+                    Pane(nIndex)->Show(bShouldShow);
                 }
             }
-            if (!panes.empty()) {
-                Pane(selected)->SetBounds(pane_area.left,
-                                          pane_area.top + tab_height - 1,
-                                          content_width,
-                                          std::max(1, content_height - tab_height + 1));
-                pane_rects[selected] = pane_area;
-                if (EncodingSelectable(selected) && selected < panes.size()) {
-                    const int selector_width = detail::ScaleForDpi(80, dpi);
-                    const int selector_height = detail::ScaleForDpi(19, dpi);
-                    const int margin = detail::ScaleForDpi(1, dpi);
-                    SetWindowPos(Tab(selected).encoding_selector,
+            if (!m_arPanes.empty())
+            {
+                Pane(nSelected)->SetBounds(m_tPaneArea.left,
+                                           m_tPaneArea.top + nTabHeight - 1,
+                                           nContentWidth,
+                                           std::max(1, nContentHeight - nTabHeight + 1));
+                m_arPaneRects[nSelected] = m_tPaneArea;
+                if (EncodingSelectable(nSelected) && nSelected < m_arPanes.size())
+                {
+                    const int nSelectorWidth = detail::ScaleForDpi(80, nDpi);
+                    const int nSelectorHeight = detail::ScaleForDpi(19, nDpi);
+                    const int nMargin = detail::ScaleForDpi(1, nDpi);
+                    SetWindowPos(Tab(nSelected).encoding_selector,
                                  HWND_TOP,
-                                 pane_area.right - selector_width - margin,
-                                 pane_area.bottom - selector_height - margin,
-                                 selector_width,
-                                 selector_height,
+                                 m_tPaneArea.right - nSelectorWidth - nMargin,
+                                 m_tPaneArea.bottom - nSelectorHeight - nMargin,
+                                 nSelectorWidth,
+                                 nSelectorHeight,
                                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
             }
-        } else {
-            if (column_weights.size() != 2) {
-                column_weights.assign(2, 1.0F);
+        }
+        else
+        {
+            if (m_arColumnWeights.size() != 2)
+            {
+                m_arColumnWeights.assign(2, 1.0F);
             }
-            const int available = std::max(2, content_width - gap);
-            const float left_weight = std::max(0.01F, column_weights[0]);
-            const float right_weight = std::max(0.01F, column_weights[1]);
-            const int left_width =
-                std::clamp(static_cast<int>(available * left_weight / (left_weight + right_weight)),
-                           1,
-                           std::max(1, available - 1));
-            const std::array<RECT, 2> group_rects{{
-                {pane_area.left, pane_area.top, pane_area.left + left_width, pane_area.bottom},
-                {pane_area.left + left_width + gap,
-                 pane_area.top,
-                 pane_area.right,
-                 pane_area.bottom},
+            const int nAvailable = std::max(2, nContentWidth - nGap);
+            const float fLeftWeight = std::max(0.01F, m_arColumnWeights[0]);
+            const float fRightWeight = std::max(0.01F, m_arColumnWeights[1]);
+            const int nLeftWidth = std::clamp(static_cast<int>(nAvailable * fLeftWeight / (fLeftWeight + fRightWeight)),
+                                              1,
+                                              std::max(1, nAvailable - 1));
+            const std::array<RECT, 2> arGroupRects{{
+                {m_tPaneArea.left, m_tPaneArea.top, m_tPaneArea.left + nLeftWidth, m_tPaneArea.bottom},
+                {m_tPaneArea.left + nLeftWidth + nGap, m_tPaneArea.top, m_tPaneArea.right, m_tPaneArea.bottom},
             }};
-            std::array<std::size_t, 2> selected_tabs{ActiveTabInGroup(0), ActiveTabInGroup(1)};
-            for (unsigned group = 0; group < 2; ++group) {
-                for (const std::size_t index : TabsInGroup(group)) {
-                    pane_rects[index] = group_rects[group];
-                    const bool should_show = index == selected_tabs[group];
-                    if (!should_show && IsWindowVisible(Pane(index)->hwnd()) != FALSE) {
-                        Pane(index)->Show(false);
+            std::array<std::size_t, 2> arSelectedTabs{ActiveTabInGroup(0), ActiveTabInGroup(1)};
+            for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+            {
+                for (const std::size_t nIndex : TabsInGroup(nGroup))
+                {
+                    m_arPaneRects[nIndex] = arGroupRects[nGroup];
+                    const bool bShouldShow = nIndex == arSelectedTabs[nGroup];
+                    if (!bShouldShow && IsWindowVisible(Pane(nIndex)->hwnd()) != FALSE)
+                    {
+                        Pane(nIndex)->Show(false);
                     }
                 }
             }
-            HDWP positions = BeginDeferWindowPos(4);
-            for (unsigned group = 0; group < 2; ++group) {
-                const std::size_t index = selected_tabs[group];
-                if (index >= panes.size()) {
+            HDWP tPositions = BeginDeferWindowPos(4);
+            for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+            {
+                const std::size_t nIndex = arSelectedTabs[nGroup];
+                if (nIndex >= m_arPanes.size())
+                {
                     continue;
                 }
-                const RECT& target = group_rects[group];
-                positions =
-                    positions
-                        ? DeferWindowPos(positions,
-                                         Pane(index)->hwnd(),
-                                         nullptr,
-                                         target.left,
-                                         target.top + tab_height - 1,
-                                         std::max(1L, target.right - target.left),
-                                         std::max(1L, target.bottom - target.top - tab_height + 1),
-                                         SWP_NOACTIVATE | SWP_NOZORDER)
-                        : nullptr;
-                if (positions && EncodingSelectable(index) && index < panes.size()) {
-                    const int selector_width = detail::ScaleForDpi(80, dpi);
-                    const int selector_height = detail::ScaleForDpi(19, dpi);
-                    const int margin = detail::ScaleForDpi(1, dpi);
-                    positions = DeferWindowPos(positions,
-                                               Tab(index).encoding_selector,
-                                               HWND_TOP,
-                                               target.right - selector_width - margin,
-                                               target.bottom - selector_height - margin,
-                                               selector_width,
-                                               selector_height,
-                                               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                const RECT &tTarget = arGroupRects[nGroup];
+                tPositions = tPositions ? DeferWindowPos(tPositions,
+                                                         Pane(nIndex)->hwnd(),
+                                                         nullptr,
+                                                         tTarget.left,
+                                                         tTarget.top + nTabHeight - 1,
+                                                         std::max(1L, tTarget.right - tTarget.left),
+                                                         std::max(1L, tTarget.bottom - tTarget.top - nTabHeight + 1),
+                                                         SWP_NOACTIVATE | SWP_NOZORDER)
+                                        : nullptr;
+                if (tPositions && EncodingSelectable(nIndex) && nIndex < m_arPanes.size())
+                {
+                    const int nSelectorWidth = detail::ScaleForDpi(80, nDpi);
+                    const int nSelectorHeight = detail::ScaleForDpi(19, nDpi);
+                    const int nMargin = detail::ScaleForDpi(1, nDpi);
+                    tPositions = DeferWindowPos(tPositions,
+                                                Tab(nIndex).encoding_selector,
+                                                HWND_TOP,
+                                                tTarget.right - nSelectorWidth - nMargin,
+                                                tTarget.bottom - nSelectorHeight - nMargin,
+                                                nSelectorWidth,
+                                                nSelectorHeight,
+                                                SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
             }
-            if (positions) {
-                EndDeferWindowPos(positions);
-            } else {
-                for (unsigned group = 0; group < 2; ++group) {
-                    const std::size_t index = selected_tabs[group];
-                    if (index >= panes.size()) {
+            if (tPositions)
+            {
+                EndDeferWindowPos(tPositions);
+            }
+            else
+            {
+                for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
+                {
+                    const std::size_t nIndex = arSelectedTabs[nGroup];
+                    if (nIndex >= m_arPanes.size())
+                    {
                         continue;
                     }
-                    const RECT& target = group_rects[group];
-                    Pane(index)->SetBounds(
-                        target.left,
-                        target.top + tab_height - 1,
-                        std::max(1L, target.right - target.left),
-                        std::max(1L, target.bottom - target.top - tab_height + 1));
-                    if (EncodingSelectable(index) && index < panes.size()) {
-                        const int selector_width = detail::ScaleForDpi(80, dpi);
-                        const int selector_height = detail::ScaleForDpi(19, dpi);
-                        const int margin = detail::ScaleForDpi(1, dpi);
-                        SetWindowPos(Tab(index).encoding_selector,
+                    const RECT &tTarget = arGroupRects[nGroup];
+                    Pane(nIndex)->SetBounds(tTarget.left,
+                                            tTarget.top + nTabHeight - 1,
+                                            std::max(1L, tTarget.right - tTarget.left),
+                                            std::max(1L, tTarget.bottom - tTarget.top - nTabHeight + 1));
+                    if (EncodingSelectable(nIndex) && nIndex < m_arPanes.size())
+                    {
+                        const int nSelectorWidth = detail::ScaleForDpi(80, nDpi);
+                        const int nSelectorHeight = detail::ScaleForDpi(19, nDpi);
+                        const int nMargin = detail::ScaleForDpi(1, nDpi);
+                        SetWindowPos(Tab(nIndex).encoding_selector,
                                      HWND_TOP,
-                                     target.right - selector_width - margin,
-                                     target.bottom - selector_height - margin,
-                                     selector_width,
-                                     selector_height,
+                                     tTarget.right - nSelectorWidth - nMargin,
+                                     tTarget.bottom - nSelectorHeight - nMargin,
+                                     nSelectorWidth,
+                                     nSelectorHeight,
                                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
                     }
                 }
             }
-            for (const std::size_t index : selected_tabs) {
-                if (index < panes.size() && IsWindowVisible(Pane(index)->hwnd()) == FALSE) {
-                    Pane(index)->Show(true);
+            for (const std::size_t nIndex : arSelectedTabs)
+            {
+                if (nIndex < m_arPanes.size() && IsWindowVisible(Pane(nIndex)->hwnd()) == FALSE)
+                {
+                    Pane(nIndex)->Show(true);
                 }
             }
-            RedrawWindow(hwnd, &pane_area, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+            RedrawWindow(m_hHwnd, &m_tPaneArea, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
         }
         BuildElements();
-        InvalidateRect(hwnd, nullptr, FALSE);
+        InvalidateRect(m_hHwnd, nullptr, FALSE);
     }
 };
 
-TerminalPage::TerminalPage() : impl_(std::make_unique<Impl>()) {
-    impl_->owner = this;
-    impl_->owned_workspace = std::make_unique<TerminalWorkspace>();
-    impl_->workspace = impl_->owned_workspace.get();
-    impl_->workspace->SetMainPage(this);
+TerminalPage::TerminalPage() : m_pImpl(std::make_unique<Impl>())
+{
+    m_pImpl->m_pOwner = this;
+    m_pImpl->m_pOwnedWorkspace = std::make_unique<TerminalWorkspace>();
+    m_pImpl->m_pWorkspace = m_pImpl->m_pOwnedWorkspace.get();
+    m_pImpl->m_pWorkspace->SetMainPage(this);
 }
 
-TerminalPage::~TerminalPage() {
-    impl_->workspace->UnregisterMainPage(*this);
-    if (impl_->hwnd && IsWindow(impl_->hwnd)) {
-        DestroyWindow(impl_->hwnd);
+TerminalPage::~TerminalPage()
+{
+    m_pImpl->m_pWorkspace->UnregisterMainPage(*this);
+    if (m_pImpl->m_hHwnd && IsWindow(m_pImpl->m_hHwnd))
+    {
+        DestroyWindow(m_pImpl->m_hHwnd);
     }
 }
 
-bool TerminalPage::SetWorkspace(TerminalWorkspace& workspace) {
-    if (impl_->workspace == &workspace)
+bool TerminalPage::SetWorkspace(TerminalWorkspace &tWorkspace)
+{
+    if (m_pImpl->m_pWorkspace == &tWorkspace)
+    {
         return true;
+    }
     // 主布局已空不代表工作区为空：最后一项可能仍在独立窗口中运行。Create以后
     // 绝不替换所有者，避免销毁fallback工作区时顺带终止这些被移出的会话。
-    if (impl_->create_called || !impl_->panes.empty())
+    if (m_pImpl->m_bCreateCalled || !m_pImpl->m_arPanes.empty())
+    {
         return false;
-    impl_->workspace->UnregisterMainPage(*this);
-    impl_->owned_workspace.reset();
-    impl_->workspace = &workspace;
-    impl_->workspace->SetMainPage(this);
+    }
+    m_pImpl->m_pWorkspace->UnregisterMainPage(*this);
+    m_pImpl->m_pOwnedWorkspace.reset();
+    m_pImpl->m_pWorkspace = &tWorkspace;
+    m_pImpl->m_pWorkspace->SetMainPage(this);
     return true;
 }
 
-TerminalWorkspace& TerminalPage::workspace() noexcept {
-    return *impl_->workspace;
+TerminalWorkspace &TerminalPage::workspace() noexcept
+{
+    return *m_pImpl->m_pWorkspace;
 }
 
-const TerminalWorkspace& TerminalPage::workspace() const noexcept {
-    return *impl_->workspace;
+const TerminalWorkspace &TerminalPage::workspace() const noexcept
+{
+    return *m_pImpl->m_pWorkspace;
 }
 
-bool TerminalPage::Create(HWND parent, HINSTANCE instance) {
-    impl_->create_called = true;
-    impl_->instance = instance;
+bool TerminalPage::Create(HWND hParent, HINSTANCE instance)
+{
+    m_pImpl->m_bCreateCalled = true;
+    m_pImpl->m_hInstance = instance;
     if (!RegisterPageClass(instance, &Impl::WindowProc) || !RegisterResizeGuideClass(instance) ||
-        !selector::RegisterClass(instance)) {
+        !selector::RegisterClass(instance))
+    {
         return false;
     }
-    impl_->hwnd = CreateWindowExW(0,
-                                  kTerminalPageClass,
-                                  L"",
-                                  WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                                  0,
-                                  0,
-                                  0,
-                                  0,
-                                  parent,
-                                  nullptr,
-                                  instance,
-                                  impl_.get());
-    if (!impl_->hwnd || !impl_->surface.Initialize(impl_->hwnd)) {
+    m_pImpl->m_hHwnd = CreateWindowExW(0,
+                                       chKTerminalPageClass,
+                                       L"",
+                                       WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                       0,
+                                       0,
+                                       0,
+                                       0,
+                                       hParent,
+                                       nullptr,
+                                       instance,
+                                       m_pImpl.get());
+    if (!m_pImpl->m_hHwnd || !m_pImpl->m_tSurface.Initialize(m_pImpl->m_hHwnd))
+    {
         return false;
     }
-    impl_->RecreateSelectorFont();
-    impl_->resize_guide =
-        CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                        kResizeGuideClass,
-                        L"",
-                        WS_POPUP,
-                        0,
-                        0,
-                        0,
-                        0,
-                        impl_->hwnd,
-                        nullptr,
-                        instance,
-                        nullptr);
-    if (impl_->resize_guide) {
-        SetLayeredWindowAttributes(
-            impl_->resize_guide, kResizeGuideTransparentColor, 0, LWA_COLORKEY);
+    m_pImpl->RecreateSelectorFont();
+    m_pImpl->m_hResizeGuide = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                              chKResizeGuideClass,
+                                              L"",
+                                              WS_POPUP,
+                                              0,
+                                              0,
+                                              0,
+                                              0,
+                                              m_pImpl->m_hHwnd,
+                                              nullptr,
+                                              instance,
+                                              nullptr);
+    if (m_pImpl->m_hResizeGuide)
+    {
+        SetLayeredWindowAttributes(m_pImpl->m_hResizeGuide, tKResizeGuideTransparentColor, 0, LWA_COLORKEY);
     }
-    impl_->tab_tooltip = CreateWindowExW(WS_EX_TOPMOST,
-                                         TOOLTIPS_CLASSW,
-                                         nullptr,
-                                         WS_POPUP | TTS_ALWAYSTIP,
-                                         CW_USEDEFAULT,
-                                         CW_USEDEFAULT,
-                                         CW_USEDEFAULT,
-                                         CW_USEDEFAULT,
-                                         impl_->hwnd,
-                                         nullptr,
-                                         instance,
-                                         nullptr);
-    if (impl_->tab_tooltip) {
-        TOOLINFOW tool{sizeof(tool)};
-        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS | TTF_TRANSPARENT;
-        tool.hwnd = impl_->hwnd;
-        tool.uId = reinterpret_cast<UINT_PTR>(impl_->hwnd);
-        tool.lpszText = LPSTR_TEXTCALLBACKW;
-        SendMessageW(impl_->tab_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
-        SendMessageW(impl_->tab_tooltip,
+    m_pImpl->m_hTabTooltip = CreateWindowExW(WS_EX_TOPMOST,
+                                             TOOLTIPS_CLASSW,
+                                             nullptr,
+                                             WS_POPUP | TTS_ALWAYSTIP,
+                                             CW_USEDEFAULT,
+                                             CW_USEDEFAULT,
+                                             CW_USEDEFAULT,
+                                             CW_USEDEFAULT,
+                                             m_pImpl->m_hHwnd,
+                                             nullptr,
+                                             instance,
+                                             nullptr);
+    if (m_pImpl->m_hTabTooltip)
+    {
+        TOOLINFOW tTool{sizeof(tTool)};
+        tTool.uFlags = TTF_IDISHWND | TTF_SUBCLASS | TTF_TRANSPARENT;
+        tTool.hwnd = m_pImpl->m_hHwnd;
+        tTool.uId = reinterpret_cast<UINT_PTR>(m_pImpl->m_hHwnd);
+        tTool.lpszText = LPSTR_TEXTCALLBACKW;
+        SendMessageW(m_pImpl->m_hTabTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tTool));
+        SendMessageW(m_pImpl->m_hTabTooltip,
                      TTM_SETMAXTIPWIDTH,
                      0,
-                     detail::ScaleForDpi(480, detail::WindowDpi(impl_->hwnd)));
+                     detail::ScaleForDpi(480, detail::WindowDpi(m_pImpl->m_hHwnd)));
     }
-    impl_->BuildPanes();
-    return !impl_->panes.empty();
+    m_pImpl->BuildPanes();
+    return !m_pImpl->m_arPanes.empty();
 }
 
-void TerminalPage::SetBounds(int x, int y, int width, int height) {
-    detail::SetChildBounds(impl_->hwnd, x, y, width, height);
+void TerminalPage::SetBounds(int nX, int nY, int nWidth, int nHeight)
+{
+    detail::SetChildBounds(m_pImpl->m_hHwnd, nX, nY, nWidth, nHeight);
 }
 
-void TerminalPage::Show(bool visible) {
-    const bool already_visible = (GetWindowLongPtrW(impl_->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
-    if (already_visible == visible)
+void TerminalPage::Show(bool bVisible)
+{
+    const bool bAlreadyVisible = (GetWindowLongPtrW(m_pImpl->m_hHwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (bAlreadyVisible == bVisible)
+    {
         return;
-    if (!visible) {
-        impl_->CancelDrag();
-        impl_->surface.CancelPointer();
+    }
+    if (!bVisible)
+    {
+        m_pImpl->CancelDrag();
+        m_pImpl->m_tSurface.CancelPointer();
         // 只为切走时的活动1–2个画布提供短租约；隐藏标签不累积位图，4K等超额
         // 画布直接释放。总预算独立于标签数量，计时到期自动归还，不保留空闲线程。
-        std::size_t remaining_buffer_bytes = 16U * 1024U * 1024U;
-        for (std::size_t index = 0; index < impl_->panes.size(); ++index) {
-            remaining_buffer_bytes -= impl_->Pane(index)->HideForPageSwitch(remaining_buffer_bytes);
+        std::size_t nRemainingBufferBytes = 16U * 1024U * 1024U;
+        for (std::size_t nIndex = 0; nIndex < m_pImpl->m_arPanes.size(); ++nIndex)
+        {
+            nRemainingBufferBytes -= m_pImpl->Pane(nIndex)->HideForPageSwitch(nRemainingBufferBytes);
         }
-        ShowWindow(impl_->hwnd, SW_HIDE);
+        ShowWindow(m_pImpl->m_hHwnd, SW_HIDE);
         return;
     }
-    RECT rect{};
-    GetClientRect(impl_->hwnd, &rect);
-    impl_->Layout(rect.right, rect.bottom);
-    ShowWindow(impl_->hwnd, SW_SHOW);
-    RedrawWindow(impl_->hwnd,
-                 nullptr,
-                 nullptr,
-                 RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
+    RECT tRect{};
+    GetClientRect(m_pImpl->m_hHwnd, &tRect);
+    m_pImpl->Layout(tRect.right, tRect.bottom);
+    ShowWindow(m_pImpl->m_hHwnd, SW_SHOW);
+    RedrawWindow(m_pImpl->m_hHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
 }
 
-void TerminalPage::ApplyTheme() {
-    detail::ApplyThemeToWindowTree(impl_->hwnd);
-    for (std::size_t index = 0; index < impl_->panes.size(); ++index) {
-        impl_->Pane(index)->ApplyTheme();
-        const HWND selector = impl_->Tab(index).encoding_selector;
-        detail::ApplySelfDrawnTheme(selector);
-        InvalidateRect(selector, nullptr, TRUE);
+void TerminalPage::ApplyTheme()
+{
+    detail::ApplyThemeToWindowTree(m_pImpl->m_hHwnd);
+    for (std::size_t nIndex = 0; nIndex < m_pImpl->m_arPanes.size(); ++nIndex)
+    {
+        m_pImpl->Pane(nIndex)->ApplyTheme();
+        const HWND hSelector = m_pImpl->Tab(nIndex).encoding_selector;
+        detail::ApplySelfDrawnTheme(hSelector);
+        InvalidateRect(hSelector, nullptr, TRUE);
     }
-    impl_->BuildElements();
-    RedrawWindow(impl_->hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    m_pImpl->BuildElements();
+    RedrawWindow(m_pImpl->m_hHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
-void TerminalPage::AddServer(std::string server_id,
-                             std::wstring display_name,
-                             std::wstring tab_name,
-                             const bool fixed_first) {
-    if (server_id.empty()) {
+void TerminalPage::AddServer(std::string sServerId,
+                             std::wstring sDisplayName,
+                             std::wstring sTabName,
+                             const bool bFixedFirst)
+{
+    if (sServerId.empty())
+    {
         return;
     }
-    impl_->server_ids.push_back(std::move(server_id));
-    impl_->server_tab_names.push_back(tab_name.empty() ? std::move(display_name)
-                                                       : std::move(tab_name));
-    impl_->server_fixed_first.push_back(fixed_first);
-    if (!impl_->selected_server) {
-        impl_->selected_server = 0;
+    m_pImpl->m_arServerIds.push_back(std::move(sServerId));
+    m_pImpl->m_arServerTabNames.push_back(sTabName.empty() ? std::move(sDisplayName) : std::move(sTabName));
+    m_pImpl->m_arServerFixedFirst.push_back(bFixedFirst);
+    if (!m_pImpl->m_nSelectedServer)
+    {
+        m_pImpl->m_nSelectedServer = 0;
     }
-    impl_->BuildElements();
-    InvalidateRect(impl_->hwnd, nullptr, FALSE);
+    m_pImpl->BuildElements();
+    InvalidateRect(m_pImpl->m_hHwnd, nullptr, FALSE);
 }
 
-void TerminalPage::ClearServers() {
-    impl_->server_ids.clear();
-    impl_->server_tab_names.clear();
-    impl_->server_fixed_first.clear();
-    impl_->selected_server.reset();
-    impl_->BuildElements();
-    InvalidateRect(impl_->hwnd, nullptr, FALSE);
+void TerminalPage::ClearServers()
+{
+    m_pImpl->m_arServerIds.clear();
+    m_pImpl->m_arServerTabNames.clear();
+    m_pImpl->m_arServerFixedFirst.clear();
+    m_pImpl->m_nSelectedServer.reset();
+    m_pImpl->BuildElements();
+    InvalidateRect(m_pImpl->m_hHwnd, nullptr, FALSE);
 }
 
-bool TerminalPage::ActivateServer(const std::string_view server_id) {
-    const auto found = std::find(impl_->server_ids.begin(), impl_->server_ids.end(), server_id);
-    if (found == impl_->server_ids.end()) {
+bool TerminalPage::ActivateServer(const std::string_view sServerId)
+{
+    const auto tFound = std::find(m_pImpl->m_arServerIds.begin(), m_pImpl->m_arServerIds.end(), sServerId);
+    if (tFound == m_pImpl->m_arServerIds.end())
+    {
         return false;
     }
-    impl_->selected_server =
-        static_cast<std::size_t>(std::distance(impl_->server_ids.begin(), found));
-    return impl_->ActivateSelectedServer();
+    m_pImpl->m_nSelectedServer = static_cast<std::size_t>(std::distance(m_pImpl->m_arServerIds.begin(), tFound));
+    return m_pImpl->ActivateSelectedServer();
 }
 
-void TerminalPage::SetPaneViewState(TerminalControl& pane, ViewState state) {
-    const auto index = impl_->IndexForPane(&pane);
-    if (index >= impl_->panes.size())
+void TerminalPage::SetPaneViewState(TerminalControl &tPane, ViewState tState)
+{
+    const auto tIndex = m_pImpl->IndexForPane(&tPane);
+    if (tIndex >= m_pImpl->m_arPanes.size())
+    {
         return;
-    impl_->Tab(index).view_state = std::move(state);
-    impl_->BuildElements();
-    impl_->InvalidateTabStrip();
+    }
+    m_pImpl->Tab(tIndex).view_state = std::move(tState);
+    m_pImpl->BuildElements();
+    m_pImpl->InvalidateTabStrip();
 }
 
-void TerminalPage::SetServerActivatedCallback(ServerActivatedCallback callback) {
-    impl_->server_activated = std::move(callback);
+void TerminalPage::SetServerActivatedCallback(ServerActivatedCallback tCallback)
+{
+    m_pImpl->m_tServerActivated = std::move(tCallback);
 }
 
-void TerminalPage::SetPaneClosingCallback(PaneClosingCallback callback) {
-    impl_->workspace->SetClosingCallback(
-        callback ? TerminalWorkspace::TabCallback(
-                       [callback = std::move(callback)](TerminalTabId id, TerminalControl&) {
-                           callback(id);
-                       })
-                 : TerminalWorkspace::TabCallback{});
+void TerminalPage::SetPaneClosingCallback(PaneClosingCallback tCallback)
+{
+    m_pImpl->m_pWorkspace->SetClosingCallback(
+        tCallback ? TerminalWorkspace::TabCallback(
+                        [tCallback = std::move(tCallback)](TerminalTabId tId, TerminalControl &)
+                        {
+                            tCallback(tId);
+                        })
+                  : TerminalWorkspace::TabCallback{});
 }
 
-void TerminalPage::SetPaneCreatedCallback(PaneCreatedCallback callback) {
-    impl_->workspace->SetCreatedCallback(std::move(callback));
+void TerminalPage::SetPaneCreatedCallback(PaneCreatedCallback tCallback)
+{
+    m_pImpl->m_pWorkspace->SetCreatedCallback(std::move(tCallback));
 }
 
-void TerminalPage::AddHorizontalPane() {
-    impl_->AddHorizontal();
+void TerminalPage::AddHorizontalPane()
+{
+    m_pImpl->AddHorizontal();
 }
 
-void TerminalPage::CloseActivePane() {
-    impl_->CloseActive();
+void TerminalPage::CloseActivePane()
+{
+    m_pImpl->CloseActive();
 }
 
-void TerminalPage::FocusPane(std::size_t index) {
-    impl_->Focus(index);
+void TerminalPage::FocusPane(std::size_t nIndex)
+{
+    m_pImpl->Focus(nIndex);
 }
 
-bool TerminalPage::HandleMouseWheel(WPARAM keys_and_delta, LPARAM screen_point) {
-    return impl_->RouteMouseWheel(keys_and_delta, screen_point);
+bool TerminalPage::HandleMouseWheel(WPARAM nKeysAndDelta, LPARAM nScreenPoint)
+{
+    return m_pImpl->RouteMouseWheel(nKeysAndDelta, nScreenPoint);
 }
 
-std::size_t TerminalPage::active_pane_index() const noexcept {
-    return impl_->ActivePane();
+std::size_t TerminalPage::active_pane_index() const noexcept
+{
+    return m_pImpl->ActivePane();
 }
 
-std::size_t TerminalPage::pane_count() const noexcept {
-    return impl_->panes.size();
+std::size_t TerminalPage::pane_count() const noexcept
+{
+    return m_pImpl->m_arPanes.size();
 }
 
-TerminalControl* TerminalPage::pane_at(std::size_t index) noexcept {
-    return index < impl_->panes.size() ? impl_->Pane(index) : nullptr;
+TerminalControl *TerminalPage::pane_at(std::size_t nIndex) noexcept
+{
+    return nIndex < m_pImpl->m_arPanes.size() ? m_pImpl->Pane(nIndex) : nullptr;
 }
 
-const TerminalControl* TerminalPage::pane_at(std::size_t index) const noexcept {
-    return index < impl_->panes.size() ? impl_->Pane(index) : nullptr;
+const TerminalControl *TerminalPage::pane_at(std::size_t nIndex) const noexcept
+{
+    return nIndex < m_pImpl->m_arPanes.size() ? m_pImpl->Pane(nIndex) : nullptr;
 }
 
-TerminalTabId TerminalPage::tab_id_at(std::size_t index) const noexcept {
-    return index < impl_->panes.size() ? impl_->panes[index].id : 0;
+TerminalTabId TerminalPage::tab_id_at(std::size_t nIndex) const noexcept
+{
+    return nIndex < m_pImpl->m_arPanes.size() ? m_pImpl->m_arPanes[nIndex].m_tId : 0;
 }
 
-TerminalControl* TerminalPage::pane_by_id(TerminalTabId id) noexcept {
-    const auto index = impl_->IndexForId(id);
-    return index ? impl_->Pane(*index) : nullptr;
+TerminalControl *TerminalPage::pane_by_id(TerminalTabId tId) noexcept
+{
+    const auto tIndex = m_pImpl->IndexForId(tId);
+    return tIndex ? m_pImpl->Pane(*tIndex) : nullptr;
 }
 
-const TerminalControl* TerminalPage::pane_by_id(TerminalTabId id) const noexcept {
-    const auto index = impl_->IndexForId(id);
-    return index ? impl_->Pane(*index) : nullptr;
+const TerminalControl *TerminalPage::pane_by_id(TerminalTabId tId) const noexcept
+{
+    const auto tIndex = m_pImpl->IndexForId(tId);
+    return tIndex ? m_pImpl->Pane(*tIndex) : nullptr;
 }
 
-bool TerminalPage::PrepareTabMove(TerminalTabId id) {
-    if (!impl_->IndexForId(id))
+bool TerminalPage::PrepareTabMove(TerminalTabId tId)
+{
+    if (!m_pImpl->IndexForId(tId))
+    {
         return false;
-    try {
-        impl_->CancelDrag();
-        impl_->surface.CancelPointer();
+    }
+    try
+    {
+        m_pImpl->CancelDrag();
+        m_pImpl->m_tSurface.CancelPointer();
         ClearExternalDropHint();
         return true;
-    } catch (...) {
+    }
+    catch (...)
+    {
         return false;
     }
 }
 
-bool TerminalPage::PrepareTabInsert() {
-    if (impl_->next_native_control_id > std::numeric_limits<int>::max() - 2 ||
-        impl_->next_tab_action_id > std::numeric_limits<int>::max() - 2)
+bool TerminalPage::PrepareTabInsert()
+{
+    if (m_pImpl->m_nNextNativeControlId > std::numeric_limits<int>::max() - 2 ||
+        m_pImpl->m_nNextTabActionId > std::numeric_limits<int>::max() - 2)
+    {
         return false;
-    try {
-        const auto count = impl_->panes.size() + 1;
-        impl_->panes.reserve(count);
-        impl_->pane_rects.reserve(count);
-        impl_->pane_tab_element_ids.reserve(count);
-        impl_->tab_hit_actions.reserve(count * 2 + 4);
-        impl_->column_weights.reserve(2);
+    }
+    try
+    {
+        const auto tCount = m_pImpl->m_arPanes.size() + 1;
+        m_pImpl->m_arPanes.reserve(tCount);
+        m_pImpl->m_arPaneRects.reserve(tCount);
+        m_pImpl->m_arPaneTabElementIds.reserve(tCount);
+        m_pImpl->m_arTabHitActions.reserve(tCount * 2 + 4);
+        m_pImpl->m_arColumnWeights.reserve(2);
         return true;
-    } catch (...) {
+    }
+    catch (...)
+    {
         return false;
     }
 }
 
-std::optional<TerminalTabPlacement> TerminalPage::ExtractTabSlot(TerminalTabId id) noexcept {
-    return impl_->ExtractSlot(id);
+std::optional<TerminalTabPlacement> TerminalPage::ExtractTabSlot(TerminalTabId tId) noexcept
+{
+    return m_pImpl->ExtractSlot(tId);
 }
 
-bool TerminalPage::InsertTabSlot(TerminalTabId id, const TerminalTabPlacement& placement) noexcept {
-    auto* tab = impl_->workspace->FindTab(id);
-    if (!tab || !tab->control || !IsWindow(tab->control->hwnd()) ||
-        !IsWindow(tab->encoding_selector) || impl_->IndexForId(id) ||
-        impl_->panes.size() == impl_->panes.capacity())
+bool TerminalPage::InsertTabSlot(TerminalTabId tId, const TerminalTabPlacement &tPlacement) noexcept
+{
+    auto *pTab = m_pImpl->m_pWorkspace->FindTab(tId);
+    if (!pTab || !pTab->control || !IsWindow(pTab->control->hwnd()) || !IsWindow(pTab->encoding_selector) ||
+        m_pImpl->IndexForId(tId) || m_pImpl->m_arPanes.size() == m_pImpl->m_arPanes.capacity())
+    {
         return false;
-    const bool restoring = impl_->extraction_snapshot && impl_->extraction_snapshot->slot.id == id;
-    std::size_t index = std::min(placement.index, impl_->panes.size());
-    if (!restoring && placement.before_tab_id) {
-        const auto before = impl_->IndexForId(placement.before_tab_id);
-        if (!before)
+    }
+    const bool bRestoring = m_pImpl->m_tExtractionSnapshot && m_pImpl->m_tExtractionSnapshot->m_tSlot.m_tId == tId;
+    std::size_t nIndex = std::min(tPlacement.index, m_pImpl->m_arPanes.size());
+    if (!bRestoring && tPlacement.before_tab_id)
+    {
+        const auto tBefore = m_pImpl->IndexForId(tPlacement.before_tab_id);
+        if (!tBefore)
+        {
             return false;
-        index = *before;
-    }
-    const int native_id =
-        restoring ? impl_->extraction_snapshot->native_id : impl_->next_native_control_id;
-    const int selector_id = restoring ? impl_->extraction_snapshot->selector_id : native_id + 1;
-    if (!restoring && (native_id > std::numeric_limits<int>::max() - 2 ||
-                       impl_->next_tab_action_id > std::numeric_limits<int>::max() - 2))
-        return false;
-    SetLastError(ERROR_SUCCESS);
-    if (!SetWindowLongPtrW(tab->control->hwnd(), GWLP_ID, native_id) &&
-        GetLastError() != ERROR_SUCCESS)
-        return false;
-    SetLastError(ERROR_SUCCESS);
-    if (!SetWindowLongPtrW(tab->encoding_selector, GWLP_ID, selector_id) &&
-        GetLastError() != ERROR_SUCCESS)
-        return false;
-    Impl::PageTab slot{id,
-                       std::min(placement.group, 1U),
-                       {impl_->next_tab_action_id, impl_->next_tab_action_id + 1}};
-    if (restoring)
-        slot = impl_->extraction_snapshot->slot;
-    // PrepareTabInsert/原vector的保留容量保证此处纯提交不分配；布局重画放到事务结束后。
-    impl_->panes.insert(impl_->panes.begin() + static_cast<std::ptrdiff_t>(index), slot);
-    if (restoring) {
-        const auto snapshot = *impl_->extraction_snapshot;
-        impl_->active_pane = snapshot.active;
-        impl_->group_active = snapshot.group_active;
-        impl_->split_active = snapshot.split;
-        impl_->columns = snapshot.columns;
-        impl_->column_weights.assign(snapshot.weights.begin(),
-                                     snapshot.weights.begin() + snapshot.weight_count);
-        impl_->tab_scroll_first = snapshot.scroll_first;
-        impl_->reveal_tab = snapshot.reveal;
-        impl_->extraction_snapshot.reset();
-    } else {
-        for (auto& selected : impl_->group_active)
-            if (selected >= index)
-                ++selected;
-        if (impl_->active_pane >= index)
-            ++impl_->active_pane;
-        if (placement.was_active || impl_->panes.size() == 1) {
-            impl_->active_pane = index;
-            impl_->group_active[slot.group] = index;
         }
-        impl_->next_native_control_id += 2;
-        impl_->next_tab_action_id += 2;
-        impl_->RequestReveal(index);
+        nIndex = *tBefore;
     }
+    const int nNativeId = bRestoring ? m_pImpl->m_tExtractionSnapshot->m_nNativeId : m_pImpl->m_nNextNativeControlId;
+    const int nSelectorId = bRestoring ? m_pImpl->m_tExtractionSnapshot->m_nSelectorId : nNativeId + 1;
+    if (!bRestoring && (nNativeId > std::numeric_limits<int>::max() - 2 ||
+                        m_pImpl->m_nNextTabActionId > std::numeric_limits<int>::max() - 2))
+    {
+        return false;
+    }
+    SetLastError(ERROR_SUCCESS);
+    if (!SetWindowLongPtrW(pTab->control->hwnd(), GWLP_ID, nNativeId) && GetLastError() != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    SetLastError(ERROR_SUCCESS);
+    if (!SetWindowLongPtrW(pTab->encoding_selector, GWLP_ID, nSelectorId) && GetLastError() != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    Impl::PageTab tSlot{
+        tId, std::min(tPlacement.group, 1U), {m_pImpl->m_nNextTabActionId, m_pImpl->m_nNextTabActionId + 1}};
+    if (bRestoring)
+    {
+        tSlot = m_pImpl->m_tExtractionSnapshot->m_tSlot;
+    }
+    // PrepareTabInsert/原vector的保留容量保证此处纯提交不分配；布局重画放到事务结束后。
+    m_pImpl->m_arPanes.insert(m_pImpl->m_arPanes.begin() + static_cast<std::ptrdiff_t>(nIndex), tSlot);
+    if (bRestoring)
+    {
+        const auto tSnapshot = *m_pImpl->m_tExtractionSnapshot;
+        m_pImpl->m_nActivePane = tSnapshot.m_nActive;
+        m_pImpl->m_arGroupActive = tSnapshot.m_arGroupActive;
+        m_pImpl->m_bSplitActive = tSnapshot.m_bSplit;
+        m_pImpl->m_nColumns = tSnapshot.m_nColumns;
+        m_pImpl->m_arColumnWeights.assign(tSnapshot.m_arWeights.begin(),
+                                          tSnapshot.m_arWeights.begin() + tSnapshot.m_nWeightCount);
+        m_pImpl->m_arTabScrollFirst = tSnapshot.m_arScrollFirst;
+        m_pImpl->m_arRevealTab = tSnapshot.m_arReveal;
+        m_pImpl->m_tExtractionSnapshot.reset();
+    }
+    else
+    {
+        for (auto &tSelected : m_pImpl->m_arGroupActive)
+        {
+            if (tSelected >= nIndex)
+            {
+                ++tSelected;
+            }
+        }
+        if (m_pImpl->m_nActivePane >= nIndex)
+        {
+            ++m_pImpl->m_nActivePane;
+        }
+        if (tPlacement.was_active || m_pImpl->m_arPanes.size() == 1)
+        {
+            m_pImpl->m_nActivePane = nIndex;
+            m_pImpl->m_arGroupActive[tSlot.m_nGroup] = nIndex;
+        }
+        m_pImpl->m_nNextNativeControlId += 2;
+        m_pImpl->m_nNextTabActionId += 2;
+        m_pImpl->RequestReveal(nIndex);
+    }
+    SendMessageW(pTab->encoding_selector, WM_SETFONT, reinterpret_cast<WPARAM>(m_pImpl->m_hSelectorFont), FALSE);
     SendMessageW(
-        tab->encoding_selector, WM_SETFONT, reinterpret_cast<WPARAM>(impl_->selector_font), FALSE);
-    SendMessageW(tab->encoding_selector,
-                 CB_SETITEMHEIGHT,
-                 0,
-                 detail::ScaleForDpi(19, detail::WindowDpi(impl_->hwnd)));
+        pTab->encoding_selector, CB_SETITEMHEIGHT, 0, detail::ScaleForDpi(19, detail::WindowDpi(m_pImpl->m_hHwnd)));
     return true;
 }
 
-std::optional<TerminalTabPlacement> TerminalPage::PlacementForTab(TerminalTabId id) const noexcept {
-    const auto index = impl_->IndexForId(id);
-    if (!index)
+std::optional<TerminalTabPlacement> TerminalPage::PlacementForTab(TerminalTabId tId) const noexcept
+{
+    const auto tIndex = m_pImpl->IndexForId(tId);
+    if (!tIndex)
+    {
         return std::nullopt;
-    return TerminalTabPlacement{*index, impl_->GroupOf(*index), impl_->active_pane == *index, id};
+    }
+    return TerminalTabPlacement{*tIndex, m_pImpl->GroupOf(*tIndex), m_pImpl->m_nActivePane == *tIndex, tId};
 }
 
-std::optional<MainTabDropTarget> TerminalPage::DropTargetAtScreen(POINT screen) const {
-    if (!impl_->hwnd || !IsWindowVisible(impl_->hwnd) ||
-        IsIconic(GetAncestor(impl_->hwnd, GA_ROOT)))
+std::optional<MainTabDropTarget> TerminalPage::DropTargetAtScreen(POINT tScreen) const
+{
+    if (!m_pImpl->m_hHwnd || !IsWindowVisible(m_pImpl->m_hHwnd) || IsIconic(GetAncestor(m_pImpl->m_hHwnd, GA_ROOT)))
+    {
         return std::nullopt;
-    ScreenToClient(impl_->hwnd, &screen);
-    const LONG strip_height = detail::ScaleForDpi(34, detail::WindowDpi(impl_->hwnd));
-    if (impl_->panes.empty()) {
-        RECT client{};
-        GetClientRect(impl_->hwnd, &client);
-        return screen.x >= 0 && screen.x < client.right && screen.y >= 0 &&
-                       screen.y < std::min(client.bottom, strip_height)
+    }
+    ScreenToClient(m_pImpl->m_hHwnd, &tScreen);
+    const LONG nStripHeight = detail::ScaleForDpi(34, detail::WindowDpi(m_pImpl->m_hHwnd));
+    if (m_pImpl->m_arPanes.empty())
+    {
+        RECT tClient{};
+        GetClientRect(m_pImpl->m_hHwnd, &tClient);
+        return tScreen.x >= 0 && tScreen.x < tClient.right && tScreen.y >= 0 &&
+                       tScreen.y < std::min(tClient.bottom, nStripHeight)
                    ? std::optional<MainTabDropTarget>(MainTabDropTarget{})
                    : std::nullopt;
     }
-    for (unsigned group = 0; group < (impl_->split_active ? 2U : 1U); ++group) {
-        const RECT& region = impl_->tab_visible_regions[group];
-        if (!PtInRect(&region, screen))
+    for (unsigned nGroup = 0; nGroup < (m_pImpl->m_bSplitActive ? 2U : 1U); ++nGroup)
+    {
+        const RECT &tRegion = m_pImpl->m_arTabVisibleRegions[nGroup];
+        if (!PtInRect(&tRegion, tScreen))
+        {
             continue;
-        MainTabDropTarget target{group, 0};
-        for (const auto& element : impl_->surface.elements()) {
-            const auto* action = impl_->ActionForId(element.id);
-            if (!action || action->kind != TabHitKind::activate || action->group != group)
+        }
+        MainTabDropTarget tTarget{nGroup, 0};
+        for (const auto &tElement : m_pImpl->m_tSurface.elements())
+        {
+            const auto *pAction = m_pImpl->ActionForId(tElement.id);
+            if (!pAction || pAction->m_tKind != TabHitKind::activate || pAction->m_nGroup != nGroup)
+            {
                 continue;
-            if (screen.x < (element.bounds.left + element.bounds.right) / 2.0F) {
-                target.before_tab_id = impl_->panes[action->pane_index].id;
+            }
+            if (tScreen.x < (tElement.bounds.left + tElement.bounds.right) / 2.0F)
+            {
+                tTarget.before_tab_id = m_pImpl->m_arPanes[pAction->m_nPaneIndex].m_tId;
                 break;
             }
         }
-        return target;
+        return tTarget;
     }
     return std::nullopt;
 }
 
-bool TerminalPage::HitMainTabStrip(POINT screen, TerminalTabPlacement& placement) const {
-    const auto target = DropTargetAtScreen(screen);
-    if (!target)
+bool TerminalPage::HitMainTabStrip(POINT tScreen, TerminalTabPlacement &tPlacement) const
+{
+    const auto tTarget = DropTargetAtScreen(tScreen);
+    if (!tTarget)
+    {
         return false;
-    placement = {impl_->panes.size(), target->group, true, target->before_tab_id};
-    if (target->before_tab_id) {
-        placement.index = *impl_->IndexForId(target->before_tab_id);
-    } else {
-        for (std::size_t index = 0; index < impl_->panes.size(); ++index)
-            if (impl_->GroupOf(index) == target->group)
-                placement.index = index + 1;
+    }
+    tPlacement = {m_pImpl->m_arPanes.size(), tTarget->group, true, tTarget->before_tab_id};
+    if (tTarget->before_tab_id)
+    {
+        tPlacement.index = *m_pImpl->IndexForId(tTarget->before_tab_id);
+    }
+    else
+    {
+        for (std::size_t nIndex = 0; nIndex < m_pImpl->m_arPanes.size(); ++nIndex)
+        {
+            if (m_pImpl->GroupOf(nIndex) == tTarget->group)
+            {
+                tPlacement.index = nIndex + 1;
+            }
+        }
     }
     return true;
 }
 
-void TerminalPage::SetExternalDropHint(const MainTabDropTarget& target) {
-    if (impl_->external_drop_hint && impl_->external_drop_hint->group == target.group &&
-        impl_->external_drop_hint->before_tab_id == target.before_tab_id)
+void TerminalPage::SetExternalDropHint(const MainTabDropTarget &tTarget)
+{
+    if (m_pImpl->m_tExternalDropHint && m_pImpl->m_tExternalDropHint->group == tTarget.group &&
+        m_pImpl->m_tExternalDropHint->before_tab_id == tTarget.before_tab_id)
+    {
         return;
-    impl_->external_drop_hint = target;
-    impl_->BuildElements();
-    impl_->InvalidateTabStrip();
+    }
+    m_pImpl->m_tExternalDropHint = tTarget;
+    m_pImpl->BuildElements();
+    m_pImpl->InvalidateTabStrip();
 }
 
-void TerminalPage::ClearExternalDropHint() {
-    if (!impl_->external_drop_hint)
+void TerminalPage::ClearExternalDropHint()
+{
+    if (!m_pImpl->m_tExternalDropHint)
+    {
         return;
-    impl_->external_drop_hint.reset();
-    impl_->BuildElements();
-    impl_->InvalidateTabStrip();
+    }
+    m_pImpl->m_tExternalDropHint.reset();
+    m_pImpl->BuildElements();
+    m_pImpl->InvalidateTabStrip();
 }
 
-void TerminalPage::RefreshTabs() {
-    impl_->extraction_snapshot.reset();
-    RECT bounds{};
-    if (impl_->hwnd && GetClientRect(impl_->hwnd, &bounds))
-        impl_->Layout(bounds.right, bounds.bottom);
+void TerminalPage::RefreshTabs()
+{
+    m_pImpl->m_tExtractionSnapshot.reset();
+    RECT tBounds{};
+    if (m_pImpl->m_hHwnd && GetClientRect(m_pImpl->m_hHwnd, &tBounds))
+    {
+        m_pImpl->Layout(tBounds.right, tBounds.bottom);
+    }
 }
 
-void TerminalPage::RevealTab(TerminalTabId id) {
-    const auto index = impl_->IndexForId(id);
-    if (index)
-        impl_->Focus(*index);
+void TerminalPage::RevealTab(TerminalTabId tId)
+{
+    const auto tIndex = m_pImpl->IndexForId(tId);
+    if (tIndex)
+    {
+        m_pImpl->Focus(*tIndex);
+    }
 }
 
-HWND TerminalPage::hwnd() const noexcept {
-    return impl_->hwnd;
+HWND TerminalPage::hwnd() const noexcept
+{
+    return m_pImpl->m_hHwnd;
 }
 
 } // namespace SLink::ui

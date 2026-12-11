@@ -7,27 +7,32 @@
 #include <string>
 #include <vector>
 
-namespace SLink::transfer {
+namespace SLink::transfer
+{
 
 using TransferPaneId = std::uint64_t;
 
-enum class TransferPaneKind {
+enum class TransferPaneKind
+{
     Local,
     Remote,
 };
 
-struct TransferPane {
+struct TransferPane
+{
     TransferPaneId id{};
     TransferPaneKind kind{TransferPaneKind::Local};
     std::string server_id;
     FileUri location;
 
-    [[nodiscard]] bool closable() const noexcept {
+    [[nodiscard]] bool closable() const noexcept
+    {
         return kind == TransferPaneKind::Remote;
     }
 };
 
-struct PaneColumns {
+struct PaneColumns
+{
     bool name{true};
     bool status{true};
     bool size{true};
@@ -35,14 +40,16 @@ struct PaneColumns {
     bool permissions{true};
 };
 
-struct PanePlacement {
+struct PanePlacement
+{
     TransferPaneId id{};
     float x{};
     float width{};
     PaneColumns columns;
 };
 
-class TransferPaneModel {
+class TransferPaneModel
+{
 public:
     explicit TransferPaneModel(FileUri initial_local_location = FileUri::local("/"));
 
@@ -50,10 +57,11 @@ public:
     [[nodiscard]] TransferPaneId open_remote(std::string server_id, std::string initial_path = "/");
     [[nodiscard]] bool close(TransferPaneId id);
     [[nodiscard]] bool set_location(TransferPaneId id, FileUri location);
-    [[nodiscard]] const std::vector<TransferPane>& panes() const noexcept {
-        return panes_;
+    [[nodiscard]] const std::vector<TransferPane> &panes() const noexcept
+    {
+        return m_arPanes;
     }
-    [[nodiscard]] const TransferPane* find(TransferPaneId id) const noexcept;
+    [[nodiscard]] const TransferPane *find(TransferPaneId id) const noexcept;
 
     // 每个打开会话都在同一水平行获得一个等宽窗格，不保存“几屏模式”或屏数开关；
     // 窗格数量完全由当前打开的标签决定。
@@ -61,8 +69,8 @@ public:
     [[nodiscard]] static PaneColumns columns_for_width(float pane_width) noexcept;
 
 private:
-    TransferPaneId next_id_{1};
-    std::vector<TransferPane> panes_;
+    TransferPaneId m_tNextId{1};
+    std::vector<TransferPane> m_arPanes;
 };
 
 } // namespace SLink::transfer

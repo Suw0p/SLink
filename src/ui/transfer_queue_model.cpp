@@ -2,83 +2,94 @@
 
 #include <utility>
 
-namespace SLink::ui::detail {
+namespace SLink::ui::detail
+{
 
-std::string TransferQueueItemKey(transfer::TransferId job_id, transfer::TransferItemId item_id) {
-    return std::to_string(job_id) + ":" + std::to_string(item_id);
+std::string TransferQueueItemKey(transfer::TransferId tJobId, transfer::TransferItemId tItemId)
+{
+    return std::to_string(tJobId) + ":" + std::to_string(tItemId);
 }
 
-TransferQueueTree
-BuildTransferQueueTree(std::span<const transfer::TransferJob> jobs,
-                       const QueueDetailLookup& details,
-                       const std::unordered_set<transfer::TransferId>& expanded_jobs,
-                       const std::unordered_set<std::string>& expanded_items) {
-    TransferQueueTree tree;
-    tree.rows.reserve(jobs.size());
-    for (std::size_t job_index = 0; job_index < jobs.size(); ++job_index) {
-        const auto& job = jobs[job_index];
-        const bool job_expanded = expanded_jobs.contains(job.id);
-        tree.job_rows[job.id] = tree.rows.size();
-        tree.rows.push_back({job_index, 0, 0, job.source_is_directory, job_expanded, true, 0});
-        if (!job.source_is_directory || !job_expanded) {
+TransferQueueTree BuildTransferQueueTree(std::span<const transfer::TransferJob> arJobs,
+                                         const QueueDetailLookup &tDetails,
+                                         const std::unordered_set<transfer::TransferId> &arExpandedJobs,
+                                         const std::unordered_set<std::string> &arExpandedItems)
+{
+    TransferQueueTree tTree;
+    tTree.rows.reserve(arJobs.size());
+    for (std::size_t nJobIndex = 0; nJobIndex < arJobs.size(); ++nJobIndex)
+    {
+        const auto &tJob = arJobs[nJobIndex];
+        const bool bJobExpanded = arExpandedJobs.contains(tJob.id);
+        tTree.job_rows[tJob.id] = tTree.rows.size();
+        tTree.rows.push_back({nJobIndex, 0, 0, tJob.source_is_directory, bJobExpanded, true, 0});
+        if (!tJob.source_is_directory || !bJobExpanded)
+        {
             continue;
         }
-        const auto items = details(job.id);
-        transfer::TransferItemId root_id{};
-        for (const auto& item : items) {
-            if (item.parent_id == 0) {
-                root_id = item.id;
+        const auto tItems = tDetails(tJob.id);
+        transfer::TransferItemId tRootId{};
+        for (const auto &tItem : tItems)
+        {
+            if (tItem.parent_id == 0)
+            {
+                tRootId = tItem.id;
                 break;
             }
         }
-        if (root_id == 0) {
+        if (tRootId == 0)
+        {
             continue;
         }
-        std::unordered_map<transfer::TransferItemId,
-                           std::vector<const transfer::TransferItemProgress*>>
-            children;
-        children.reserve(items.size());
-        for (const auto& item : items) {
-            if (item.id != root_id) {
-                children[item.parent_id].push_back(&item);
+        std::unordered_map<transfer::TransferItemId, std::vector<const transfer::TransferItemProgress *>> arChildren;
+        arChildren.reserve(tItems.size());
+        for (const auto &tItem : tItems)
+        {
+            if (tItem.id != tRootId)
+            {
+                arChildren[tItem.parent_id].push_back(&tItem);
             }
         }
-        const auto append = [&](auto&& self,
-                                transfer::TransferItemId parent_id,
-                                std::size_t depth,
-                                std::uint64_t ancestor_lines) -> void {
-            const auto found = children.find(parent_id);
-            if (found == children.end()) {
+        const auto tAppend = [&](auto &&tSelf,
+                                 transfer::TransferItemId tParentId,
+                                 std::size_t nDepth,
+                                 std::uint64_t nAncestorLines) -> void
+        {
+            const auto tFound = arChildren.find(tParentId);
+            if (tFound == arChildren.end())
+            {
                 return;
             }
-            const auto& siblings = found->second;
-            for (std::size_t index = 0; index < siblings.size(); ++index) {
-                const auto& item = *siblings[index];
-                const bool last = index + 1 == siblings.size();
-                const auto child_found = children.find(item.id);
-                const bool expandable =
-                    item.directory && child_found != children.end() && !child_found->second.empty();
-                const bool expanded =
-                    expandable && expanded_items.contains(TransferQueueItemKey(job.id, item.id));
-                tree.visible_item_rows[job.id][item.id] = tree.rows.size();
-                if (item.state == transfer::TransferState::Running) {
-                    tree.running_visible_items[job.id].insert(item.id);
+            const auto &tSiblings = tFound->second;
+            for (std::size_t nIndex = 0; nIndex < tSiblings.size(); ++nIndex)
+            {
+                const auto &tItem = *tSiblings[nIndex];
+                const bool bLast = nIndex + 1 == tSiblings.size();
+                const auto tChildFound = arChildren.find(tItem.id);
+                const bool bExpandable =
+                    tItem.directory && tChildFound != arChildren.end() && !tChildFound->second.empty();
+                const bool bExpanded = bExpandable && arExpandedItems.contains(TransferQueueItemKey(tJob.id, tItem.id));
+                tTree.visible_item_rows[tJob.id][tItem.id] = tTree.rows.size();
+                if (tItem.state == transfer::TransferState::Running)
+                {
+                    tTree.running_visible_items[tJob.id].insert(tItem.id);
                 }
-                tree.rows.push_back(
-                    {job_index, item.id, depth, expandable, expanded, last, ancestor_lines});
-                if (!expanded) {
+                tTree.rows.push_back({nJobIndex, tItem.id, nDepth, bExpandable, bExpanded, bLast, nAncestorLines});
+                if (!bExpanded)
+                {
                     continue;
                 }
-                std::uint64_t descendant_lines = ancestor_lines;
-                if (depth > 0 && depth <= 64 && !last) {
-                    descendant_lines |= std::uint64_t{1} << (depth - 1);
+                std::uint64_t nDescendantLines = nAncestorLines;
+                if (nDepth > 0 && nDepth <= 64 && !bLast)
+                {
+                    nDescendantLines |= std::uint64_t{1} << (nDepth - 1);
                 }
-                self(self, item.id, depth + 1, descendant_lines);
+                tSelf(tSelf, tItem.id, nDepth + 1, nDescendantLines);
             }
         };
-        append(append, root_id, 1, 0);
+        tAppend(tAppend, tRootId, 1, 0);
     }
-    return tree;
+    return tTree;
 }
 
 } // namespace SLink::ui::detail

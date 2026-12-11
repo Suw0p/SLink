@@ -1,0 +1,22 @@
+root = true
+
+# 只约束自有源码，不能借编辑器自动保存改写第三方或生成文件。
+[{src,include,tests}/**.{c,cpp,h,hpp,inl,ipp}]
+charset = utf-8
+indent_style = space
+indent_size = 4
+tab_width = 4
+max_line_length = 120
+insert_final_newline = true
+
+[3rd/**]
+indent_style = unset
+indent_size = unset
+charset = unset
+insert_final_newline = unset
+
+[out/**]
+indent_style = unset
+indent_size = unset
+charset = unset
+insert_final_newline = unset

@@ -11,18 +11,21 @@
 #include <string>
 #include <vector>
 
-namespace SLink::transfer {
+namespace SLink::transfer
+{
 
 using TransferId = std::uint64_t;
 
-enum class ConflictPolicy {
+enum class ConflictPolicy
+{
     Overwrite,
     Skip,
     AutoRename,
     Resume,
 };
 
-enum class TransferState {
+enum class TransferState
+{
     Queued,
     Running,
     Paused,
@@ -31,7 +34,8 @@ enum class TransferState {
     Cancelled,
 };
 
-struct TransferSpec {
+struct TransferSpec
+{
     FileUri source;
     FileUri target;
     ConflictPolicy conflict{ConflictPolicy::Overwrite};
@@ -39,7 +43,8 @@ struct TransferSpec {
     bool verify_sha256{false};
 };
 
-struct TransferJob {
+struct TransferJob
+{
     TransferId id{};
     TransferSpec spec;
     FileUri effective_target;
@@ -60,7 +65,8 @@ using TransferItemId = std::uint64_t;
 
 // 递归传输中单个文件/目录的瞬时进度。子项数量可能达到十万级，因此这些记录只在
 // 内存中维护，不逐条写入 state.db；父任务恢复时会重新扫描源目录并重建子项。
-struct TransferItemProgress {
+struct TransferItemProgress
+{
     TransferItemId id{};
     TransferItemId parent_id{};
     FileUri source;
@@ -73,7 +79,8 @@ struct TransferItemProgress {
     std::string error;
 };
 
-struct TransferDetailSnapshot {
+struct TransferDetailSnapshot
+{
     std::uint64_t revision{};
     // reset=true 表示 items 是完整替换；否则只包含请求 revision 之后变化的子项，
     // 用于避免大目录进度刷新时反复复制整棵树。
@@ -83,22 +90,24 @@ struct TransferDetailSnapshot {
 
 // UI 父任务增量视图。结构变化或调用者落后于有界日志时 reset=true；否则只返回
 // 自 after_revision 以来发生变化的父任务，空闲刷新不复制历史任务及路径字符串。
-struct TransferJobSnapshot {
+struct TransferJobSnapshot
+{
     std::uint64_t revision{};
     bool reset{};
     std::vector<TransferJob> items;
 };
 
-using EndpointResolver = std::function<std::shared_ptr<IFileEndpoint>(const FileUri& uri)>;
+using EndpointResolver = std::function<std::shared_ptr<IFileEndpoint>(const FileUri &uri)>;
 // 取消后的暂存文件只做最佳努力清理。该工厂只能借用已存在端点，不得建连或认证；
 // 返回空时保留暂存文件，不回落到可能创建连接的普通 resolver。
 using CleanupEndpointResolver = EndpointResolver;
 using CancellableEndpointResolver = std::function<std::shared_ptr<IFileEndpoint>(
-    const FileUri& uri, std::shared_ptr<const std::atomic_bool> cancellation)>;
+    const FileUri &uri, std::shared_ptr<const std::atomic_bool> cancellation)>;
 using TransferObserver = std::function<void(TransferJob snapshot)>;
 
 // 诊断用缓冲池快照，包含活动、闲置及正在归还的实际容量，不影响传输调度。
-struct TransferBufferStatistics {
+struct TransferBufferStatistics
+{
     std::size_t resident_bytes{}, cached_bytes{}, peak_bytes{};
 };
 
@@ -108,7 +117,8 @@ struct TransferBufferStatistics {
 // 收尾工作项。concurrency 表示同时传输的文件数，而不是父任务数。多个父任务轮转
 // 领取空闲槽位，单个大目录也可利用全部并发。远程端点应由连接池 resolver 以 RAII
 // 租约形式提供，避免多个工作线程共享同一个 libssh2 会话。
-class TransferManager {
+class TransferManager
+{
 public:
     static constexpr std::size_t kMinConcurrency = 1;
     static constexpr std::size_t kDefaultConcurrency = 3;
@@ -120,14 +130,16 @@ public:
     static constexpr std::size_t kAdaptiveBufferBytes = 0;
     static constexpr auto kProgressNotificationInterval = std::chrono::milliseconds(100);
 
-    [[nodiscard]] static constexpr std::size_t
-    adaptive_buffer_size(std::uint64_t bytes_total) noexcept {
+    [[nodiscard]] static constexpr std::size_t adaptive_buffer_size(std::uint64_t bytes_total) noexcept
+    {
         constexpr std::uint64_t kSmallJobLimit = 16ULL * 1024ULL * 1024ULL;
         constexpr std::uint64_t kMediumJobLimit = 256ULL * 1024ULL * 1024ULL;
-        if (bytes_total <= kSmallJobLimit) {
+        if (bytes_total <= kSmallJobLimit)
+        {
             return kMinBufferBytes;
         }
-        if (bytes_total <= kMediumJobLimit) {
+        if (bytes_total <= kMediumJobLimit)
+        {
             return kMediumBufferBytes;
         }
         return kMaxBufferBytes;
@@ -143,8 +155,8 @@ public:
                              CleanupEndpointResolver cleanup_resolver = {});
     ~TransferManager();
 
-    TransferManager(const TransferManager&) = delete;
-    TransferManager& operator=(const TransferManager&) = delete;
+    TransferManager(const TransferManager &) = delete;
+    TransferManager &operator=(const TransferManager &) = delete;
 
     [[nodiscard]] TransferId enqueue(TransferSpec spec);
     // 用原 id 恢复持久化的暂停/失败父任务。暂停任务保持暂停，失败任务等待 retry；
@@ -178,13 +190,12 @@ public:
     [[nodiscard]] std::optional<TransferJob> get(TransferId id) const;
     [[nodiscard]] std::vector<TransferJob> jobs() const;
     [[nodiscard]] TransferJobSnapshot job_snapshot(std::uint64_t after_revision = 0) const;
-    [[nodiscard]] TransferDetailSnapshot details(TransferId id,
-                                                 std::uint64_t after_revision = 0) const;
+    [[nodiscard]] TransferDetailSnapshot details(TransferId id, std::uint64_t after_revision = 0) const;
     [[nodiscard]] bool wait(TransferId id, std::chrono::milliseconds timeout) const;
 
 private:
     class Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::transfer

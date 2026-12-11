@@ -7,27 +7,29 @@
 #include <string>
 #include <vector>
 
-namespace SLink::ui::detail {
+namespace SLink::ui::detail
+{
 
 // 文件剪贴板的窄 Win32 边界，实现在 transfer_page.cpp。测试可注入失败和虚拟剪贴板，
 // 不访问用户的系统剪贴板；生产调用仍直接使用系统 API。
-struct FileClipboardApi {
-    decltype(&OpenClipboard) open{&OpenClipboard};
-    decltype(&CloseClipboard) close{&CloseClipboard};
-    decltype(&EmptyClipboard) empty{&EmptyClipboard};
-    decltype(&SetClipboardData) set{&SetClipboardData};
-    decltype(&GetClipboardData) get{&GetClipboardData};
-    decltype(&IsClipboardFormatAvailable) available{&IsClipboardFormatAvailable};
-    decltype(&GlobalAlloc) allocate{&GlobalAlloc};
-    decltype(&GlobalFree) free{&GlobalFree};
-    decltype(&GlobalLock) lock{&GlobalLock};
-    decltype(&GlobalUnlock) unlock{&GlobalUnlock};
-    decltype(&DragQueryFileW) query{&DragQueryFileW};
+struct TFileClipboardApi
+{
+    decltype(&OpenClipboard) m_tOpen{&OpenClipboard};
+    decltype(&CloseClipboard) m_tClose{&CloseClipboard};
+    decltype(&EmptyClipboard) m_tEmpty{&EmptyClipboard};
+    decltype(&SetClipboardData) m_tSet{&SetClipboardData};
+    decltype(&GetClipboardData) m_tGet{&GetClipboardData};
+    decltype(&IsClipboardFormatAvailable) m_tAvailable{&IsClipboardFormatAvailable};
+    decltype(&GlobalAlloc) m_tAllocate{&GlobalAlloc};
+    decltype(&GlobalFree) m_tFree{&GlobalFree};
+    decltype(&GlobalLock) m_tLock{&GlobalLock};
+    decltype(&GlobalUnlock) m_tUnlock{&GlobalUnlock};
+    decltype(&DragQueryFileW) m_tQuery{&DragQueryFileW};
 };
 
-bool CopyFilePathsToClipboard(HWND owner,
-                              std::span<const std::wstring> paths,
-                              const FileClipboardApi& api = {}) noexcept;
-std::vector<transfer::FileUri> ReadClipboardFilePaths(HWND owner, const FileClipboardApi& api = {});
+bool CopyFilePathsToClipboard(HWND hOwner,
+                              std::span<const std::wstring> arPaths,
+                              const TFileClipboardApi &tApi = {}) noexcept;
+std::vector<transfer::FileUri> ReadClipboardFilePaths(HWND hOwner, const TFileClipboardApi &tApi = {});
 
 } // namespace SLink::ui::detail

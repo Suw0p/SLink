@@ -2,53 +2,63 @@
 
 #include <cstddef>
 
-namespace SLink::ui::detail {
+namespace SLink::ui::detail
+{
 
-void TransferPaneHistory::Reset(const transfer::FileUri& location) {
-    locations_.assign(1, location);
-    index_ = 0;
-    replaying_ = false;
+void TransferPaneHistory::Reset(const transfer::FileUri &tLocation)
+{
+    m_arLocations.assign(1, tLocation);
+    m_nIndex = 0;
+    m_bReplaying = false;
 }
 
-void TransferPaneHistory::Record(const transfer::FileUri& current,
-                                 const transfer::FileUri& target) {
-    if (replaying_ || current == target) {
+void TransferPaneHistory::Record(const transfer::FileUri &tCurrent, const transfer::FileUri &tTarget)
+{
+    if (m_bReplaying || tCurrent == tTarget)
+    {
         return;
     }
-    if (locations_.empty()) {
-        locations_.push_back(current);
-        index_ = 0;
+    if (m_arLocations.empty())
+    {
+        m_arLocations.push_back(tCurrent);
+        m_nIndex = 0;
     }
-    if (index_ + 1 < locations_.size()) {
-        locations_.erase(locations_.begin() + static_cast<std::ptrdiff_t>(index_ + 1),
-                         locations_.end());
+    if (m_nIndex + 1 < m_arLocations.size())
+    {
+        m_arLocations.erase(m_arLocations.begin() + static_cast<std::ptrdiff_t>(m_nIndex + 1), m_arLocations.end());
     }
-    locations_.push_back(target);
-    index_ = locations_.size() - 1;
+    m_arLocations.push_back(tTarget);
+    m_nIndex = m_arLocations.size() - 1;
 }
 
-bool TransferPaneHistory::Navigate(const bool forward, const Request& request) {
-    if (locations_.empty()) {
+bool TransferPaneHistory::Navigate(const bool bForward, const Request &tRequest)
+{
+    if (m_arLocations.empty())
+    {
         return false;
     }
-    const std::size_t target =
-        forward ? index_ + 1 : (index_ == 0 ? locations_.size() : index_ - 1);
-    if (target >= locations_.size()) {
+    const std::size_t nTarget = bForward ? m_nIndex + 1 : (m_nIndex == 0 ? m_arLocations.size() : m_nIndex - 1);
+    if (nTarget >= m_arLocations.size())
+    {
         return false;
     }
-    replaying_ = true;
-    bool requested{};
-    try {
-        requested = request(locations_[target]);
-    } catch (...) {
-        replaying_ = false;
+    m_bReplaying = true;
+    bool bRequested{};
+    try
+    {
+        bRequested = tRequest(m_arLocations[nTarget]);
+    }
+    catch (...)
+    {
+        m_bReplaying = false;
         throw;
     }
-    replaying_ = false;
-    if (requested) {
-        index_ = target;
+    m_bReplaying = false;
+    if (bRequested)
+    {
+        m_nIndex = nTarget;
     }
-    return requested;
+    return bRequested;
 }
 
 } // namespace SLink::ui::detail

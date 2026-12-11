@@ -4,169 +4,177 @@
 
 #include <algorithm>
 
-namespace SLink::ui::detail {
+namespace SLink::ui::detail
+{
 
-void BuildTransferPageSurface(UiSurface& surface, const TransferSurfaceLayout& layout) {
-    surface.ClearElements();
-    const float scale = static_cast<float>(layout.dpi) / 96.0F;
-    const float strip_height = 34.0F * scale;
-    const auto add_tab =
-        [&](const std::size_t index, const float left, const float top, const float right) {
-            if (index >= layout.tabs.size()) {
-                return;
-            }
-            const auto& tab = layout.tabs[index];
-            const float inset = 3.0F * scale;
-            const float tab_bottom = top + strip_height - 1.0F * scale;
-            surface.Add({
-                .id = kTransferPaneTabBaseId + static_cast<int>(index),
-                .role = UiRole::file_tab,
-                .bounds = UiRect(left, top + inset, right, tab_bottom),
-                .text = tab.title + (tab.phase == ViewPhase::Connecting ? L" · 连接中"
-                                     : tab.phase == ViewPhase::Loading  ? L" · 加载中"
-                                     : tab.phase == ViewPhase::Error    ? L" · 失败"
-                                                                        : L""),
-                .icon = tab.local ? UiIcon::folder : UiIcon::server,
-                .alignment = UiTextAlign::leading,
-                .selected = tab.selected,
-                .compact_text = true,
+void BuildTransferPageSurface(UiSurface &tSurface, const TransferSurfaceLayout &tLayout)
+{
+    tSurface.ClearElements();
+    const float fScale = static_cast<float>(tLayout.dpi) / 96.0F;
+    const float fStripHeight = 34.0F * fScale;
+    const auto tAddTab = [&](const std::size_t nIndex, const float fLeft, const float fTop, const float fRight)
+    {
+        if (nIndex >= tLayout.tabs.size())
+        {
+            return;
+        }
+        const auto &tTab = tLayout.tabs[nIndex];
+        const float fInset = 3.0F * fScale;
+        const float fTabBottom = fTop + fStripHeight - 1.0F * fScale;
+        tSurface.Add({
+            .id = kTransferPaneTabBaseId + static_cast<int>(nIndex),
+            .role = UiRole::file_tab,
+            .bounds = UiRect(fLeft, fTop + fInset, fRight, fTabBottom),
+            .text = tTab.title + (tTab.phase == ViewPhase::Connecting ? L" · 连接中"
+                                  : tTab.phase == ViewPhase::Loading  ? L" · 加载中"
+                                  : tTab.phase == ViewPhase::Error    ? L" · 失败"
+                                                                      : L""),
+            .icon = tTab.local ? UiIcon::folder : UiIcon::server,
+            .alignment = UiTextAlign::leading,
+            .selected = tTab.selected,
+            .compact_text = true,
+        });
+        if (!tTab.local)
+        {
+            const float fCloseSize = 18.0F * fScale;
+            tSurface.Add({
+                .id = kTransferPaneTabCloseBaseId + static_cast<int>(nIndex),
+                .role = UiRole::tab_close,
+                .bounds = UiRect(fRight - fCloseSize - 5.0F * fScale,
+                                 fTop + (fStripHeight - fCloseSize) / 2.0F,
+                                 fRight - 5.0F * fScale,
+                                 fTop + (fStripHeight + fCloseSize) / 2.0F),
+                .icon = UiIcon::close,
+                .alignment = UiTextAlign::center,
             });
-            if (!tab.local) {
-                const float close_size = 18.0F * scale;
-                surface.Add({
-                    .id = kTransferPaneTabCloseBaseId + static_cast<int>(index),
-                    .role = UiRole::tab_close,
-                    .bounds = UiRect(right - close_size - 5.0F * scale,
-                                     top + (strip_height - close_size) / 2.0F,
-                                     right - 5.0F * scale,
-                                     top + (strip_height + close_size) / 2.0F),
-                    .icon = UiIcon::close,
-                    .alignment = UiTextAlign::center,
-                });
-            }
-        };
-    for (const auto& group : layout.groups) {
-        const RECT& bounds = group.bounds;
-        if (bounds.right <= bounds.left || bounds.bottom <= bounds.top ||
-            group.tab_indexes.empty()) {
+        }
+    };
+    for (const auto &tGroup : tLayout.groups)
+    {
+        const RECT &tBounds = tGroup.bounds;
+        if (tBounds.right <= tBounds.left || tBounds.bottom <= tBounds.top || tGroup.tab_indexes.empty())
+        {
             continue;
         }
-        const float left = static_cast<float>(bounds.left);
-        const float top = static_cast<float>(bounds.top);
-        const float right = static_cast<float>(bounds.right);
-        surface.Add(
-            {.role = UiRole::panel, .bounds = UiRect(left, top, right, top + strip_height)});
-        float tab_left = left + 5.0F * scale;
-        const float available = right - tab_left - 5.0F * scale;
-        const float tab_width = std::clamp(available / static_cast<float>(group.tab_indexes.size()),
-                                           78.0F * scale,
-                                           147.0F * scale);
-        for (const std::size_t index : group.tab_indexes) {
-            if (tab_left >= right) {
+        const float fLeft = static_cast<float>(tBounds.left);
+        const float fTop = static_cast<float>(tBounds.top);
+        const float fRight = static_cast<float>(tBounds.right);
+        tSurface.Add({.role = UiRole::panel, .bounds = UiRect(fLeft, fTop, fRight, fTop + fStripHeight)});
+        float fTabLeft = fLeft + 5.0F * fScale;
+        const float fAvailable = fRight - fTabLeft - 5.0F * fScale;
+        const float fTabWidth =
+            std::clamp(fAvailable / static_cast<float>(tGroup.tab_indexes.size()), 78.0F * fScale, 147.0F * fScale);
+        for (const std::size_t nIndex : tGroup.tab_indexes)
+        {
+            if (fTabLeft >= fRight)
+            {
                 break;
             }
-            const float tab_right = std::min(tab_left + tab_width, right);
-            add_tab(index, tab_left, top, tab_right);
-            tab_left = tab_right + 2.0F * scale;
+            const float fTabRight = std::min(fTabLeft + fTabWidth, fRight);
+            tAddTab(nIndex, fTabLeft, fTop, fTabRight);
+            fTabLeft = fTabRight + 2.0F * fScale;
         }
     }
-    if (layout.split_separator) {
-        const auto& separator = *layout.split_separator;
-        const float x = static_cast<float>(separator.right);
-        surface.Add({
+    if (tLayout.split_separator)
+    {
+        const auto &tSeparator = *tLayout.split_separator;
+        const float fX = static_cast<float>(tSeparator.right);
+        tSurface.Add({
             .role = UiRole::separator,
-            .bounds = UiRect(x,
-                             static_cast<float>(separator.top),
-                             x + std::max(2.0F, 2.0F * scale),
-                             static_cast<float>(separator.bottom)),
+            .bounds = UiRect(fX,
+                             static_cast<float>(tSeparator.top),
+                             fX + std::max(2.0F, 2.0F * fScale),
+                             static_cast<float>(tSeparator.bottom)),
         });
     }
-    if (layout.drop_zone) {
-        const RECT& drop = *layout.drop_zone;
-        surface.Add({
+    if (tLayout.drop_zone)
+    {
+        const RECT &tDrop = *tLayout.drop_zone;
+        tSurface.Add({
             .role = UiRole::separator,
-            .bounds = UiRect(static_cast<float>(drop.left),
-                             static_cast<float>(drop.top),
-                             static_cast<float>(drop.right),
-                             static_cast<float>(drop.bottom)),
+            .bounds = UiRect(static_cast<float>(tDrop.left),
+                             static_cast<float>(tDrop.top),
+                             static_cast<float>(tDrop.right),
+                             static_cast<float>(tDrop.bottom)),
         });
     }
-    if (layout.insertion) {
-        const float half_width = std::max(1.0F, 1.5F * scale);
-        const auto& insertion = *layout.insertion;
-        surface.Add({
+    if (tLayout.insertion)
+    {
+        const float fHalfWidth = std::max(1.0F, 1.5F * fScale);
+        const auto &tInsertion = *tLayout.insertion;
+        tSurface.Add({
             .role = UiRole::tab_insert,
-            .bounds = UiRect(insertion.x - half_width,
-                             insertion.top + 2.0F * scale,
-                             insertion.x + half_width,
-                             insertion.bottom - 2.0F * scale),
+            .bounds = UiRect(tInsertion.x - fHalfWidth,
+                             tInsertion.top + 2.0F * fScale,
+                             tInsertion.x + fHalfWidth,
+                             tInsertion.bottom - 2.0F * fScale),
         });
     }
-    if (layout.queue_splitter_y > 0) {
-        surface.Add({
+    if (tLayout.queue_splitter_y > 0)
+    {
+        tSurface.Add({
             .role = UiRole::separator,
-            .bounds =
-                UiRect(static_cast<float>(layout.content_left),
-                       static_cast<float>(layout.queue_splitter_y),
-                       static_cast<float>(layout.width),
-                       static_cast<float>(layout.queue_splitter_y) + std::max(2.0F, 2.0F * scale)),
+            .bounds = UiRect(static_cast<float>(tLayout.content_left),
+                             static_cast<float>(tLayout.queue_splitter_y),
+                             static_cast<float>(tLayout.width),
+                             static_cast<float>(tLayout.queue_splitter_y) + std::max(2.0F, 2.0F * fScale)),
         });
     }
-    surface.Add({
+    tSurface.Add({
         .role = UiRole::panel,
-        .bounds = UiRect(static_cast<float>(layout.content_left),
-                         static_cast<float>(layout.queue_y),
-                         static_cast<float>(layout.width),
-                         static_cast<float>(layout.queue_y + layout.queue_toolbar_height)),
+        .bounds = UiRect(static_cast<float>(tLayout.content_left),
+                         static_cast<float>(tLayout.queue_y),
+                         static_cast<float>(tLayout.width),
+                         static_cast<float>(tLayout.queue_y + tLayout.queue_toolbar_height)),
     });
-    surface.Add({
+    tSurface.Add({
         .role = UiRole::card,
-        .bounds = UiRect(static_cast<float>(layout.content_left),
-                         static_cast<float>(layout.queue_y + layout.queue_toolbar_height),
-                         static_cast<float>(layout.width) - 8.0F * scale,
-                         static_cast<float>(layout.client_bottom) - 8.0F * scale),
+        .bounds = UiRect(static_cast<float>(tLayout.content_left),
+                         static_cast<float>(tLayout.queue_y + tLayout.queue_toolbar_height),
+                         static_cast<float>(tLayout.width) - 8.0F * fScale,
+                         static_cast<float>(tLayout.client_bottom) - 8.0F * fScale),
     });
-    surface.Add({
+    tSurface.Add({
         .role = UiRole::muted,
-        .bounds =
-            UiRect(static_cast<float>(layout.concurrency_label_x),
-                   static_cast<float>(layout.queue_y),
-                   static_cast<float>(layout.concurrency_label_x + layout.concurrency_label_width),
-                   static_cast<float>(layout.queue_y + layout.queue_toolbar_height)),
+        .bounds = UiRect(static_cast<float>(tLayout.concurrency_label_x),
+                         static_cast<float>(tLayout.queue_y),
+                         static_cast<float>(tLayout.concurrency_label_x + tLayout.concurrency_label_width),
+                         static_cast<float>(tLayout.queue_y + tLayout.queue_toolbar_height)),
         .text = L"并发",
         .alignment = UiTextAlign::center,
     });
-    const float status_left = static_cast<float>(layout.content_left) + 10.0F * scale;
-    float status_right = static_cast<float>(layout.concurrency_label_x) - 10.0F * scale;
-    if (layout.mutation_cancellable && status_right - status_left >= 90.0F * scale) {
-        surface.Add({
+    const float fStatusLeft = static_cast<float>(tLayout.content_left) + 10.0F * fScale;
+    float fStatusRight = static_cast<float>(tLayout.concurrency_label_x) - 10.0F * fScale;
+    if (tLayout.mutation_cancellable && fStatusRight - fStatusLeft >= 90.0F * fScale)
+    {
+        tSurface.Add({
             .id = kFileMutationCancelId,
             .role = UiRole::ghost_button,
-            .bounds = UiRect(status_right - 44.0F * scale,
-                             static_cast<float>(layout.queue_y) + 2.0F * scale,
-                             status_right,
-                             static_cast<float>(layout.queue_y + layout.queue_toolbar_height) -
-                                 2.0F * scale),
+            .bounds = UiRect(fStatusRight - 44.0F * fScale,
+                             static_cast<float>(tLayout.queue_y) + 2.0F * fScale,
+                             fStatusRight,
+                             static_cast<float>(tLayout.queue_y + tLayout.queue_toolbar_height) - 2.0F * fScale),
             .text = L"取消",
         });
-        status_right -= 52.0F * scale;
+        fStatusRight -= 52.0F * fScale;
     }
-    if (!layout.status_text.empty() && status_right > status_left) {
-        surface.Add({
+    if (!tLayout.status_text.empty() && fStatusRight > fStatusLeft)
+    {
+        tSurface.Add({
             .role = UiRole::muted,
-            .bounds = UiRect(status_left,
-                             static_cast<float>(layout.queue_y),
-                             status_right,
-                             static_cast<float>(layout.queue_y + layout.queue_toolbar_height)),
-            .text = layout.status_text,
+            .bounds = UiRect(fStatusLeft,
+                             static_cast<float>(tLayout.queue_y),
+                             fStatusRight,
+                             static_cast<float>(tLayout.queue_y + tLayout.queue_toolbar_height)),
+            .text = tLayout.status_text,
         });
     }
-    surface.Add({
+    tSurface.Add({
         .role = UiRole::card,
-        .bounds = UiRect(static_cast<float>(layout.concurrency_frame.left),
-                         static_cast<float>(layout.concurrency_frame.top),
-                         static_cast<float>(layout.concurrency_frame.right),
-                         static_cast<float>(layout.concurrency_frame.bottom)),
+        .bounds = UiRect(static_cast<float>(tLayout.concurrency_frame.left),
+                         static_cast<float>(tLayout.concurrency_frame.top),
+                         static_cast<float>(tLayout.concurrency_frame.right),
+                         static_cast<float>(tLayout.concurrency_frame.bottom)),
     });
 }
 

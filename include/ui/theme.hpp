@@ -2,16 +2,19 @@
 
 #include <windows.h>
 
-namespace SLink::ui::theme {
+namespace SLink::ui::theme
+{
 
 // 全局深浅主题色板。低对比表面和中性选中态让内容成为视觉主体；强调色只用于
 // 操作反馈、进度及焦点。所有自绘控件从当前 Palette 取色，运行时切换无需重启。
-enum class Mode {
+enum class Mode
+{
     Dark,
     Light,
 };
 
-struct Palette {
+struct Palette
+{
     COLORREF window;
     COLORREF panel;
     COLORREF panel_alt;
@@ -53,9 +56,10 @@ inline COLORREF kTextColor = kDarkPalette.text;
 inline COLORREF kMutedTextColor = kDarkPalette.muted_text;
 inline COLORREF kAccentColor = kDarkPalette.accent;
 
-inline void SetMode(const Mode mode) noexcept {
+inline void SetMode(const Mode mode) noexcept
+{
     current_mode = mode;
-    const Palette& palette = mode == Mode::Light ? kLightPalette : kDarkPalette;
+    const Palette &palette = mode == Mode::Light ? kLightPalette : kDarkPalette;
     kWindowColor = palette.window;
     kPanelColor = palette.panel;
     kPanelAltColor = palette.panel_alt;
@@ -67,19 +71,23 @@ inline void SetMode(const Mode mode) noexcept {
     kAccentColor = palette.accent;
 }
 
-[[nodiscard]] inline Mode CurrentMode() noexcept {
+[[nodiscard]] inline Mode CurrentMode() noexcept
+{
     return current_mode;
 }
-[[nodiscard]] inline bool IsDark() noexcept {
+[[nodiscard]] inline bool IsDark() noexcept
+{
     return current_mode == Mode::Dark;
 }
 
 // 终端画布及覆盖其上的轻量控件共用这组颜色，避免浮层形成独立色块。
-[[nodiscard]] inline COLORREF TerminalBackgroundColor() noexcept {
+[[nodiscard]] inline COLORREF TerminalBackgroundColor() noexcept
+{
     return IsDark() ? kWindowColor : kPanelColor;
 }
 
-[[nodiscard]] inline COLORREF TerminalForegroundColor() noexcept {
+[[nodiscard]] inline COLORREF TerminalForegroundColor() noexcept
+{
     return kTextColor;
 }
 

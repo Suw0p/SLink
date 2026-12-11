@@ -6,17 +6,19 @@
 #include <cstddef>
 #include <memory>
 
-namespace SLink::app {
+namespace SLink::app
+{
 
 // 传输工作线程只投递父任务快照；按需提交线程池工作，合并更新并串行写入 Repository。
 // 必须在 TransferManager 停止后调用 Stop，确保最后的暂停/失败状态也写入数据库。
-class TransferPersistenceCoordinator {
+class TransferPersistenceCoordinator
+{
 public:
-    explicit TransferPersistenceCoordinator(storage::ApplicationRepository& repository);
+    explicit TransferPersistenceCoordinator(storage::ApplicationRepository &repository);
     ~TransferPersistenceCoordinator();
 
-    TransferPersistenceCoordinator(const TransferPersistenceCoordinator&) = delete;
-    TransferPersistenceCoordinator& operator=(const TransferPersistenceCoordinator&) = delete;
+    TransferPersistenceCoordinator(const TransferPersistenceCoordinator &) = delete;
+    TransferPersistenceCoordinator &operator=(const TransferPersistenceCoordinator &) = delete;
 
     // 只启用接收，不提前占用专用线程；首个 Queue 才提交实际工作。
     void Start();
@@ -25,7 +27,8 @@ public:
 
 private:
     friend struct TransferPersistenceCoordinatorTestAccess;
-    struct Diagnostics {
+    struct Diagnostics
+    {
         bool scheduled{};
         std::size_t pending{}, batches{};
     };

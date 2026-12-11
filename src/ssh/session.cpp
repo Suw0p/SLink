@@ -1,3 +1,4 @@
+#include "core/logging.hpp"
 // libssh2 会话、认证、主机密钥、Shell Channel 和 SFTP Adapter 的底层封装。
 // 所有 EAGAIN 循环都委托给外部等待器，以便 Reactor 统一实现超时与取消。
 #include "ssh/session.hpp"
@@ -31,341 +32,464 @@
 
 #endif
 
-namespace SLink::ssh {
-namespace {
+namespace SLink::ssh
+{
+namespace
+{
 
-[[maybe_unused]] Status unsupported_status() {
-    return {ErrorCode::unsupported,
-            L"SSH support is unavailable: this build does not include libssh2."};
+[[maybe_unused]] Status UnsupportedStatus()
+{
+    return {ErrorCode::unsupported, L"SSH support is unavailable: this build does not include libssh2."};
 }
 
-struct SensitiveStringGuard {
-    std::string& value;
-    ~SensitiveStringGuard() {
-        volatile char* at = value.data();
-        for (std::size_t n = 0; n < value.size(); ++n)
-            at[n] = 0;
-        value.clear();
+struct TSensitiveStringGuard
+{
+    std::string &m_sValue;
+    ~TSensitiveStringGuard()
+    {
+        volatile char *pAt = m_sValue.data();
+        for (std::size_t nN = 0; nN < m_sValue.size(); ++nN)
+        {
+            pAt[nN] = 0;
+        }
+        m_sValue.clear();
     }
 };
 
 #ifdef SLINK_USE_LIBSSH2
 
-std::recursive_mutex known_hosts_mutex;
-std::atomic<std::uint64_t> known_hosts_temp_sequence{};
+std::recursive_mutex tKnownHostsMutex;
+std::atomic<std::uint64_t> nKnownHostsTempSequence{};
 
 // 显式固定会话分配器；公开 userauth_publickey 的签名回调必须把内存交给
 // libssh2 用同一分配器释放，不能依赖预编译库恰好使用相同 CRT 的隐含假设。
-void* SessionAllocate(std::size_t size, void**) {
-    return std::malloc(size);
+void *SessionAllocate(std::size_t nSize, void **)
+{
+    return std::malloc(nSize);
 }
-void SessionRelease(void* value, void**) {
-    std::free(value);
+void SessionRelease(void *pValue, void **)
+{
+    std::free(pValue);
 }
-void* SessionReallocate(void* value, std::size_t size, void**) {
-    return std::realloc(value, size);
+void *SessionReallocate(void *pValue, std::size_t nSize, void **)
+{
+    return std::realloc(pValue, nSize);
 }
 
 // libssh2 的自动 Agent 后端会先探测 Pageant，并可能在 SendMessage 永久等待。
 // SLink 的认证方式明确为 Windows OpenSSH Agent，因此仅实现本地命名管道上的
 // RFC 9987 身份列表/签名消息，再由公开 userauth_publickey 完成 SSH 协商。
 // 不访问 Pageant，不使用私有库 ABI；每帧、身份数、总截止及所有未完成 I/O 均有界。
-class WindowsOpenSshAgent {
+class CWindowsOpenSshAgent
+{
 public:
     using Bytes = std::vector<unsigned char>;
-    explicit WindowsOpenSshAgent(std::function<bool()> ready) : ready_(std::move(ready)) {}
-    ~WindowsOpenSshAgent() {
-        if (pipe_ != INVALID_HANDLE_VALUE)
-            CloseHandle(pipe_);
-        if (event_)
-            CloseHandle(event_);
+    explicit CWindowsOpenSshAgent(std::function<bool()> bReady) : m_bReady(std::move(bReady))
+    {
     }
-    WindowsOpenSshAgent(const WindowsOpenSshAgent&) = delete;
-    WindowsOpenSshAgent& operator=(const WindowsOpenSshAgent&) = delete;
+    ~CWindowsOpenSshAgent()
+    {
+        if (m_hPipe != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(m_hPipe);
+        }
+        if (m_tEvent)
+        {
+            CloseHandle(m_tEvent);
+        }
+    }
+    CWindowsOpenSshAgent(const CWindowsOpenSshAgent &) = delete;
+    CWindowsOpenSshAgent &operator=(const CWindowsOpenSshAgent &) = delete;
 
-    int connect() {
-        if (!ready_())
+    int Connect()
+    {
+        if (!m_bReady())
+        {
             return LIBSSH2_ERROR_SOCKET_TIMEOUT;
+        }
         DWORD length = GetEnvironmentVariableW(L"SSH_AUTH_SOCK", nullptr, 0);
-        std::wstring path = L"\\\\.\\pipe\\openssh-ssh-agent";
-        if (length) {
+        std::wstring sPath = L"\\\\.\\pipe\\openssh-ssh-agent";
+        if (length)
+        {
             if (length > 32767)
+            {
                 return LIBSSH2_ERROR_INVAL;
-            path.resize(length);
-            const auto actual = GetEnvironmentVariableW(L"SSH_AUTH_SOCK", path.data(), length);
-            if (!actual || actual >= length)
+            }
+            sPath.resize(length);
+            const auto tActual = GetEnvironmentVariableW(L"SSH_AUTH_SOCK", sPath.data(), length);
+            if (!tActual || tActual >= length)
+            {
                 return LIBSSH2_ERROR_INVAL;
-            path.resize(actual);
+            }
+            sPath.resize(tActual);
         }
         // 限定本机 NPFS，避免 UNC 网络/磁盘设备的 CreateFile 绕过有界异步等待。
-        if (path.size() <= 9 || _wcsnicmp(path.c_str(), L"\\\\.\\pipe\\", 9) != 0)
+        if (sPath.size() <= 9 || _wcsnicmp(sPath.c_str(), L"\\\\.\\pipe\\", 9) != 0)
+        {
             return LIBSSH2_ERROR_INVAL;
-        const std::wstring_view name(path.data() + 9, path.size() - 9);
-        if (name.find_first_of(L"\\/") != std::wstring_view::npos || name == L"." || name == L"..")
+        }
+        const std::wstring_view sName(sPath.data() + 9, sPath.size() - 9);
+        if (sName.find_first_of(L"\\/") != std::wstring_view::npos || sName == L"." || sName == L"..")
+        {
             return LIBSSH2_ERROR_INVAL;
-        event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!event_)
+        }
+        m_tEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_tEvent)
+        {
             return LIBSSH2_ERROR_ALLOC;
-        while (ready_()) {
-            pipe_ =
-                CreateFileW(path.c_str(),
-                            GENERIC_READ | GENERIC_WRITE,
-                            0,
-                            nullptr,
-                            OPEN_EXISTING,
-                            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                            nullptr);
-            if (pipe_ != INVALID_HANDLE_VALUE)
+        }
+        while (m_bReady())
+        {
+            m_hPipe = CreateFileW(sPath.c_str(),
+                                  GENERIC_READ | GENERIC_WRITE,
+                                  0,
+                                  nullptr,
+                                  OPEN_EXISTING,
+                                  FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                                  nullptr);
+            if (m_hPipe != INVALID_HANDLE_VALUE)
+            {
                 return 0;
+            }
             if (GetLastError() != ERROR_PIPE_BUSY)
+            {
                 return LIBSSH2_ERROR_AGENT_PROTOCOL;
+            }
             // 没有管道实例时只等待一个短片段，不能使用库内固定1秒的同步等待。
-            (void)WaitNamedPipeW(path.c_str(), 20);
+            (void)WaitNamedPipeW(sPath.c_str(), 20);
         }
         return LIBSSH2_ERROR_SOCKET_TIMEOUT;
     }
 
-    int identities(std::vector<Bytes>& keys) {
-        const std::array<unsigned char, 1> request{11}; // SSH_AGENTC_REQUEST_IDENTITIES
-        Bytes reply;
-        if (const int result = Transact(request, reply); result != 0)
-            return result;
-        Reader reader{reply};
-        std::uint32_t count{};
-        if (!reader.byte(12) || !reader.number(count) || count > 1024)
-            return LIBSSH2_ERROR_AGENT_PROTOCOL;
-        keys.reserve(count);
-        while (count--) {
-            std::span<const unsigned char> key, comment;
-            if (!reader.string(key) || key.empty() || !reader.string(comment))
-                return LIBSSH2_ERROR_AGENT_PROTOCOL;
-            keys.emplace_back(key.begin(), key.end());
+    int Identities(std::vector<Bytes> &arKeys)
+    {
+        const std::array<unsigned char, 1> arRequest{11}; // SSH_AGENTC_REQUEST_IDENTITIES
+        Bytes tReply;
+        if (const int nResult = Transact(arRequest, tReply); nResult != 0)
+        {
+            return nResult;
         }
-        return reader.remaining.empty() ? 0 : LIBSSH2_ERROR_AGENT_PROTOCOL;
+        TReader tReader{tReply};
+        std::uint32_t nCount{};
+        if (!tReader.Byte(12) || !tReader.number(nCount) || nCount > 1024)
+        {
+            return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        }
+        arKeys.reserve(nCount);
+        while (nCount--)
+        {
+            std::span<const unsigned char> key, comment;
+            if (!tReader.string(key) || key.empty() || !tReader.string(comment))
+            {
+                return LIBSSH2_ERROR_AGENT_PROTOCOL;
+            }
+            arKeys.emplace_back(key.begin(), key.end());
+        }
+        return tReader.m_arRemaining.empty() ? 0 : LIBSSH2_ERROR_AGENT_PROTOCOL;
     }
 
-    struct SignContext {
-        WindowsOpenSshAgent& agent;
-        std::span<const unsigned char> key;
-        int error{};
+    struct TSignContext
+    {
+        CWindowsOpenSshAgent &m_tAgent;
+        std::span<const unsigned char> m_arKey;
+        int m_nError{};
     };
-    static int Sign(LIBSSH2_SESSION*,
-                    unsigned char** signature,
-                    std::size_t* signature_size,
-                    const unsigned char* data,
-                    std::size_t size,
-                    void** abstract) noexcept {
-        if (!abstract || !*abstract || !signature || !signature_size || (!data && size))
+    static int Sign(LIBSSH2_SESSION *,
+                    unsigned char **pSignature,
+                    std::size_t *pSignatureSize,
+                    const unsigned char *pData,
+                    std::size_t nSize,
+                    void **pAbstract) noexcept
+    {
+        if (!pAbstract || !*pAbstract || !pSignature || !pSignatureSize || (!pData && nSize))
+        {
             return LIBSSH2_ERROR_INVAL;
-        auto& context = *static_cast<SignContext*>(*abstract);
-        *signature = nullptr;
-        *signature_size = 0;
-        try {
-            Bytes value;
-            context.error = context.agent.SignData(context.key, {data, size}, value);
-            if (context.error)
-                return context.error;
-            auto* memory = static_cast<unsigned char*>(SessionAllocate(value.size(), nullptr));
-            if (!memory)
-                return context.error = LIBSSH2_ERROR_ALLOC;
-            std::memcpy(memory, value.data(), value.size());
-            *signature = memory;
-            *signature_size = value.size();
+        }
+        auto &tContext = *static_cast<TSignContext *>(*pAbstract);
+        *pSignature = nullptr;
+        *pSignatureSize = 0;
+        try
+        {
+            Bytes tValue;
+            tContext.m_nError = tContext.m_tAgent.SignData(tContext.m_arKey, {pData, nSize}, tValue);
+            if (tContext.m_nError)
+            {
+                return tContext.m_nError;
+            }
+            auto *pMemory = static_cast<unsigned char *>(SessionAllocate(tValue.size(), nullptr));
+            if (!pMemory)
+            {
+                return tContext.m_nError = LIBSSH2_ERROR_ALLOC;
+            }
+            std::memcpy(pMemory, tValue.data(), tValue.size());
+            *pSignature = pMemory;
+            *pSignatureSize = tValue.size();
             return 0;
-        } catch (const std::bad_alloc&) {
-            return context.error = LIBSSH2_ERROR_ALLOC;
-        } catch (...) {
-            return context.error = LIBSSH2_ERROR_AGENT_PROTOCOL;
+        }
+        catch (const std::bad_alloc &)
+        {
+            return tContext.m_nError = LIBSSH2_ERROR_ALLOC;
+        }
+        catch (...)
+        {
+            return tContext.m_nError = LIBSSH2_ERROR_AGENT_PROTOCOL;
         }
     }
 
 private:
-    static constexpr std::size_t maximum_message = 256 * 1024;
-    struct Reader {
-        std::span<const unsigned char> remaining;
-        bool byte(unsigned char expected) {
-            if (remaining.empty() || remaining.front() != expected)
+    static constexpr std::size_t nMaximumMessage = 256 * 1024;
+    struct TReader
+    {
+        std::span<const unsigned char> m_arRemaining;
+        bool Byte(unsigned char nExpected)
+        {
+            if (m_arRemaining.empty() || m_arRemaining.front() != nExpected)
+            {
                 return false;
-            remaining = remaining.subspan(1);
+            }
+            m_arRemaining = m_arRemaining.subspan(1);
             return true;
         }
-        bool number(std::uint32_t& result) {
-            if (remaining.size() < 4)
+        bool number(std::uint32_t &nResult)
+        {
+            if (m_arRemaining.size() < 4)
+            {
                 return false;
-            result = (static_cast<std::uint32_t>(remaining[0]) << 24) |
-                     (static_cast<std::uint32_t>(remaining[1]) << 16) |
-                     (static_cast<std::uint32_t>(remaining[2]) << 8) | remaining[3];
-            remaining = remaining.subspan(4);
+            }
+            nResult = (static_cast<std::uint32_t>(m_arRemaining[0]) << 24) |
+                      (static_cast<std::uint32_t>(m_arRemaining[1]) << 16) |
+                      (static_cast<std::uint32_t>(m_arRemaining[2]) << 8) | m_arRemaining[3];
+            m_arRemaining = m_arRemaining.subspan(4);
             return true;
         }
-        bool string(std::span<const unsigned char>& result) {
-            std::uint32_t size{};
-            if (!number(size) || size > remaining.size())
+        bool string(std::span<const unsigned char> &arResult)
+        {
+            std::uint32_t nSize{};
+            if (!number(nSize) || nSize > m_arRemaining.size())
+            {
                 return false;
-            result = remaining.first(size);
-            remaining = remaining.subspan(size);
+            }
+            arResult = m_arRemaining.first(nSize);
+            m_arRemaining = m_arRemaining.subspan(nSize);
             return true;
         }
     };
-    static std::string_view Text(std::span<const unsigned char> bytes) {
-        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    static std::string_view Text(std::span<const unsigned char> arBytes)
+    {
+        return {reinterpret_cast<const char *>(arBytes.data()), arBytes.size()};
     }
-    static void Number(Bytes& bytes, std::uint32_t value) {
-        for (int shift = 24; shift >= 0; shift -= 8)
-            bytes.push_back(static_cast<unsigned char>(value >> shift));
+    static void Number(Bytes &tBytes, std::uint32_t nValue)
+    {
+        for (int nShift = 24; nShift >= 0; nShift -= 8)
+        {
+            tBytes.push_back(static_cast<unsigned char>(nValue >> nShift));
+        }
     }
-    static void String(Bytes& bytes, std::span<const unsigned char> value) {
-        Number(bytes, static_cast<std::uint32_t>(value.size()));
-        bytes.insert(bytes.end(), value.begin(), value.end());
+    static void String(Bytes &tBytes, std::span<const unsigned char> arValue)
+    {
+        Number(tBytes, static_cast<std::uint32_t>(arValue.size()));
+        tBytes.insert(tBytes.end(), arValue.begin(), arValue.end());
     }
-    int Transfer(bool write, std::span<unsigned char> bytes) {
-        while (!bytes.empty()) {
-            if (!ready_())
+    int Transfer(bool bWrite, std::span<unsigned char> arBytes)
+    {
+        while (!arBytes.empty())
+        {
+            if (!m_bReady())
+            {
                 return LIBSSH2_ERROR_SOCKET_TIMEOUT;
-            ResetEvent(event_);
-            OVERLAPPED pending{};
-            pending.hEvent = event_;
-            DWORD count{};
-            const auto requested = static_cast<DWORD>(bytes.size());
-            const BOOL complete = write
-                                      ? WriteFile(pipe_, bytes.data(), requested, &count, &pending)
-                                      : ReadFile(pipe_, bytes.data(), requested, &count, &pending);
-            if (!complete) {
+            }
+            ResetEvent(m_tEvent);
+            OVERLAPPED tPending{};
+            tPending.hEvent = m_tEvent;
+            DWORD nCount{};
+            const auto tRequested = static_cast<DWORD>(arBytes.size());
+            const BOOL bComplete = bWrite ? WriteFile(m_hPipe, arBytes.data(), tRequested, &nCount, &tPending)
+                                          : ReadFile(m_hPipe, arBytes.data(), tRequested, &nCount, &tPending);
+            if (!bComplete)
+            {
                 if (GetLastError() != ERROR_IO_PENDING)
+                {
                     return LIBSSH2_ERROR_AGENT_PROTOCOL;
-                bool interrupted{};
-                for (;;) {
-                    if (!ready_()) {
-                        interrupted = true;
+                }
+                bool bInterrupted{};
+                for (;;)
+                {
+                    if (!m_bReady())
+                    {
+                        bInterrupted = true;
                         break;
                     }
-                    const DWORD wait = WaitForSingleObject(event_, 20);
-                    if (wait == WAIT_OBJECT_0)
+                    const DWORD nWait = WaitForSingleObject(m_tEvent, 20);
+                    if (nWait == WAIT_OBJECT_0)
+                    {
                         break;
-                    if (wait != WAIT_TIMEOUT) {
-                        interrupted = true;
+                    }
+                    if (nWait != WAIT_TIMEOUT)
+                    {
+                        bInterrupted = true;
                         break;
                     }
                 }
-                if (interrupted) {
-                    (void)CancelIoEx(pipe_, &pending);
+                if (bInterrupted)
+                {
+                    (void)CancelIoEx(m_hPipe, &tPending);
                     // 只针对本地 NPFS 的本次 OVERLAPPED 取消；回收前必须等内核
                     // 完成，不能把栈上 pending 或 bytes 提前释放。无需 Agent 回包。
-                    (void)GetOverlappedResult(pipe_, &pending, &count, TRUE);
+                    (void)GetOverlappedResult(m_hPipe, &tPending, &nCount, TRUE);
                     return LIBSSH2_ERROR_SOCKET_TIMEOUT;
                 }
-                if (!GetOverlappedResult(pipe_, &pending, &count, FALSE))
+                if (!GetOverlappedResult(m_hPipe, &tPending, &nCount, FALSE))
+                {
                     return LIBSSH2_ERROR_AGENT_PROTOCOL;
+                }
             }
-            if (!count || count > bytes.size())
+            if (!nCount || nCount > arBytes.size())
+            {
                 return LIBSSH2_ERROR_AGENT_PROTOCOL;
-            bytes = bytes.subspan(count);
+            }
+            arBytes = arBytes.subspan(nCount);
         }
         return 0;
     }
-    int Transact(std::span<const unsigned char> request, Bytes& response) {
-        if (request.empty() || request.size() > maximum_message)
+    int Transact(std::span<const unsigned char> arRequest, Bytes &tResponse)
+    {
+        if (arRequest.empty() || arRequest.size() > nMaximumMessage)
+        {
             return LIBSSH2_ERROR_AGENT_PROTOCOL;
-        Bytes frame;
-        frame.reserve(request.size() + 4);
-        Number(frame, static_cast<std::uint32_t>(request.size()));
-        frame.insert(frame.end(), request.begin(), request.end());
-        if (const int result = Transfer(true, frame); result != 0)
-            return result;
-        std::array<unsigned char, 4> header{};
-        if (const int result = Transfer(false, header); result != 0)
-            return result;
-        Reader reader{header};
-        std::uint32_t size{};
-        if (!reader.number(size) || !size || size > maximum_message)
+        }
+        Bytes tFrame;
+        tFrame.reserve(arRequest.size() + 4);
+        Number(tFrame, static_cast<std::uint32_t>(arRequest.size()));
+        tFrame.insert(tFrame.end(), arRequest.begin(), arRequest.end());
+        if (const int nResult = Transfer(true, tFrame); nResult != 0)
+        {
+            return nResult;
+        }
+        std::array<unsigned char, 4> arHeader{};
+        if (const int nResult = Transfer(false, arHeader); nResult != 0)
+        {
+            return nResult;
+        }
+        TReader tReader{arHeader};
+        std::uint32_t nSize{};
+        if (!tReader.number(nSize) || !nSize || nSize > nMaximumMessage)
+        {
             return LIBSSH2_ERROR_AGENT_PROTOCOL;
-        response.resize(size);
-        return Transfer(false, response);
+        }
+        tResponse.resize(nSize);
+        return Transfer(false, tResponse);
     }
-    int SignData(std::span<const unsigned char> key,
-                 std::span<const unsigned char> data,
-                 Bytes& signature) {
-        if (key.size() > maximum_message || data.size() > maximum_message ||
-            key.size() + data.size() > maximum_message - 13)
+    int SignData(std::span<const unsigned char> arKey, std::span<const unsigned char> arData, Bytes &tSignature)
+    {
+        if (arKey.size() > nMaximumMessage || arData.size() > nMaximumMessage ||
+            arKey.size() + arData.size() > nMaximumMessage - 13)
+        {
             return LIBSSH2_ERROR_AGENT_PROTOCOL;
+        }
         // RFC4252 规定签名内容包含完整 userauth 请求。由公开内容读取协商算法，
         // 无需访问 libssh2 session->userauth_pblc_method 等不稳定私有字段。
-        Reader payload{data};
+        TReader tPayload{arData};
         std::span<const unsigned char> session_id, user, service, method, algorithm, public_key;
-        if (!payload.string(session_id) || !payload.byte(50) || !payload.string(user) ||
-            !payload.string(service) || Text(service) != "ssh-connection" ||
-            !payload.string(method) || Text(method) != "publickey" || !payload.byte(1) ||
-            !payload.string(algorithm) || !payload.string(public_key) ||
-            !payload.remaining.empty() ||
-            !std::equal(public_key.begin(), public_key.end(), key.begin(), key.end()))
+        if (!tPayload.string(session_id) || !tPayload.Byte(50) || !tPayload.string(user) || !tPayload.string(service) ||
+            Text(service) != "ssh-connection" || !tPayload.string(method) || Text(method) != "publickey" ||
+            !tPayload.Byte(1) || !tPayload.string(algorithm) || !tPayload.string(public_key) ||
+            !tPayload.m_arRemaining.empty() ||
+            !std::equal(public_key.begin(), public_key.end(), arKey.begin(), arKey.end()))
+        {
             return LIBSSH2_ERROR_AGENT_PROTOCOL;
-        auto expected = std::string(Text(algorithm));
-        constexpr std::string_view certificate_suffix = "-cert-v01@openssh.com";
-        if (expected.ends_with(certificate_suffix)) {
-            expected.resize(expected.size() - certificate_suffix.size());
-            if (expected.starts_with("sk-"))
-                expected += "@openssh.com";
         }
-        const std::uint32_t flags = expected == "rsa-sha2-512"   ? 4U
-                                    : expected == "rsa-sha2-256" ? 2U
-                                                                 : 0U;
+        auto tExpected = std::string(Text(algorithm));
+        constexpr std::string_view sCertificateSuffix = "-cert-v01@openssh.com";
+        if (tExpected.ends_with(sCertificateSuffix))
+        {
+            tExpected.resize(tExpected.size() - sCertificateSuffix.size());
+            if (tExpected.starts_with("sk-"))
+            {
+                tExpected += "@openssh.com";
+            }
+        }
+        const std::uint32_t nFlags = tExpected == "rsa-sha2-512" ? 4U : tExpected == "rsa-sha2-256" ? 2U : 0U;
         Bytes request{13}, response; // SSH_AGENTC_SIGN_REQUEST
-        String(request, key);
-        String(request, data);
-        Number(request, flags);
-        if (const int result = Transact(request, response); result != 0)
-            return result;
+        String(request, arKey);
+        String(request, arData);
+        Number(request, nFlags);
+        if (const int nResult = Transact(request, response); nResult != 0)
+        {
+            return nResult;
+        }
         if (response.size() == 1 && response.front() == 5)
+        {
             return LIBSSH2_ERROR_AUTHENTICATION_FAILED;
-        Reader reply{response};
+        }
+        TReader tReply{response};
         std::span<const unsigned char> blob, signed_algorithm, value;
-        if (!reply.byte(14) || !reply.string(blob) || !reply.remaining.empty())
+        if (!tReply.Byte(14) || !tReply.string(blob) || !tReply.m_arRemaining.empty())
+        {
             return LIBSSH2_ERROR_AGENT_PROTOCOL;
-        Reader encoded{blob};
-        if (!encoded.string(signed_algorithm))
+        }
+        TReader tEncoded{blob};
+        if (!tEncoded.string(signed_algorithm))
+        {
             return LIBSSH2_ERROR_AGENT_PROTOCOL;
-        if (Text(signed_algorithm) != expected)
+        }
+        if (Text(signed_algorithm) != tExpected)
+        {
             return LIBSSH2_ERROR_ALGO_UNSUPPORTED;
-        const auto encoded_signature = encoded.remaining;
-        if (!encoded.string(value) || value.empty())
+        }
+        const auto tEncodedSignature = tEncoded.m_arRemaining;
+        if (!tEncoded.string(value) || value.empty())
+        {
             return LIBSSH2_ERROR_AGENT_PROTOCOL;
-        if (expected.starts_with("sk-")) {
+        }
+        if (tExpected.starts_with("sk-"))
+        {
             // FIDO 签名还包含 flags/counter，libssh2 的 SK 路径负责外层封装。
-            if (encoded.remaining.size() != 5)
+            if (tEncoded.m_arRemaining.size() != 5)
+            {
                 return LIBSSH2_ERROR_AGENT_PROTOCOL;
-            signature.assign(encoded_signature.begin(), encoded_signature.end());
-        } else {
-            if (!encoded.remaining.empty())
+            }
+            tSignature.assign(tEncodedSignature.begin(), tEncodedSignature.end());
+        }
+        else
+        {
+            if (!tEncoded.m_arRemaining.empty())
+            {
                 return LIBSSH2_ERROR_AGENT_PROTOCOL;
-            signature.assign(value.begin(), value.end());
+            }
+            tSignature.assign(value.begin(), value.end());
         }
         return 0;
     }
-    std::function<bool()> ready_;
-    HANDLE pipe_{INVALID_HANDLE_VALUE}, event_{};
+    std::function<bool()> m_bReady;
+    HANDLE m_hPipe{INVALID_HANDLE_VALUE}, m_tEvent{};
 };
 
-std::wstring widen_ascii(std::string_view text) {
-    return std::wstring(text.begin(), text.end());
+std::wstring WidenAscii(std::string_view sText)
+{
+    return std::wstring(sText.begin(), sText.end());
 }
 
-std::wstring libssh_error_message(LIBSSH2_SESSION* session, std::string_view operation, int code) {
-    char* detail = nullptr;
-    int detail_length = 0;
-    libssh2_session_last_error(session, &detail, &detail_length, 0);
-    std::string message(operation);
-    message += " failed (";
-    message += std::to_string(code);
-    message += ')';
-    if (detail != nullptr && detail_length > 0) {
-        message += ": ";
-        message.append(detail, static_cast<std::size_t>(detail_length));
+std::wstring LibsshErrorMessage(LIBSSH2_SESSION *pSession, std::string_view sOperation, int nCode)
+{
+    char *pDetail = nullptr;
+    int nDetailLength = 0;
+    libssh2_session_last_error(pSession, &pDetail, &nDetailLength, 0);
+    std::string sMessage(sOperation);
+    sMessage += " failed (";
+    sMessage += std::to_string(nCode);
+    sMessage += ')';
+    if (pDetail != nullptr && nDetailLength > 0)
+    {
+        sMessage += ": ";
+        sMessage.append(pDetail, static_cast<std::size_t>(nDetailLength));
     }
-    return widen_ascii(message);
+    return WidenAscii(sMessage);
 }
 
-ErrorCode map_error(int code) {
-    switch (code) {
+ErrorCode MapError(int nCode)
+{
+    switch (nCode)
+    {
     case LIBSSH2_ERROR_AUTHENTICATION_FAILED:
     case LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED:
         return ErrorCode::authentication_failed;
@@ -384,72 +508,96 @@ ErrorCode map_error(int code) {
     }
 }
 
-std::string path_utf8(const std::filesystem::path& path) {
-    const auto encoded = path.u8string();
-    return {reinterpret_cast<const char*>(encoded.data()), encoded.size()};
+std::string PathUtf8(const std::filesystem::path &sPath)
+{
+    const auto tEncoded = sPath.u8string();
+    return {reinterpret_cast<const char *>(tEncoded.data()), tEncoded.size()};
 }
 
-class WinsockRuntime {
+class CWinsockRuntime
+{
 public:
-    WinsockRuntime() {
-        WSADATA data{};
-        result_ = WSAStartup(MAKEWORD(2, 2), &data);
+    CWinsockRuntime()
+    {
+        WSADATA tData{};
+        m_nResult = WSAStartup(MAKEWORD(2, 2), &tData);
     }
-    ~WinsockRuntime() {
-        if (result_ == 0)
+    ~CWinsockRuntime()
+    {
+        if (m_nResult == 0)
+        {
             WSACleanup();
+        }
     }
-    int result() const noexcept {
-        return result_;
+    int result() const noexcept
+    {
+        return m_nResult;
     }
 
 private:
-    int result_{};
+    int m_nResult{};
 };
 
-WinsockRuntime& winsock_runtime() {
-    static WinsockRuntime runtime;
-    return runtime;
+CWinsockRuntime &winsock_runtime()
+{
+    static CWinsockRuntime tRuntime;
+    return tRuntime;
 }
 
-class Libssh2Runtime {
+class CLibssh2Runtime
+{
 public:
-    Libssh2Runtime() : result_(libssh2_init(0)) {}
-    ~Libssh2Runtime() {
-        if (result_ == 0)
-            libssh2_exit();
+    CLibssh2Runtime() : m_nResult(libssh2_init(0))
+    {
     }
-    int result() const noexcept {
-        return result_;
+    ~CLibssh2Runtime()
+    {
+        if (m_nResult == 0)
+        {
+            libssh2_exit();
+        }
+    }
+    int result() const noexcept
+    {
+        return m_nResult;
     }
 
 private:
-    int result_{};
+    int m_nResult{};
 };
 
-Libssh2Runtime& libssh2_runtime() {
-    static Libssh2Runtime runtime;
-    return runtime;
+CLibssh2Runtime &libssh2_runtime()
+{
+    static CLibssh2Runtime tRuntime;
+    return tRuntime;
 }
 
-std::string sha256_fingerprint(LIBSSH2_SESSION* session) {
-    const auto* digest = reinterpret_cast<const unsigned char*>(
-        libssh2_hostkey_hash(session, LIBSSH2_HOSTKEY_HASH_SHA256));
-    if (digest == nullptr)
+std::string Sha256Fingerprint(LIBSSH2_SESSION *pSession)
+{
+    const auto *pDigest =
+        reinterpret_cast<const unsigned char *>(libssh2_hostkey_hash(pSession, LIBSSH2_HOSTKEY_HASH_SHA256));
+    if (pDigest == nullptr)
+    {
         return {};
-    static constexpr char hex[] = "0123456789ABCDEF";
-    std::string result = "SHA256:";
-    for (std::size_t i = 0; i < 32; ++i) {
-        if (i != 0)
-            result += ':';
-        result += hex[digest[i] >> 4];
-        result += hex[digest[i] & 0x0f];
     }
-    return result;
+    static constexpr char chHex[] = "0123456789ABCDEF";
+    std::string sResult = "SHA256:";
+    for (std::size_t nI = 0; nI < 32; ++nI)
+    {
+        if (nI != 0)
+        {
+            sResult += ':';
+        }
+        sResult += chHex[pDigest[nI] >> 4];
+        sResult += chHex[pDigest[nI] & 0x0f];
+    }
+    return sResult;
 }
 
-int known_key_mask(int hostkey_type) {
-    switch (hostkey_type) {
+int KnownKeyMask(int nHostkeyType)
+{
+    switch (nHostkeyType)
+    {
     case LIBSSH2_HOSTKEY_TYPE_RSA:
         return LIBSSH2_KNOWNHOST_KEY_SSHRSA;
     case LIBSSH2_HOSTKEY_TYPE_DSS:
@@ -471,8 +619,10 @@ int known_key_mask(int hostkey_type) {
     }
 }
 
-std::string hostkey_algorithm(int hostkey_type) {
-    switch (hostkey_type) {
+std::string HostkeyAlgorithm(int nHostkeyType)
+{
+    switch (nHostkeyType)
+    {
     case LIBSSH2_HOSTKEY_TYPE_RSA:
         return "ssh-rsa";
     case LIBSSH2_HOSTKEY_TYPE_DSS:
@@ -498,7 +648,8 @@ std::string hostkey_algorithm(int hostkey_type) {
 
 } // namespace
 
-bool libssh2_enabled() noexcept {
+bool libssh2_enabled() noexcept
+{
 #ifdef SLINK_USE_LIBSSH2
     return true;
 #else
@@ -508,174 +659,226 @@ bool libssh2_enabled() noexcept {
 
 #ifndef SLINK_USE_LIBSSH2
 
-class SshSession::Impl {};
-class ShellChannel::Impl {};
-class AuxiliaryChannel::Impl {};
+class SshSession::Impl
+{
+};
+class ShellChannel::Impl
+{
+};
+class AuxiliaryChannel::Impl
+{
+};
 
-SshSession::SshSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+SshSession::SshSession(std::unique_ptr<Impl> pImpl) : m_pImpl(std::move(pImpl))
+{
+}
 SshSession::~SshSession() = default;
 
-Result<std::shared_ptr<SshSession>> SshSession::connect(SessionConfig, SocketWaitCallback) {
-    return unsupported_status();
+Result<std::shared_ptr<SshSession>> SshSession::connect(SessionConfig, SocketWaitCallback)
+{
+    return UnsupportedStatus();
 }
 
 Result<std::shared_ptr<SshSession>>
-SshSession::adopt_connected_socket(std::uintptr_t, bool, SessionConfig, SocketWaitCallback) {
-    return unsupported_status();
+SshSession::adopt_connected_socket(std::uintptr_t, bool, SessionConfig, SocketWaitCallback)
+{
+    return UnsupportedStatus();
 }
 
-Result<AsyncProgress> SshSession::advance_handshake() {
-    return unsupported_status();
+Result<AsyncProgress> SshSession::advance_handshake()
+{
+    return UnsupportedStatus();
 }
-WaitDirection SshSession::blocked_directions() const {
+WaitDirection SshSession::blocked_directions() const
+{
     return WaitDirection::none;
 }
-bool SshSession::handshake_complete() const noexcept {
+bool SshSession::handshake_complete() const noexcept
+{
     return false;
 }
-bool SshSession::authenticated() const noexcept {
+bool SshSession::authenticated() const noexcept
+{
     return false;
 }
 
-Result<HostKeyInfo> SshSession::inspect_known_host(const std::filesystem::path&) {
-    return unsupported_status();
+Result<HostKeyInfo> SshSession::inspect_known_host(const std::filesystem::path &)
+{
+    return UnsupportedStatus();
 }
-Status SshSession::accept_host_key(const std::filesystem::path&, bool) {
-    return unsupported_status();
+Status SshSession::accept_host_key(const std::filesystem::path &, bool)
+{
+    return UnsupportedStatus();
 }
-Status SshSession::authenticate(const PasswordAuth&) {
-    return unsupported_status();
+Status SshSession::authenticate(const PasswordAuth &)
+{
+    return UnsupportedStatus();
 }
-Status SshSession::authenticate(const PrivateKeyAuth&) {
-    return unsupported_status();
+Status SshSession::authenticate(const PrivateKeyAuth &)
+{
+    return UnsupportedStatus();
 }
-Status SshSession::authenticate(const AgentAuth&) {
-    return unsupported_status();
+Status SshSession::authenticate(const AgentAuth &)
+{
+    return UnsupportedStatus();
 }
-Status SshSession::authenticate(const AgentAuth&, std::chrono::milliseconds, OperationCancelled) {
-    return unsupported_status();
+Status SshSession::authenticate(const AgentAuth &, std::chrono::milliseconds, OperationCancelled)
+{
+    return UnsupportedStatus();
 }
-Status SshSession::authenticate(const KeyboardInteractiveAuth&) {
-    return unsupported_status();
+Status SshSession::authenticate(const KeyboardInteractiveAuth &)
+{
+    return UnsupportedStatus();
 }
-Result<std::unique_ptr<ShellChannel>>
-SshSession::open_shell(std::string, std::uint32_t, std::uint32_t) {
-    return unsupported_status();
+Result<std::unique_ptr<ShellChannel>> SshSession::open_shell(std::string, std::uint32_t, std::uint32_t)
+{
+    return UnsupportedStatus();
 }
-Result<std::unique_ptr<AuxiliaryChannel>> SshSession::create_auxiliary_channel(std::string) {
-    return unsupported_status();
+Result<std::unique_ptr<AuxiliaryChannel>> SshSession::create_auxiliary_channel(std::string)
+{
+    return UnsupportedStatus();
 }
-Result<AsyncProgress> SshSession::advance_auxiliary_cleanup() {
-    return unsupported_status();
+Result<AsyncProgress> SshSession::advance_auxiliary_cleanup()
+{
+    return UnsupportedStatus();
 }
-Result<CommandResult> SshSession::execute_command(std::string,
-                                                  std::size_t,
-                                                  std::chrono::milliseconds,
-                                                  OperationCancelled) {
-    return unsupported_status();
+Result<CommandResult>
+SshSession::execute_command(std::string, std::size_t, std::chrono::milliseconds, OperationCancelled)
+{
+    return UnsupportedStatus();
 }
-Result<std::unique_ptr<ShellChannel>> SshSession::open_pty_command(std::string,
-                                                                   std::uint32_t,
-                                                                   std::uint32_t,
-                                                                   std::string,
-                                                                   std::chrono::milliseconds,
-                                                                   OperationCancelled) {
-    return unsupported_status();
+Result<std::unique_ptr<ShellChannel>> SshSession::open_pty_command(
+    std::string, std::uint32_t, std::uint32_t, std::string, std::chrono::milliseconds, OperationCancelled)
+{
+    return UnsupportedStatus();
 }
-Result<std::shared_ptr<transfer::ISftpAdapter>> SshSession::create_sftp_adapter(std::string) {
-    return unsupported_status();
+Result<std::shared_ptr<transfer::ISftpAdapter>> SshSession::create_sftp_adapter(std::string)
+{
+    return UnsupportedStatus();
 }
-Status SshSession::configure_keepalive(std::chrono::seconds, bool) {
-    return unsupported_status();
+Status SshSession::configure_keepalive(std::chrono::seconds, bool)
+{
+    return UnsupportedStatus();
 }
-Status SshSession::send_keepalive() {
-    return unsupported_status();
+Status SshSession::send_keepalive()
+{
+    return UnsupportedStatus();
 }
-Result<AsyncProgress> SshSession::advance_keepalive() {
-    return unsupported_status();
+Result<AsyncProgress> SshSession::advance_keepalive()
+{
+    return UnsupportedStatus();
 }
-Status SshSession::abandon() {
-    return unsupported_status();
+Status SshSession::abandon()
+{
+    return UnsupportedStatus();
 }
-bool SshSession::native_closed() const noexcept {
+bool SshSession::native_closed() const noexcept
+{
     return true;
 }
-bool SshSession::is_owner_thread() const noexcept {
+bool SshSession::is_owner_thread() const noexcept
+{
     return false;
 }
-Status SshSession::disconnect() {
-    return unsupported_status();
+Status SshSession::disconnect()
+{
+    return UnsupportedStatus();
 }
-const SessionConfig& SshSession::config() const noexcept {
+const SessionConfig &SshSession::config() const noexcept
+{
     static const SessionConfig empty;
     return empty;
 }
-Status SshSession::set_socket_waiter(SocketWaitCallback) {
-    return unsupported_status();
+Status SshSession::set_socket_waiter(SocketWaitCallback)
+{
+    return UnsupportedStatus();
 }
-std::uintptr_t SshSession::native_socket() const noexcept {
+std::uintptr_t SshSession::native_socket() const noexcept
+{
     return 0;
 }
 
-ShellChannel::ShellChannel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ShellChannel::ShellChannel(std::unique_ptr<Impl> pImpl) : m_pImpl(std::move(pImpl))
+{
+}
 ShellChannel::~ShellChannel() = default;
-Result<ChannelIo> ShellChannel::read(std::span<std::byte>, bool) {
-    return unsupported_status();
+Result<ChannelIo> ShellChannel::read(std::span<std::byte>, bool)
+{
+    return UnsupportedStatus();
 }
-Result<ChannelIo> ShellChannel::write(std::span<const std::byte>) {
-    return unsupported_status();
+Result<ChannelIo> ShellChannel::write(std::span<const std::byte>)
+{
+    return UnsupportedStatus();
 }
-Status ShellChannel::resize_pty(std::uint32_t, std::uint32_t) {
-    return unsupported_status();
+Status ShellChannel::resize_pty(std::uint32_t, std::uint32_t)
+{
+    return UnsupportedStatus();
 }
-Result<AsyncProgress> ShellChannel::advance_resize_pty(std::uint32_t, std::uint32_t) {
-    return unsupported_status();
+Result<AsyncProgress> ShellChannel::advance_resize_pty(std::uint32_t, std::uint32_t)
+{
+    return UnsupportedStatus();
 }
-Status ShellChannel::send_eof() {
-    return unsupported_status();
+Status ShellChannel::send_eof()
+{
+    return UnsupportedStatus();
 }
-bool ShellChannel::eof() const {
+bool ShellChannel::eof() const
+{
     return true;
 }
-bool ShellChannel::belongs_to(const SshSession&) const noexcept {
+bool ShellChannel::belongs_to(const SshSession &) const noexcept
+{
     return false;
 }
 
-AuxiliaryChannel::AuxiliaryChannel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+AuxiliaryChannel::AuxiliaryChannel(std::unique_ptr<Impl> pImpl) : m_pImpl(std::move(pImpl))
+{
+}
 AuxiliaryChannel::~AuxiliaryChannel() = default;
-Result<AsyncProgress> AuxiliaryChannel::advance_open() {
-    return unsupported_status();
+Result<AsyncProgress> AuxiliaryChannel::advance_open()
+{
+    return UnsupportedStatus();
 }
-Result<ChannelIo> AuxiliaryChannel::read(std::span<std::byte>, bool) {
-    return unsupported_status();
+Result<ChannelIo> AuxiliaryChannel::read(std::span<std::byte>, bool)
+{
+    return UnsupportedStatus();
 }
-Result<ChannelIo> AuxiliaryChannel::write(std::span<const std::byte>) {
-    return unsupported_status();
+Result<ChannelIo> AuxiliaryChannel::write(std::span<const std::byte>)
+{
+    return UnsupportedStatus();
 }
-Status AuxiliaryChannel::request_close() {
-    return unsupported_status();
+Status AuxiliaryChannel::request_close()
+{
+    return UnsupportedStatus();
 }
-Result<AsyncProgress> AuxiliaryChannel::advance_close() {
-    return unsupported_status();
+Result<AsyncProgress> AuxiliaryChannel::advance_close()
+{
+    return UnsupportedStatus();
 }
-bool AuxiliaryChannel::opened() const {
+bool AuxiliaryChannel::opened() const
+{
     return false;
 }
-bool AuxiliaryChannel::closed() const {
+bool AuxiliaryChannel::closed() const
+{
     return true;
 }
-bool AuxiliaryChannel::busy() const {
+bool AuxiliaryChannel::busy() const
+{
     return false;
 }
-bool AuxiliaryChannel::rejected() const {
+bool AuxiliaryChannel::rejected() const
+{
     return false;
 }
 
 #else
 
-class SshSession::Impl {
+class SshSession::Impl
+{
 public:
-    enum class AuxiliaryPhase {
+    enum class AuxiliaryPhase
+    {
         unused,
         created,
         opening,
@@ -686,7 +889,8 @@ public:
         freeing,
         closed
     };
-    enum class AuxiliaryPending {
+    enum class AuxiliaryPending
+    {
         none,
         open,
         start,
@@ -697,1852 +901,2416 @@ public:
         close,
         free
     };
-    struct AuxiliarySlot {
-        LIBSSH2_CHANNEL* channel{};
-        std::string command;
-        std::string pending_write;
-        std::size_t pending_read_size{};
-        AuxiliaryPhase phase{AuxiliaryPhase::unused};
-        AuxiliaryPending pending{AuxiliaryPending::none};
-        bool retired{}, close_requested{}, parked{}, startup_rejected{};
+    struct TAuxiliarySlot
+    {
+        LIBSSH2_CHANNEL *m_pChannel{};
+        std::string m_sCommand;
+        std::string m_sPendingWrite;
+        std::size_t m_nPendingReadSize{};
+        AuxiliaryPhase m_tPhase{AuxiliaryPhase::unused};
+        AuxiliaryPending m_tPending{AuxiliaryPending::none};
+        bool m_bRetired{};
+        bool m_tCloseRequested{};
+        bool m_bParked{};
+        bool m_bStartupRejected{};
     };
 
-    Impl(SOCKET socket_value,
-         bool owns,
-         SessionConfig session_config,
-         SocketWaitCallback socket_wait)
-        : socket(socket_value), owns_socket(owns), config(std::move(session_config)),
-          wait(std::move(socket_wait)), owner(std::this_thread::get_id()) {
+    Impl(SOCKET hSocketValue, bool bOwns, SessionConfig tSessionConfig, SocketWaitCallback tSocketWait)
+        : m_hSocket(hSocketValue), m_bOwnsSocket(bOwns), m_tConfig(std::move(tSessionConfig)),
+          m_tWait(std::move(tSocketWait)), m_tOwner(std::this_thread::get_id())
+    {
         session = libssh2_session_init_ex(SessionAllocate, SessionRelease, SessionReallocate, this);
         if (session != nullptr)
+        {
             libssh2_session_set_blocking(session, 0);
-        if (!wait) {
-            wait = [this](WaitDirection directions, std::chrono::milliseconds timeout) {
-                fd_set reads;
-                fd_set writes;
-                FD_ZERO(&reads);
-                FD_ZERO(&writes);
-                if (has_direction(directions, WaitDirection::read))
-                    FD_SET(socket, &reads);
-                if (has_direction(directions, WaitDirection::write))
-                    FD_SET(socket, &writes);
-                timeval value{static_cast<long>(timeout.count() / 1000),
-                              static_cast<long>((timeout.count() % 1000) * 1000)};
-                const auto result = select(0, &reads, &writes, nullptr, &value);
-                return result > 0;
+        }
+        if (!m_tWait)
+        {
+            m_tWait = [this](WaitDirection tDirections, std::chrono::milliseconds tTimeout)
+            {
+                fd_set tReads;
+                fd_set tWrites;
+                FD_ZERO(&tReads);
+                FD_ZERO(&tWrites);
+                if (has_direction(tDirections, WaitDirection::read))
+                {
+                    FD_SET(m_hSocket, &tReads);
+                }
+                if (has_direction(tDirections, WaitDirection::write))
+                {
+                    FD_SET(m_hSocket, &tWrites);
+                }
+                timeval tValue{static_cast<long>(tTimeout.count() / 1000),
+                               static_cast<long>((tTimeout.count() % 1000) * 1000)};
+                const auto tResult = select(0, &tReads, &tWrites, nullptr, &tValue);
+                return tResult > 0;
             };
         }
     }
 
-    ~Impl() {
-        if (owner == std::this_thread::get_id()) {
-            try {
-                (void)abandon_native();
-            } catch (...) {
-                OutputDebugStringW(L"SLink SSH: exception during native finalization.\n");
-                if (socket != INVALID_SOCKET)
-                    shutdown(socket, SD_BOTH);
+    ~Impl()
+    {
+        if (m_tOwner == std::this_thread::get_id())
+        {
+            try
+            {
+                (void)AbandonNative();
             }
-        } else if (session != nullptr) {
+            catch (...)
+            {
+                core::LogWarn(L"SLink SSH: exception during native finalization.\n");
+                if (m_hSocket != INVALID_SOCKET)
+                {
+                    shutdown(m_hSocket, SD_BOTH);
+                }
+            }
+        }
+        else if (session != nullptr)
+        {
             // An invalid final owner must not enter libssh2 on the UI thread.
             // Report a fixed diagnostic and leak rather than fake safe cleanup.
-            OutputDebugStringW(L"SLink SSH: native finalization skipped on non-owner thread.\n");
-            if (socket != INVALID_SOCKET)
-                shutdown(socket, SD_BOTH);
+            core::LogWarn(L"SLink SSH: native finalization skipped on non-owner thread.\n");
+            if (m_hSocket != INVALID_SOCKET)
+            {
+                shutdown(m_hSocket, SD_BOTH);
+            }
         }
-        for (auto& slot : auxiliaries) {
-            clear_auxiliary_buffers(slot);
+        for (auto &tSlot : m_arAuxiliaries)
+        {
+            ClearAuxiliaryBuffers(tSlot);
         }
-        if (owns_socket && socket != INVALID_SOCKET)
-            closesocket(socket);
+        if (m_bOwnsSocket && m_hSocket != INVALID_SOCKET)
+        {
+            closesocket(m_hSocket);
+        }
     }
 
-    Status require_owner() const {
-        if (owner != std::this_thread::get_id()) {
+    Status RequireOwner() const
+    {
+        if (m_tOwner != std::this_thread::get_id())
+        {
             return {ErrorCode::invalid_argument, L"SSH session accessed from a non-owning thread."};
         }
-        if (disconnected) {
+        if (m_bDisconnected)
+        {
             return {ErrorCode::network_error, L"SSH session is disconnected."};
         }
         return Status::ok();
     }
 
-    Status abandon_native() {
-        std::scoped_lock lock(auxiliary_mutex);
+    Status AbandonNative()
+    {
+        std::scoped_lock tLock(m_tAuxiliaryMutex);
         // A borrowed descriptor may have been closed and reused by its owner
         // since the first final boundary. Never touch it on a repeated call.
-        if (destroy_attempted)
-            return destroy_status;
-        destroy_attempted = true;
-        disconnected = true;
-        authenticated = false;
-        handshake_done = false;
-        const auto final_socket = std::exchange(socket, INVALID_SOCKET);
-        if (final_socket != INVALID_SOCKET) {
-            shutdown(final_socket, SD_BOTH);
-            if (owns_socket)
-                closesocket(final_socket);
+        if (m_bDestroyAttempted)
+        {
+            return m_tDestroyStatus;
+        }
+        m_bDestroyAttempted = true;
+        m_bDisconnected = true;
+        m_bAuthenticated = false;
+        m_bHandshakeDone = false;
+        const auto tFinalSocket = std::exchange(m_hSocket, INVALID_SOCKET);
+        if (tFinalSocket != INVALID_SOCKET)
+        {
+            shutdown(tFinalSocket, SD_BOTH);
+            if (m_bOwnsSocket)
+            {
+                closesocket(tFinalSocket);
+            }
         }
         if (!session)
+        {
             return Status::ok();
+        }
         // 固定失败状态在构造 native 会话前已分配；物理回收边界不得先分配诊断字符串，
         // 否则 bad_alloc 会留下 destroy_attempted=true 却从未释放的 native Session。
-        const int result = slink_ssh_session_destroy(session);
-        if (result != 0) {
-            OutputDebugStringW(
-                L"SLink SSH: native finalization failed; transport cannot be reused.\n");
-            return destroy_status;
+        const int nResult = slink_ssh_session_destroy(session);
+        if (nResult != 0)
+        {
+            core::LogWarn(L"SLink SSH: native finalization failed; transport cannot be reused.\n");
+            return m_tDestroyStatus;
         }
         session = nullptr;
-        keepalive_pending = -1;
-        for (auto& slot : auxiliaries) {
-            if (slot.phase == AuxiliaryPhase::unused)
+        m_nKeepalivePending = -1;
+        for (auto &tSlot : m_arAuxiliaries)
+        {
+            if (tSlot.m_tPhase == AuxiliaryPhase::unused)
+            {
                 continue;
-            slot.channel = nullptr;
-            slot.pending = AuxiliaryPending::none;
-            slot.phase = AuxiliaryPhase::closed;
-            clear_auxiliary_buffers(slot);
+            }
+            tSlot.m_pChannel = nullptr;
+            tSlot.m_tPending = AuxiliaryPending::none;
+            tSlot.m_tPhase = AuxiliaryPhase::closed;
+            ClearAuxiliaryBuffers(tSlot);
         }
-        auxiliary_open_slot = nullptr;
-        destroy_status = Status::ok();
+        m_pAuxiliaryOpenSlot = nullptr;
+        m_tDestroyStatus = Status::ok();
         return Status::ok();
     }
 
-    WaitDirection directions() const {
+    WaitDirection Directions() const
+    {
         if (session == nullptr)
+        {
             return WaitDirection::none;
-        const auto mask = libssh2_session_block_directions(session);
-        auto result = WaitDirection::none;
-        if ((mask & LIBSSH2_SESSION_BLOCK_INBOUND) != 0)
-            result = result | WaitDirection::read;
-        if ((mask & LIBSSH2_SESSION_BLOCK_OUTBOUND) != 0)
-            result = result | WaitDirection::write;
-        return result;
+        }
+        const auto tMask = libssh2_session_block_directions(session);
+        auto tResult = WaitDirection::none;
+        if ((tMask & LIBSSH2_SESSION_BLOCK_INBOUND) != 0)
+        {
+            tResult = tResult | WaitDirection::read;
+        }
+        if ((tMask & LIBSSH2_SESSION_BLOCK_OUTBOUND) != 0)
+        {
+            tResult = tResult | WaitDirection::write;
+        }
+        return tResult;
     }
 
-    int retry(const std::function<int()>& operation) {
-        for (;;) {
-            const auto result = operation();
-            if (result != LIBSSH2_ERROR_EAGAIN)
-                return result;
-            if (!wait(directions(), config.io_timeout))
+    int Retry(const std::function<int()> &nOperation)
+    {
+        for (;;)
+        {
+            const auto tResult = nOperation();
+            if (tResult != LIBSSH2_ERROR_EAGAIN)
+            {
+                return tResult;
+            }
+            if (!m_tWait(Directions(), m_tConfig.io_timeout))
+            {
                 return LIBSSH2_ERROR_SOCKET_TIMEOUT;
+            }
         }
     }
 
-    template <typename T> T* retry_pointer(const std::function<T*()>& operation) {
-        for (;;) {
-            if (auto* result = operation(); result != nullptr)
-                return result;
+    template <typename T> T *RetryPointer(const std::function<T *()> &tOperation)
+    {
+        for (;;)
+        {
+            if (auto *pResult = tOperation(); pResult != nullptr)
+            {
+                return pResult;
+            }
             if (libssh2_session_last_errno(session) != LIBSSH2_ERROR_EAGAIN)
+            {
                 return nullptr;
-            if (!wait(directions(), config.io_timeout))
+            }
+            if (!m_tWait(Directions(), m_tConfig.io_timeout))
+            {
                 return nullptr;
+            }
         }
     }
 
-    Status result_status(std::string_view operation, int result) const {
-        if (result == 0)
+    Status ResultStatus(std::string_view sOperation, int nResult) const
+    {
+        if (nResult == 0)
+        {
             return Status::ok();
-        return {map_error(result), libssh_error_message(session, operation, result)};
+        }
+        return {MapError(nResult), LibsshErrorMessage(session, sOperation, nResult)};
     }
 
-    void abort_transport() noexcept {
+    void AbortTransport() noexcept
+    {
         // 打断 EAGAIN 期间状态机时不能继续复用同一会话。shutdown 不转移 socket 所有权，
         // 外部 take_ownership=false 的调用方仍负责 close；会话自己只标记不可再用。
-        disconnected = true;
-        authenticated = false;
-        if (socket != INVALID_SOCKET)
-            shutdown(socket, SD_BOTH);
+        m_bDisconnected = true;
+        m_bAuthenticated = false;
+        if (m_hSocket != INVALID_SOCKET)
+        {
+            shutdown(m_hSocket, SD_BOTH);
+        }
     }
 
-    void release_channel(LIBSSH2_CHANNEL* channel) noexcept {
-        if (!channel || !session || destroy_attempted || owner != std::this_thread::get_id())
+    void ReleaseChannel(LIBSSH2_CHANNEL *pChannel) noexcept
+    {
+        if (!pChannel || !session || m_bDestroyAttempted || m_tOwner != std::this_thread::get_id())
+        {
             return;
-        int result = libssh2_channel_free(channel);
-        if (result == LIBSSH2_ERROR_EAGAIN) {
+        }
+        int nResult = libssh2_channel_free(pChannel);
+        if (nResult == LIBSSH2_ERROR_EAGAIN)
+        {
             // 不能把一次非阻塞 free 当成完成。关闭传输后 close 的发送会快速失败，
             // libssh2 随即释放通道；禁止为了析构等待一个已取消的 Reactor 任务。
-            abort_transport();
-            result = libssh2_channel_free(channel);
-            if (result == LIBSSH2_ERROR_EAGAIN) {
+            AbortTransport();
+            nResult = libssh2_channel_free(pChannel);
+            if (nResult == LIBSSH2_ERROR_EAGAIN)
+            {
                 // 防御异常后端：剩余通道仍由 LIBSSH2_SESSION 列表持有，父会话析构
                 // 会在已 shutdown 的传输上回收；绝不重试一个已经成功 free 的指针。
                 libssh2_session_set_blocking(session, 1);
                 libssh2_session_set_timeout(session, 50);
-                (void)libssh2_channel_free(channel);
+                (void)libssh2_channel_free(pChannel);
                 libssh2_session_set_blocking(session, 0);
             }
         }
     }
 
-    static void clear_auxiliary_write(AuxiliarySlot& slot) noexcept {
-        if (!slot.pending_write.empty())
-            SecureZeroMemory(slot.pending_write.data(), slot.pending_write.size());
-        slot.pending_write.clear();
+    static void ClearAuxiliaryWrite(TAuxiliarySlot &tSlot) noexcept
+    {
+        if (!tSlot.m_sPendingWrite.empty())
+        {
+            SecureZeroMemory(tSlot.m_sPendingWrite.data(), tSlot.m_sPendingWrite.size());
+        }
+        tSlot.m_sPendingWrite.clear();
     }
 
-    static void clear_auxiliary_buffers(AuxiliarySlot& slot) noexcept {
-        clear_auxiliary_write(slot);
-        if (!slot.command.empty())
-            SecureZeroMemory(slot.command.data(), slot.command.size());
-        slot.command.clear();
+    static void ClearAuxiliaryBuffers(TAuxiliarySlot &tSlot) noexcept
+    {
+        ClearAuxiliaryWrite(tSlot);
+        if (!tSlot.m_sCommand.empty())
+        {
+            SecureZeroMemory(tSlot.m_sCommand.data(), tSlot.m_sCommand.size());
+        }
+        tSlot.m_sCommand.clear();
     }
 
-    Status auxiliary_error(int result) const {
+    Status AuxiliaryError(int nResult) const
+    {
         // Never include helper commands, nonces, payloads or remote diagnostics.
-        return {map_error(result), L"Auxiliary SSH channel operation failed."};
+        return {MapError(nResult), L"Auxiliary SSH channel operation failed."};
     }
 
-    AsyncProgress auxiliary_progress() const {
-        return {AsyncState::would_block, directions()};
+    AsyncProgress AuxiliaryProgress() const
+    {
+        return {AsyncState::would_block, Directions()};
     }
 
-    Result<AsyncProgress> advance_auxiliary_open(AuxiliarySlot& slot) {
-        if (slot.phase == AuxiliaryPhase::open)
+    Result<AsyncProgress> AdvanceAuxiliaryOpen(TAuxiliarySlot &tSlot)
+    {
+        if (tSlot.m_tPhase == AuxiliaryPhase::open)
+        {
             return AsyncProgress{};
-        if (slot.phase == AuxiliaryPhase::created || slot.phase == AuxiliaryPhase::opening) {
+        }
+        if (tSlot.m_tPhase == AuxiliaryPhase::created || tSlot.m_tPhase == AuxiliaryPhase::opening)
+        {
             // libssh2's open_state is session-wide, not channel-local.
-            if (auxiliary_open_slot && auxiliary_open_slot != &slot)
+            if (m_pAuxiliaryOpenSlot && m_pAuxiliaryOpenSlot != &tSlot)
+            {
                 return Status{ErrorCode::conflict, L"Another auxiliary channel is opening."};
-            auxiliary_open_slot = &slot;
-            slot.phase = AuxiliaryPhase::opening;
-            auto* channel = libssh2_channel_open_session(session);
-            if (!channel) {
-                const auto result = libssh2_session_last_errno(session);
-                if (result == LIBSSH2_ERROR_EAGAIN) {
-                    slot.pending = AuxiliaryPending::open;
-                    return auxiliary_progress();
+            }
+            m_pAuxiliaryOpenSlot = &tSlot;
+            tSlot.m_tPhase = AuxiliaryPhase::opening;
+            auto *pChannel = libssh2_channel_open_session(session);
+            if (!pChannel)
+            {
+                const auto tResult = libssh2_session_last_errno(session);
+                if (tResult == LIBSSH2_ERROR_EAGAIN)
+                {
+                    tSlot.m_tPending = AuxiliaryPending::open;
+                    return AuxiliaryProgress();
                 }
-                auxiliary_open_slot = nullptr;
-                slot.pending = AuxiliaryPending::none;
-                slot.phase = AuxiliaryPhase::closed;
+                m_pAuxiliaryOpenSlot = nullptr;
+                tSlot.m_tPending = AuxiliaryPending::none;
+                tSlot.m_tPhase = AuxiliaryPhase::closed;
                 // Fixed libssh2 1.11.1 maps SSH_MSG_CHANNEL_OPEN_FAILURE here
                 // only after freeing its open_channel and resetting open_state.
                 // Native transport/protocol errors do not prove this boundary.
-                slot.startup_rejected = result == LIBSSH2_ERROR_CHANNEL_FAILURE;
-                return auxiliary_error(result ? result : LIBSSH2_ERROR_PROTO);
+                tSlot.m_bStartupRejected = tResult == LIBSSH2_ERROR_CHANNEL_FAILURE;
+                return AuxiliaryError(tResult ? tResult : LIBSSH2_ERROR_PROTO);
             }
-            auxiliary_open_slot = nullptr;
-            slot.channel = channel;
-            slot.pending = AuxiliaryPending::none;
-            slot.phase = slot.close_requested ? AuxiliaryPhase::eof : AuxiliaryPhase::starting;
+            m_pAuxiliaryOpenSlot = nullptr;
+            tSlot.m_pChannel = pChannel;
+            tSlot.m_tPending = AuxiliaryPending::none;
+            tSlot.m_tPhase = tSlot.m_tCloseRequested ? AuxiliaryPhase::eof : AuxiliaryPhase::starting;
             return AsyncProgress{AsyncState::would_block, WaitDirection::none};
         }
-        if (slot.phase != AuxiliaryPhase::starting)
-            return Status{ErrorCode::conflict,
-                          L"Auxiliary channel cannot be opened in this state."};
-        const auto result =
-            libssh2_channel_process_startup(slot.channel,
-                                            "exec",
-                                            4,
-                                            slot.command.data(),
-                                            static_cast<unsigned>(slot.command.size()));
-        if (result == LIBSSH2_ERROR_EAGAIN) {
-            slot.pending = AuxiliaryPending::start;
-            return auxiliary_progress();
+        if (tSlot.m_tPhase != AuxiliaryPhase::starting)
+        {
+            return Status{ErrorCode::conflict, L"Auxiliary channel cannot be opened in this state."};
         }
-        slot.pending = AuxiliaryPending::none;
-        if (result != 0) {
-            slot.startup_rejected = result == LIBSSH2_ERROR_CHANNEL_REQUEST_DENIED;
-            slot.phase = AuxiliaryPhase::eof;
-            slot.close_requested = true;
-            return auxiliary_error(result);
+        const auto tResult = libssh2_channel_process_startup(
+            tSlot.m_pChannel, "exec", 4, tSlot.m_sCommand.data(), static_cast<unsigned>(tSlot.m_sCommand.size()));
+        if (tResult == LIBSSH2_ERROR_EAGAIN)
+        {
+            tSlot.m_tPending = AuxiliaryPending::start;
+            return AuxiliaryProgress();
         }
-        slot.phase = slot.close_requested ? AuxiliaryPhase::eof : AuxiliaryPhase::open;
-        return slot.close_requested ? AsyncProgress{AsyncState::would_block, WaitDirection::none}
-                                    : AsyncProgress{};
+        tSlot.m_tPending = AuxiliaryPending::none;
+        if (tResult != 0)
+        {
+            tSlot.m_bStartupRejected = tResult == LIBSSH2_ERROR_CHANNEL_REQUEST_DENIED;
+            tSlot.m_tPhase = AuxiliaryPhase::eof;
+            tSlot.m_tCloseRequested = true;
+            return AuxiliaryError(tResult);
+        }
+        tSlot.m_tPhase = tSlot.m_tCloseRequested ? AuxiliaryPhase::eof : AuxiliaryPhase::open;
+        return tSlot.m_tCloseRequested ? AsyncProgress{AsyncState::would_block, WaitDirection::none} : AsyncProgress{};
     }
 
-    Result<AsyncProgress> advance_auxiliary_close(AuxiliarySlot& slot) {
-        slot.close_requested = true;
-        if (slot.parked)
-            return Status{ErrorCode::protocol_error,
-                          L"Auxiliary channel is retained until session teardown."};
-        if (slot.phase == AuxiliaryPhase::closed)
-            return AsyncProgress{};
-        if (slot.phase == AuxiliaryPhase::created ||
-            (slot.phase == AuxiliaryPhase::starting && slot.pending == AuxiliaryPending::none)) {
-            slot.phase = slot.channel ? AuxiliaryPhase::eof : AuxiliaryPhase::closed;
-            return slot.channel ? AsyncProgress{AsyncState::would_block, WaitDirection::none}
-                                : AsyncProgress{};
+    Result<AsyncProgress> AdvanceAuxiliaryClose(TAuxiliarySlot &tSlot)
+    {
+        tSlot.m_tCloseRequested = true;
+        if (tSlot.m_bParked)
+        {
+            return Status{ErrorCode::protocol_error, L"Auxiliary channel is retained until session teardown."};
         }
-        if (slot.phase == AuxiliaryPhase::opening || slot.phase == AuxiliaryPhase::starting)
-            return advance_auxiliary_open(slot); // Finish the exact in-flight operation first.
-        if (slot.phase == AuxiliaryPhase::open) {
-            if (slot.pending == AuxiliaryPending::write) {
-                const auto result = libssh2_channel_write_ex(
-                    slot.channel, 0, slot.pending_write.data(), slot.pending_write.size());
-                if (result == LIBSSH2_ERROR_EAGAIN)
-                    return auxiliary_progress();
-                clear_auxiliary_write(slot);
-                slot.pending = AuxiliaryPending::none;
-                if (result < 0) {
-                    slot.parked = true;
-                    return auxiliary_error(static_cast<int>(result));
+        if (tSlot.m_tPhase == AuxiliaryPhase::closed)
+        {
+            return AsyncProgress{};
+        }
+        if (tSlot.m_tPhase == AuxiliaryPhase::created ||
+            (tSlot.m_tPhase == AuxiliaryPhase::starting && tSlot.m_tPending == AuxiliaryPending::none))
+        {
+            tSlot.m_tPhase = tSlot.m_pChannel ? AuxiliaryPhase::eof : AuxiliaryPhase::closed;
+            return tSlot.m_pChannel ? AsyncProgress{AsyncState::would_block, WaitDirection::none} : AsyncProgress{};
+        }
+        if (tSlot.m_tPhase == AuxiliaryPhase::opening || tSlot.m_tPhase == AuxiliaryPhase::starting)
+        {
+            return AdvanceAuxiliaryOpen(tSlot); // Finish the exact in-flight operation first.
+        }
+        if (tSlot.m_tPhase == AuxiliaryPhase::open)
+        {
+            if (tSlot.m_tPending == AuxiliaryPending::write)
+            {
+                const auto tResult = libssh2_channel_write_ex(
+                    tSlot.m_pChannel, 0, tSlot.m_sPendingWrite.data(), tSlot.m_sPendingWrite.size());
+                if (tResult == LIBSSH2_ERROR_EAGAIN)
+                {
+                    return AuxiliaryProgress();
                 }
-                slot.phase = AuxiliaryPhase::eof;
+                ClearAuxiliaryWrite(tSlot);
+                tSlot.m_tPending = AuxiliaryPending::none;
+                if (tResult < 0)
+                {
+                    tSlot.m_bParked = true;
+                    return AuxiliaryError(static_cast<int>(tResult));
+                }
+                tSlot.m_tPhase = AuxiliaryPhase::eof;
                 return AsyncProgress{AsyncState::would_block, WaitDirection::none};
             }
-            if (slot.pending == AuxiliaryPending::read_out ||
-                slot.pending == AuxiliaryPending::read_err) {
-                std::array<char, 64 * 1024> discarded{};
-                const auto result = libssh2_channel_read_ex(
-                    slot.channel,
-                    slot.pending == AuxiliaryPending::read_err ? SSH_EXTENDED_DATA_STDERR : 0,
-                    discarded.data(),
-                    slot.pending_read_size);
-                SecureZeroMemory(discarded.data(), discarded.size());
-                if (result == LIBSSH2_ERROR_EAGAIN) {
-                    if (directions() != WaitDirection::read)
-                        return auxiliary_progress();
+            if (tSlot.m_tPending == AuxiliaryPending::read_out || tSlot.m_tPending == AuxiliaryPending::read_err)
+            {
+                std::array<char, 64 * 1024> arDiscarded{};
+                const auto tResult = libssh2_channel_read_ex(
+                    tSlot.m_pChannel,
+                    tSlot.m_tPending == AuxiliaryPending::read_err ? SSH_EXTENDED_DATA_STDERR : 0,
+                    arDiscarded.data(),
+                    tSlot.m_nPendingReadSize);
+                SecureZeroMemory(arDiscarded.data(), arDiscarded.size());
+                if (tResult == LIBSSH2_ERROR_EAGAIN)
+                {
+                    if (Directions() != WaitDirection::read)
+                    {
+                        return AuxiliaryProgress();
+                    }
                     // Window adjustment has finished; a plain read wait does
                     // not retain a native packet and can yield to EOF/close.
-                    slot.pending = AuxiliaryPending::none;
-                    slot.phase = AuxiliaryPhase::eof;
+                    tSlot.m_tPending = AuxiliaryPending::none;
+                    tSlot.m_tPhase = AuxiliaryPhase::eof;
                     return AsyncProgress{AsyncState::would_block, WaitDirection::none};
                 }
-                slot.pending = AuxiliaryPending::none;
-                if (result < 0) {
-                    slot.parked = true;
-                    return auxiliary_error(static_cast<int>(result));
+                tSlot.m_tPending = AuxiliaryPending::none;
+                if (tResult < 0)
+                {
+                    tSlot.m_bParked = true;
+                    return AuxiliaryError(static_cast<int>(tResult));
                 }
-                slot.phase = AuxiliaryPhase::eof;
+                tSlot.m_tPhase = AuxiliaryPhase::eof;
                 return AsyncProgress{AsyncState::would_block, WaitDirection::none};
             }
-            slot.phase = AuxiliaryPhase::eof;
+            tSlot.m_tPhase = AuxiliaryPhase::eof;
         }
-        int result{};
-        switch (slot.phase) {
+        int nResult{};
+        switch (tSlot.m_tPhase)
+        {
         case AuxiliaryPhase::eof:
-            result = libssh2_channel_send_eof(slot.channel);
-            slot.pending = AuxiliaryPending::eof;
+            nResult = libssh2_channel_send_eof(tSlot.m_pChannel);
+            tSlot.m_tPending = AuxiliaryPending::eof;
             break;
         case AuxiliaryPhase::closing:
-            result = libssh2_channel_close(slot.channel);
-            slot.pending = AuxiliaryPending::close;
+            nResult = libssh2_channel_close(tSlot.m_pChannel);
+            tSlot.m_tPending = AuxiliaryPending::close;
             break;
         case AuxiliaryPhase::freeing:
-            result = libssh2_channel_free(slot.channel);
-            slot.pending = AuxiliaryPending::free;
+            nResult = libssh2_channel_free(tSlot.m_pChannel);
+            tSlot.m_tPending = AuxiliaryPending::free;
             break;
         default:
             return Status{ErrorCode::conflict, L"Invalid auxiliary close state."};
         }
-        if (result == LIBSSH2_ERROR_EAGAIN)
-            return auxiliary_progress();
-        slot.pending = AuxiliaryPending::none;
-        if (result != 0) {
-            // Do not retry an uncertain hard failure or abort the shared transport.
-            slot.parked = true;
-            return auxiliary_error(result);
+        if (nResult == LIBSSH2_ERROR_EAGAIN)
+        {
+            return AuxiliaryProgress();
         }
-        if (slot.phase == AuxiliaryPhase::eof)
-            slot.phase = AuxiliaryPhase::closing;
-        else if (slot.phase == AuxiliaryPhase::closing)
-            slot.phase = AuxiliaryPhase::freeing;
-        else {
-            slot.channel = nullptr;
-            slot.phase = AuxiliaryPhase::closed;
-            clear_auxiliary_write(slot);
+        tSlot.m_tPending = AuxiliaryPending::none;
+        if (nResult != 0)
+        {
+            // Do not retry an uncertain hard failure or abort the shared transport.
+            tSlot.m_bParked = true;
+            return AuxiliaryError(nResult);
+        }
+        if (tSlot.m_tPhase == AuxiliaryPhase::eof)
+        {
+            tSlot.m_tPhase = AuxiliaryPhase::closing;
+        }
+        else if (tSlot.m_tPhase == AuxiliaryPhase::closing)
+        {
+            tSlot.m_tPhase = AuxiliaryPhase::freeing;
+        }
+        else
+        {
+            tSlot.m_pChannel = nullptr;
+            tSlot.m_tPhase = AuxiliaryPhase::closed;
+            ClearAuxiliaryWrite(tSlot);
             return AsyncProgress{};
         }
         return AsyncProgress{AsyncState::would_block, WaitDirection::none};
     }
 
-    struct ChannelOwner {
-        Impl* owner{};
-        LIBSSH2_CHANNEL* channel{};
-        ~ChannelOwner() {
-            if (owner && channel)
-                owner->release_channel(channel);
+    struct TChannelOwner
+    {
+        Impl *m_pOwner{};
+        LIBSSH2_CHANNEL *m_pChannel{};
+        ~TChannelOwner()
+        {
+            if (m_pOwner && m_pChannel)
+            {
+                m_pOwner->ReleaseChannel(m_pChannel);
+            }
         }
-        LIBSSH2_CHANNEL* release() noexcept {
-            return std::exchange(channel, nullptr);
+        LIBSSH2_CHANNEL *release() noexcept
+        {
+            return std::exchange(m_pChannel, nullptr);
         }
     };
 
     // 一次调用共享同一绝对截止时间，不能用每个 EAGAIN 重新开始的 io_timeout，
     // 否则不断输出/慢速响应的远端可以把能力探测永久拖住。
-    struct BoundedOperation {
-        Impl& owner;
-        std::chrono::steady_clock::time_point deadline;
-        OperationCancelled cancelled;
-        std::chrono::milliseconds wait_quantum{};
-        bool interrupted{};
-        bool was_cancelled{};
+    struct TBoundedOperation
+    {
+        Impl &m_tOwner;
+        std::chrono::steady_clock::time_point m_tDeadline;
+        OperationCancelled m_tCancelled;
+        std::chrono::milliseconds m_tWaitQuantum{};
+        bool m_bInterrupted{};
+        bool m_bWasCancelled{};
 
-        BoundedOperation(Impl& value, std::chrono::milliseconds timeout, OperationCancelled check)
-            : owner(value), deadline(std::chrono::steady_clock::now() + timeout),
-              cancelled(std::move(check)) {}
+        TBoundedOperation(Impl &tValue, std::chrono::milliseconds tTimeout, OperationCancelled tCheck)
+            : m_tOwner(tValue), m_tDeadline(std::chrono::steady_clock::now() + tTimeout),
+              m_tCancelled(std::move(tCheck))
+        {
+        }
 
-        bool ready() {
-            if (interrupted)
+        bool Ready()
+        {
+            if (m_bInterrupted)
+            {
                 return false;
-            bool stopped{};
-            if (cancelled) {
-                try {
-                    stopped = cancelled();
-                } catch (...) {
-                    stopped = true;
+            }
+            bool bStopped{};
+            if (m_tCancelled)
+            {
+                try
+                {
+                    bStopped = m_tCancelled();
+                }
+                catch (...)
+                {
+                    bStopped = true;
                 }
             }
-            if (stopped || std::chrono::steady_clock::now() >= deadline) {
-                interrupted = true;
-                was_cancelled = stopped;
+            if (bStopped || std::chrono::steady_clock::now() >= m_tDeadline)
+            {
+                m_bInterrupted = true;
+                m_bWasCancelled = bStopped;
                 return false;
             }
             return true;
         }
-        bool wait(WaitDirection directions = WaitDirection::none) {
-            if (!ready())
+        bool wait(WaitDirection tDirections = WaitDirection::none)
+        {
+            if (!Ready())
+            {
                 return false;
-            if (directions == WaitDirection::none)
-                directions = owner.directions();
-            if (directions == WaitDirection::none)
-                directions = WaitDirection::read;
-            for (;;) {
-                const auto remaining =
-                    std::max(std::chrono::milliseconds(1),
-                             std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 deadline - std::chrono::steady_clock::now()));
-                const auto timeout = wait_quantum > std::chrono::milliseconds::zero()
-                                         ? std::min(remaining, wait_quantum)
-                                         : remaining;
+            }
+            if (tDirections == WaitDirection::none)
+            {
+                tDirections = m_tOwner.Directions();
+            }
+            if (tDirections == WaitDirection::none)
+            {
+                tDirections = WaitDirection::read;
+            }
+            for (;;)
+            {
+                const auto tRemaining = std::max(std::chrono::milliseconds(1),
+                                                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     m_tDeadline - std::chrono::steady_clock::now()));
+                const auto tTimeout = m_tWaitQuantum > std::chrono::milliseconds::zero()
+                                          ? std::min(tRemaining, m_tWaitQuantum)
+                                          : tRemaining;
                 bool signaled{}, wait_failed{};
-                try {
-                    signaled = owner.wait(directions, timeout);
-                } catch (...) {
+                try
+                {
+                    signaled = m_tOwner.m_tWait(tDirections, tTimeout);
+                }
+                catch (...)
+                {
                     // 等待器属于外部 Reactor 边界；异常不能越过 Result 接口并跳过通道收尾。
                     wait_failed = true;
                 }
                 if (signaled)
-                    return ready();
+                {
+                    return Ready();
+                }
                 // Agent 认证也可能在 SSH socket 等待签名鉴权结果。独立的短轮询
                 // 防止没有任务取消感知的 select 等待器一直阻塞到总截止时间。
-                if (!wait_failed && timeout < remaining && ready())
+                if (!wait_failed && tTimeout < tRemaining && Ready())
+                {
                     continue;
-                interrupted = true;
-                if (cancelled) {
-                    try {
-                        was_cancelled = cancelled();
-                    } catch (...) {
-                        was_cancelled = true;
+                }
+                m_bInterrupted = true;
+                if (m_tCancelled)
+                {
+                    try
+                    {
+                        m_bWasCancelled = m_tCancelled();
+                    }
+                    catch (...)
+                    {
+                        m_bWasCancelled = true;
                     }
                 }
                 return false;
             }
         }
-        int retry(const std::function<int()>& call) {
-            for (;;) {
-                if (!ready())
+        int Retry(const std::function<int()> &nCall)
+        {
+            for (;;)
+            {
+                if (!Ready())
+                {
                     return LIBSSH2_ERROR_SOCKET_TIMEOUT;
-                const int result = call();
-                if (result != LIBSSH2_ERROR_EAGAIN)
-                    return result;
+                }
+                const int nResult = nCall();
+                if (nResult != LIBSSH2_ERROR_EAGAIN)
+                {
+                    return nResult;
+                }
                 if (!wait())
+                {
                     return LIBSSH2_ERROR_SOCKET_TIMEOUT;
+                }
             }
         }
-        LIBSSH2_CHANNEL* open() {
-            for (;;) {
-                if (!ready())
+        LIBSSH2_CHANNEL *open()
+        {
+            for (;;)
+            {
+                if (!Ready())
+                {
                     return nullptr;
-                if (auto* channel = libssh2_channel_open_session(owner.session))
-                    return channel;
-                if (libssh2_session_last_errno(owner.session) != LIBSSH2_ERROR_EAGAIN || !wait())
+                }
+                if (auto *pChannel = libssh2_channel_open_session(m_tOwner.session))
+                {
+                    return pChannel;
+                }
+                if (libssh2_session_last_errno(m_tOwner.session) != LIBSSH2_ERROR_EAGAIN || !wait())
+                {
                     return nullptr;
+                }
             }
         }
-        Status failure(std::string_view operation, int result) {
-            if (interrupted) {
-                owner.abort_transport();
-                return {was_cancelled ? ErrorCode::cancelled : ErrorCode::network_error,
-                        was_cancelled
-                            ? L"SSH command operation was cancelled."
-                            : L"SSH command operation exceeded its deadline or was interrupted."};
+        Status Failure(std::string_view sOperation, int nResult)
+        {
+            if (m_bInterrupted)
+            {
+                m_tOwner.AbortTransport();
+                return {m_bWasCancelled ? ErrorCode::cancelled : ErrorCode::network_error,
+                        m_bWasCancelled ? L"SSH command operation was cancelled."
+                                        : L"SSH command operation exceeded its deadline or was interrupted."};
             }
-            if (result == 0)
+            if (nResult == 0)
+            {
                 return {ErrorCode::protocol_error, L"SSH operation returned no channel or result."};
-            return owner.result_status(operation, result);
+            }
+            return m_tOwner.ResultStatus(sOperation, nResult);
         }
     };
 
     template <class Allocate, class Release>
-    static Status CopyKeyboardResponses(Result<std::vector<std::string>>& result,
-                                        std::size_t expected,
-                                        LIBSSH2_USERAUTH_KBDINT_RESPONSE* responses,
-                                        Allocate&& allocate,
-                                        Release&& release) {
+    static Status CopyKeyboardResponses(Result<std::vector<std::string>> &arResult,
+                                        std::size_t nExpected,
+                                        LIBSSH2_USERAUTH_KBDINT_RESPONSE *pResponses,
+                                        Allocate &&tAllocate,
+                                        Release &&tRelease)
+    {
         // 回调已转移出来的密码/OTP 不再属于 InteractiveAuthRequest；所有返回分支
         // 都在此擦除，包括响应数错误、分配失败及后续异常。
-        struct ResponseWiper {
-            Result<std::vector<std::string>>& result;
-            ~ResponseWiper() {
-                if (result)
-                    for (auto& text : result.value()) {
-                        SensitiveStringGuard wipe{text};
+        struct TResponseWiper
+        {
+            Result<std::vector<std::string>> &m_arResult;
+            ~TResponseWiper()
+            {
+                if (m_arResult)
+                {
+                    for (auto &tText : m_arResult.value())
+                    {
+                        TSensitiveStringGuard tWipe{tText};
                     }
-            }
-        } wipe{result};
-        if (!result)
-            return result.status();
-        if (result.value().size() != expected)
-            return {ErrorCode::invalid_argument,
-                    L"Keyboard response count does not match prompts."};
-        if (expected != 0 && !responses)
-            return {ErrorCode::invalid_argument, L"Keyboard response storage is unavailable."};
-        struct NativeResponses {
-            LIBSSH2_USERAUTH_KBDINT_RESPONSE* responses;
-            Release& release;
-            std::size_t count{};
-            bool committed{};
-            ~NativeResponses() {
-                if (committed)
-                    return;
-                for (std::size_t index = 0; index < count; ++index) {
-                    auto& response = responses[index];
-                    volatile char* at = response.text;
-                    for (std::size_t n = 0; n <= response.length; ++n)
-                        at[n] = 0;
-                    release(response.text);
-                    response.text = nullptr;
-                    response.length = 0;
                 }
             }
-        } native{responses, release};
-        for (std::size_t index = 0; index < expected; ++index) {
-            const auto& text = result.value()[index];
-            if (text.size() > (std::numeric_limits<unsigned int>::max)())
+        } tWipe{arResult};
+        if (!arResult)
+        {
+            return arResult.status();
+        }
+        if (arResult.value().size() != nExpected)
+        {
+            return {ErrorCode::invalid_argument, L"Keyboard response count does not match prompts."};
+        }
+        if (nExpected != 0 && !pResponses)
+        {
+            return {ErrorCode::invalid_argument, L"Keyboard response storage is unavailable."};
+        }
+        struct TNativeResponses
+        {
+            LIBSSH2_USERAUTH_KBDINT_RESPONSE *m_pResponses;
+            Release &m_tRelease;
+            std::size_t m_nCount{};
+            bool m_bCommitted{};
+            ~TNativeResponses()
+            {
+                if (m_bCommitted)
+                {
+                    return;
+                }
+                for (std::size_t nIndex = 0; nIndex < m_nCount; ++nIndex)
+                {
+                    auto &tResponse = m_pResponses[nIndex];
+                    volatile char *pAt = tResponse.text;
+                    for (std::size_t nN = 0; nN <= tResponse.length; ++nN)
+                    {
+                        pAt[nN] = 0;
+                    }
+                    m_tRelease(tResponse.text);
+                    tResponse.text = nullptr;
+                    tResponse.length = 0;
+                }
+            }
+        } tNative{pResponses, tRelease};
+        for (std::size_t nIndex = 0; nIndex < nExpected; ++nIndex)
+        {
+            const auto &tText = arResult.value()[nIndex];
+            if (tText.size() > (std::numeric_limits<unsigned int>::max)())
+            {
                 return {ErrorCode::invalid_argument, L"Keyboard response exceeds protocol bounds."};
-            auto* allocated = static_cast<char*>(allocate(text.size() + 1));
-            if (!allocated)
+            }
+            auto *pAllocated = static_cast<char *>(tAllocate(tText.size() + 1));
+            if (!pAllocated)
+            {
                 return {ErrorCode::io_error, L"Cannot allocate keyboard response."};
-            responses[index].text = allocated;
-            responses[index].length = static_cast<unsigned int>(text.size());
-            ++native.count;
-            std::memcpy(allocated, text.data(), text.size());
-            allocated[text.size()] = '\0';
+            }
+            pResponses[nIndex].text = pAllocated;
+            pResponses[nIndex].length = static_cast<unsigned int>(tText.size());
+            ++tNative.m_nCount;
+            std::memcpy(pAllocated, tText.data(), tText.size());
+            pAllocated[tText.size()] = '\0';
         }
         // 成功后 native 响应归 libssh2，用完由库释放；不能在库消费之前擦掉。
-        native.committed = true;
+        tNative.m_bCommitted = true;
         return Status::ok();
     }
 
-    static void keyboard_callback(const char* name,
-                                  int name_length,
-                                  const char* instruction,
-                                  int instruction_length,
-                                  int prompt_count,
-                                  const LIBSSH2_USERAUTH_KBDINT_PROMPT* prompts,
-                                  LIBSSH2_USERAUTH_KBDINT_RESPONSE* responses,
-                                  void** abstract) noexcept {
-        auto* self = abstract != nullptr ? static_cast<Impl*>(*abstract) : nullptr;
-        if (self == nullptr)
+    static void KeyboardCallback(const char *pName,
+                                 int nNameLength,
+                                 const char *pInstruction,
+                                 int nInstructionLength,
+                                 int nPromptCount,
+                                 const LIBSSH2_USERAUTH_KBDINT_PROMPT *pPrompts,
+                                 LIBSSH2_USERAUTH_KBDINT_RESPONSE *pResponses,
+                                 void **pAbstract) noexcept
+    {
+        auto *pSelf = pAbstract != nullptr ? static_cast<Impl *>(*pAbstract) : nullptr;
+        if (pSelf == nullptr)
+        {
             return;
-        try {
-            if (self->active_keyboard == nullptr || !self->active_keyboard->respond) {
-                self->keyboard_error = {
-                    ErrorCode::unsupported,
-                    L"Keyboard-interactive authentication has no response callback."};
+        }
+        try
+        {
+            if (pSelf->m_pActiveKeyboard == nullptr || !pSelf->m_pActiveKeyboard->respond)
+            {
+                pSelf->m_tKeyboardError = {ErrorCode::unsupported,
+                                           L"Keyboard-interactive authentication has no response callback."};
                 return;
             }
-            if (prompt_count < 0 || (prompt_count > 0 && (!prompts || !responses))) {
-                self->keyboard_error = {ErrorCode::protocol_error,
-                                        L"Keyboard-interactive prompts are invalid."};
+            if (nPromptCount < 0 || (nPromptCount > 0 && (!pPrompts || !pResponses)))
+            {
+                pSelf->m_tKeyboardError = {ErrorCode::protocol_error, L"Keyboard-interactive prompts are invalid."};
                 return;
             }
-            std::vector<KeyboardPrompt> converted;
-            converted.reserve(static_cast<std::size_t>(std::max(prompt_count, 0)));
-            for (int index = 0; index < prompt_count; ++index) {
-                converted.push_back({std::string(reinterpret_cast<const char*>(prompts[index].text),
-                                                 static_cast<std::size_t>(prompts[index].length)),
-                                     prompts[index].echo != 0});
+            std::vector<KeyboardPrompt> arConverted;
+            arConverted.reserve(static_cast<std::size_t>(std::max(nPromptCount, 0)));
+            for (int nIndex = 0; nIndex < nPromptCount; ++nIndex)
+            {
+                arConverted.push_back({std::string(reinterpret_cast<const char *>(pPrompts[nIndex].text),
+                                                   static_cast<std::size_t>(pPrompts[nIndex].length)),
+                                       pPrompts[nIndex].echo != 0});
             }
-            auto result = self->active_keyboard->respond(
-                std::string_view(name != nullptr ? name : "",
-                                 static_cast<std::size_t>(std::max(name_length, 0))),
-                std::string_view(instruction != nullptr ? instruction : "",
-                                 static_cast<std::size_t>(std::max(instruction_length, 0))),
-                converted,
-                self->active_keyboard->cancelled);
-            self->keyboard_error =
-                CopyKeyboardResponses(result, converted.size(), responses, std::malloc, std::free);
-        } catch (...) {
+            auto tResult = pSelf->m_pActiveKeyboard->respond(
+                std::string_view(pName != nullptr ? pName : "", static_cast<std::size_t>(std::max(nNameLength, 0))),
+                std::string_view(pInstruction != nullptr ? pInstruction : "",
+                                 static_cast<std::size_t>(std::max(nInstructionLength, 0))),
+                arConverted,
+                pSelf->m_pActiveKeyboard->cancelled);
+            pSelf->m_tKeyboardError =
+                CopyKeyboardResponses(tResult, arConverted.size(), pResponses, std::malloc, std::free);
+        }
+        catch (...)
+        {
             // C 回调边界不能传播异常。只置无分配标记，离开 libssh2 后再构造错误消息。
-            self->keyboard_callback_failed = true;
+            pSelf->m_bKeyboardCallbackFailed = true;
         }
     }
 
-    SOCKET socket{INVALID_SOCKET};
-    bool owns_socket{};
-    SessionConfig config;
-    SocketWaitCallback wait;
-    std::thread::id owner;
-    LIBSSH2_SESSION* session{};
-    bool handshake_done{};
-    bool host_key_verified{};
-    bool authenticated{};
-    bool disconnected{};
-    bool destroy_attempted{};
-    Status destroy_status{ErrorCode::protocol_error,
-                          L"SSH native finalization failed; Session is permanently fenced."};
-    int keepalive_pending{-1};
-    const KeyboardInteractiveAuth* active_keyboard{};
-    Status keyboard_error;
-    bool keyboard_callback_failed{};
+    SOCKET m_hSocket{INVALID_SOCKET};
+    bool m_bOwnsSocket{};
+    SessionConfig m_tConfig;
+    SocketWaitCallback m_tWait;
+    std::thread::id m_tOwner;
+    LIBSSH2_SESSION *session{};
+    bool m_bHandshakeDone{};
+    bool m_bHostKeyVerified{};
+    bool m_bAuthenticated{};
+    bool m_bDisconnected{};
+    bool m_bDestroyAttempted{};
+    Status m_tDestroyStatus{ErrorCode::protocol_error,
+                            L"SSH native finalization failed; Session is permanently fenced."};
+    int m_nKeepalivePending{-1};
+    const KeyboardInteractiveAuth *m_pActiveKeyboard{};
+    Status m_tKeyboardError;
+    bool m_bKeyboardCallbackFailed{};
     // Fixed slots include not-yet-open handles and parked failures. Raw handles
     // remain on libssh2's own session list; only session_free reclaims leftovers.
-    std::mutex auxiliary_mutex;
-    std::array<AuxiliarySlot, 4> auxiliaries;
-    AuxiliarySlot* auxiliary_open_slot{};
-    std::size_t auxiliary_cleanup_cursor{};
+    std::mutex m_tAuxiliaryMutex;
+    std::array<TAuxiliarySlot, 4> m_arAuxiliaries;
+    TAuxiliarySlot *m_pAuxiliaryOpenSlot{};
+    std::size_t m_nAuxiliaryCleanupCursor{};
 };
 
-namespace {
+namespace
+{
 
-Result<SOCKET> connect_socket(const SessionConfig& config) {
-    if (winsock_runtime().result() != 0) {
+Result<SOCKET> ConnectSocket(const SessionConfig &tConfig)
+{
+    if (winsock_runtime().result() != 0)
+    {
         return Status{ErrorCode::network_error, L"WSAStartup failed."};
     }
     // DNS 和全部 IPv4/IPv6 候选共用建连预算，不能每个地址重新等待一个超时。
-    const auto deadline = std::chrono::steady_clock::now() + config.connect_timeout;
-    auto addresses = ResolveSocketAddresses(config.host, config.port, deadline);
-    if (!addresses)
-        return addresses.status();
-    for (const auto& address : addresses.value()) {
-        if (std::chrono::steady_clock::now() >= deadline)
+    const auto tDeadline = std::chrono::steady_clock::now() + tConfig.connect_timeout;
+    auto tAddresses = ResolveSocketAddresses(tConfig.host, tConfig.port, tDeadline);
+    if (!tAddresses)
+    {
+        return tAddresses.status();
+    }
+    for (const auto &tAddress : tAddresses.value())
+    {
+        if (std::chrono::steady_clock::now() >= tDeadline)
+        {
             break;
-        const auto candidate = socket(address.family, address.socket_type, address.protocol);
-        if (candidate == INVALID_SOCKET)
-            continue;
-        u_long nonblocking = 1;
-        if (ioctlsocket(candidate, FIONBIO, &nonblocking) != 0) {
-            closesocket(candidate);
+        }
+        const auto tCandidate = socket(tAddress.family, tAddress.socket_type, tAddress.protocol);
+        if (tCandidate == INVALID_SOCKET)
+        {
             continue;
         }
-        const auto connected =
-            ::connect(candidate, address.native_address(), address.address_length);
-        if (connected == 0)
-            return candidate;
-        if (WSAGetLastError() != WSAEWOULDBLOCK) {
-            closesocket(candidate);
+        u_long tNonblocking = 1;
+        if (ioctlsocket(tCandidate, FIONBIO, &tNonblocking) != 0)
+        {
+            closesocket(tCandidate);
+            continue;
+        }
+        const auto tConnected = ::connect(tCandidate, tAddress.native_address(), tAddress.address_length);
+        if (tConnected == 0)
+        {
+            return tCandidate;
+        }
+        if (WSAGetLastError() != WSAEWOULDBLOCK)
+        {
+            closesocket(tCandidate);
             continue;
         }
 
-        fd_set writes;
-        fd_set errors;
-        FD_ZERO(&writes);
-        FD_ZERO(&errors);
-        FD_SET(candidate, &writes);
-        FD_SET(candidate, &errors);
-        const auto remaining = std::chrono::ceil<std::chrono::microseconds>(
-            deadline - std::chrono::steady_clock::now());
-        if (remaining <= std::chrono::microseconds::zero()) {
-            closesocket(candidate);
+        fd_set tWrites;
+        fd_set tErrors;
+        FD_ZERO(&tWrites);
+        FD_ZERO(&tErrors);
+        FD_SET(tCandidate, &tWrites);
+        FD_SET(tCandidate, &tErrors);
+        const auto tRemaining =
+            std::chrono::ceil<std::chrono::microseconds>(tDeadline - std::chrono::steady_clock::now());
+        if (tRemaining <= std::chrono::microseconds::zero())
+        {
+            closesocket(tCandidate);
             break;
         }
-        timeval timeout{static_cast<long>(remaining.count() / 1'000'000),
-                        static_cast<long>(remaining.count() % 1'000'000)};
-        if (select(0, nullptr, &writes, &errors, &timeout) <= 0) {
-            closesocket(candidate);
+        timeval tTimeout{static_cast<long>(tRemaining.count() / 1'000'000),
+                         static_cast<long>(tRemaining.count() % 1'000'000)};
+        if (select(0, nullptr, &tWrites, &tErrors, &tTimeout) <= 0)
+        {
+            closesocket(tCandidate);
             continue;
         }
-        int socket_error = 0;
-        int length = sizeof(socket_error);
-        if (getsockopt(
-                candidate, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&socket_error), &length) ==
-                0 &&
-            socket_error == 0) {
-            return candidate;
+        int nSocketError = 0;
+        int length = sizeof(nSocketError);
+        if (getsockopt(tCandidate, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&nSocketError), &length) == 0 &&
+            nSocketError == 0)
+        {
+            return tCandidate;
         }
-        closesocket(candidate);
+        closesocket(tCandidate);
     }
-    return Status{ErrorCode::network_error,
-                  L"Cannot connect to the SSH server within the configured timeout."};
+    return Status{ErrorCode::network_error, L"Cannot connect to the SSH server within the configured timeout."};
 }
 
 } // namespace
 
-SshSession::SshSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+SshSession::SshSession(std::unique_ptr<Impl> pImpl) : m_pImpl(std::move(pImpl))
+{
+}
 SshSession::~SshSession() = default;
 
-Result<std::shared_ptr<SshSession>> SshSession::connect(SessionConfig config,
-                                                        SocketWaitCallback wait) {
-    if (config.host.empty() || config.port == 0) {
+Result<std::shared_ptr<SshSession>> SshSession::connect(SessionConfig tConfig, SocketWaitCallback tWait)
+{
+    if (tConfig.host.empty() || tConfig.port == 0)
+    {
         return Status{ErrorCode::invalid_argument, L"SSH host and port are required."};
     }
-    if (libssh2_runtime().result() != 0) {
+    if (libssh2_runtime().result() != 0)
+    {
         return Status{ErrorCode::protocol_error, L"libssh2 initialization failed."};
     }
-    auto connected = connect_socket(config);
-    if (!connected)
-        return connected.status();
+    auto tConnected = ConnectSocket(tConfig);
+    if (!tConnected)
+    {
+        return tConnected.status();
+    }
     return adopt_connected_socket(
-        static_cast<std::uintptr_t>(connected.value()), true, std::move(config), std::move(wait));
+        static_cast<std::uintptr_t>(tConnected.value()), true, std::move(tConfig), std::move(tWait));
 }
 
-Result<std::shared_ptr<SshSession>> SshSession::adopt_connected_socket(std::uintptr_t native_socket,
-                                                                       bool take_ownership,
-                                                                       SessionConfig config,
-                                                                       SocketWaitCallback wait) {
-    struct AdoptedSocket {
-        SOCKET value{INVALID_SOCKET};
-        ~AdoptedSocket() {
-            if (value != INVALID_SOCKET)
-                closesocket(value);
+Result<std::shared_ptr<SshSession>> SshSession::adopt_connected_socket(std::uintptr_t tNativeSocket,
+                                                                       bool bTakeOwnership,
+                                                                       SessionConfig tConfig,
+                                                                       SocketWaitCallback tWait)
+{
+    struct TAdoptedSocket
+    {
+        SOCKET m_hValue{INVALID_SOCKET};
+        ~TAdoptedSocket()
+        {
+            if (m_hValue != INVALID_SOCKET)
+            {
+                closesocket(m_hValue);
+            }
         }
-    } socket_guard{take_ownership ? static_cast<SOCKET>(native_socket) : INVALID_SOCKET};
-    if (libssh2_runtime().result() != 0) {
+    } tSocketGuard{bTakeOwnership ? static_cast<SOCKET>(tNativeSocket) : INVALID_SOCKET};
+    if (libssh2_runtime().result() != 0)
+    {
         return Status{ErrorCode::protocol_error, L"libssh2 initialization failed."};
     }
-    if (native_socket == static_cast<std::uintptr_t>(INVALID_SOCKET)) {
+    if (tNativeSocket == static_cast<std::uintptr_t>(INVALID_SOCKET))
+    {
         return Status{ErrorCode::invalid_argument, L"Invalid connected socket."};
     }
-    u_long nonblocking = 1;
-    if (ioctlsocket(static_cast<SOCKET>(native_socket), FIONBIO, &nonblocking) != 0) {
-        return Status{ErrorCode::network_error,
-                      L"Cannot put the connected socket into non-blocking mode."};
+    u_long tNonblocking = 1;
+    if (ioctlsocket(static_cast<SOCKET>(tNativeSocket), FIONBIO, &tNonblocking) != 0)
+    {
+        return Status{ErrorCode::network_error, L"Cannot put the connected socket into non-blocking mode."};
     }
-    auto impl = std::make_unique<Impl>(
-        static_cast<SOCKET>(native_socket), take_ownership, std::move(config), std::move(wait));
+    auto tImpl = std::make_unique<Impl>(
+        static_cast<SOCKET>(tNativeSocket), bTakeOwnership, std::move(tConfig), std::move(tWait));
     // Impl 完整构造后才转移；分配或固定诊断初始化抛出时，入口 guard 仍会回收 owned socket。
-    socket_guard.value = INVALID_SOCKET;
-    if (impl->session == nullptr) {
+    tSocketGuard.m_hValue = INVALID_SOCKET;
+    if (tImpl->session == nullptr)
+    {
         return Status{ErrorCode::protocol_error, L"Cannot allocate libssh2 session."};
     }
-    return std::shared_ptr<SshSession>(new SshSession(std::move(impl)));
+    return std::shared_ptr<SshSession>(new SshSession(std::move(tImpl)));
 }
 
-Result<AsyncProgress> SshSession::advance_handshake() {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (impl_->handshake_done)
-        return AsyncProgress{};
-    const auto result =
-        libssh2_session_handshake(impl_->session, static_cast<libssh2_socket_t>(impl_->socket));
-    if (result == 0) {
-        impl_->handshake_done = true;
+Result<AsyncProgress> SshSession::advance_handshake()
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (m_pImpl->m_bHandshakeDone)
+    {
         return AsyncProgress{};
     }
-    if (result == LIBSSH2_ERROR_EAGAIN) {
-        return AsyncProgress{AsyncState::would_block, impl_->directions()};
+    const auto tResult = libssh2_session_handshake(m_pImpl->session, static_cast<libssh2_socket_t>(m_pImpl->m_hSocket));
+    if (tResult == 0)
+    {
+        m_pImpl->m_bHandshakeDone = true;
+        return AsyncProgress{};
     }
-    return Status{map_error(result), libssh_error_message(impl_->session, "SSH handshake", result)};
+    if (tResult == LIBSSH2_ERROR_EAGAIN)
+    {
+        return AsyncProgress{AsyncState::would_block, m_pImpl->Directions()};
+    }
+    return Status{MapError(tResult), LibsshErrorMessage(m_pImpl->session, "SSH handshake", tResult)};
 }
 
-WaitDirection SshSession::blocked_directions() const {
-    if (impl_->owner != std::this_thread::get_id())
+WaitDirection SshSession::blocked_directions() const
+{
+    if (m_pImpl->m_tOwner != std::this_thread::get_id())
+    {
         return WaitDirection::none;
-    return impl_->directions();
+    }
+    return m_pImpl->Directions();
 }
-bool SshSession::handshake_complete() const noexcept {
-    return impl_->handshake_done;
+bool SshSession::handshake_complete() const noexcept
+{
+    return m_pImpl->m_bHandshakeDone;
 }
-bool SshSession::authenticated() const noexcept {
-    return impl_->authenticated;
+bool SshSession::authenticated() const noexcept
+{
+    return m_pImpl->m_bAuthenticated;
 }
 
-Result<HostKeyInfo> SshSession::inspect_known_host(const std::filesystem::path& known_hosts_file) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    std::scoped_lock known_hosts_lock(known_hosts_mutex);
-    if (!impl_->handshake_done) {
-        return Status{ErrorCode::protocol_error,
-                      L"Host key cannot be checked before SSH handshake completes."};
+Result<HostKeyInfo> SshSession::inspect_known_host(const std::filesystem::path &sKnownHostsFile)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
     }
-    std::size_t key_length = 0;
-    int key_type = 0;
-    const auto* key = libssh2_session_hostkey(impl_->session, &key_length, &key_type);
-    const auto key_mask = known_key_mask(key_type);
-    if (key == nullptr || key_mask == 0) {
+    std::scoped_lock tKnownHostsLock(tKnownHostsMutex);
+    if (!m_pImpl->m_bHandshakeDone)
+    {
+        return Status{ErrorCode::protocol_error, L"Host key cannot be checked before SSH handshake completes."};
+    }
+    std::size_t nKeyLength = 0;
+    int nKeyType = 0;
+    const auto *pKey = libssh2_session_hostkey(m_pImpl->session, &nKeyLength, &nKeyType);
+    const auto tKeyMask = KnownKeyMask(nKeyType);
+    if (pKey == nullptr || tKeyMask == 0)
+    {
         return Status{ErrorCode::unsupported, L"Unsupported SSH host-key algorithm."};
     }
-    auto* hosts = libssh2_knownhost_init(impl_->session);
-    if (hosts == nullptr) {
+    auto *pHosts = libssh2_knownhost_init(m_pImpl->session);
+    if (pHosts == nullptr)
+    {
         return Status{ErrorCode::protocol_error, L"Cannot initialize known-hosts parser."};
     }
-    struct Guard {
-        LIBSSH2_KNOWNHOSTS* value;
-        ~Guard() {
-            libssh2_knownhost_free(value);
+    struct TGuard
+    {
+        LIBSSH2_KNOWNHOSTS *m_pValue;
+        ~TGuard()
+        {
+            libssh2_knownhost_free(m_pValue);
         }
-    } guard{hosts};
-    if (std::filesystem::exists(known_hosts_file)) {
-        const auto filename = path_utf8(known_hosts_file);
-        if (libssh2_knownhost_readfile(hosts, filename.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH) <
-            0) {
+    } tGuard{pHosts};
+    if (std::filesystem::exists(sKnownHostsFile))
+    {
+        const auto tFilename = PathUtf8(sKnownHostsFile);
+        if (libssh2_knownhost_readfile(pHosts, tFilename.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH) < 0)
+        {
             return Status{ErrorCode::io_error, L"Cannot read known_hosts."};
         }
     }
-    struct libssh2_knownhost* matched = nullptr;
-    const auto checked = libssh2_knownhost_checkp(hosts,
-                                                  impl_->config.host.c_str(),
-                                                  impl_->config.port,
-                                                  key,
-                                                  key_length,
-                                                  LIBSSH2_KNOWNHOST_TYPE_PLAIN |
-                                                      LIBSSH2_KNOWNHOST_KEYENC_RAW | key_mask,
-                                                  &matched);
-    HostKeyState state;
-    if (checked == LIBSSH2_KNOWNHOST_CHECK_MATCH)
-        state = HostKeyState::matched;
-    else if (checked == LIBSSH2_KNOWNHOST_CHECK_NOTFOUND)
-        state = HostKeyState::not_found;
-    else if (checked == LIBSSH2_KNOWNHOST_CHECK_MISMATCH)
-        state = HostKeyState::mismatch;
+    struct libssh2_knownhost *pMatched = nullptr;
+    const auto tChecked =
+        libssh2_knownhost_checkp(pHosts,
+                                 m_pImpl->m_tConfig.host.c_str(),
+                                 m_pImpl->m_tConfig.port,
+                                 pKey,
+                                 nKeyLength,
+                                 LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW | tKeyMask,
+                                 &pMatched);
+    HostKeyState tState;
+    if (tChecked == LIBSSH2_KNOWNHOST_CHECK_MATCH)
+    {
+        tState = HostKeyState::matched;
+    }
+    else if (tChecked == LIBSSH2_KNOWNHOST_CHECK_NOTFOUND)
+    {
+        tState = HostKeyState::not_found;
+    }
+    else if (tChecked == LIBSSH2_KNOWNHOST_CHECK_MISMATCH)
+    {
+        tState = HostKeyState::mismatch;
+    }
     else
+    {
         return Status{ErrorCode::protocol_error, L"Known-hosts verification failed."};
-    impl_->host_key_verified = state == HostKeyState::matched;
-    return HostKeyInfo{state, hostkey_algorithm(key_type), sha256_fingerprint(impl_->session)};
+    }
+    m_pImpl->m_bHostKeyVerified = tState == HostKeyState::matched;
+    return HostKeyInfo{tState, HostkeyAlgorithm(nKeyType), Sha256Fingerprint(m_pImpl->session)};
 }
 
-Status SshSession::accept_host_key(const std::filesystem::path& known_hosts_file,
-                                   bool replace_changed) {
-    std::scoped_lock known_hosts_lock(known_hosts_mutex);
-    auto inspected = inspect_known_host(known_hosts_file);
-    if (!inspected)
-        return inspected.status();
-    if (inspected.value().state == HostKeyState::matched)
+Status SshSession::accept_host_key(const std::filesystem::path &sKnownHostsFile, bool bReplaceChanged)
+{
+    std::scoped_lock tKnownHostsLock(tKnownHostsMutex);
+    auto tInspected = inspect_known_host(sKnownHostsFile);
+    if (!tInspected)
+    {
+        return tInspected.status();
+    }
+    if (tInspected.value().state == HostKeyState::matched)
+    {
         return Status::ok();
-    if (inspected.value().state == HostKeyState::mismatch && !replace_changed) {
-        return {ErrorCode::host_key_rejected,
-                L"Host key changed; explicit replacement approval is required."};
+    }
+    if (tInspected.value().state == HostKeyState::mismatch && !bReplaceChanged)
+    {
+        return {ErrorCode::host_key_rejected, L"Host key changed; explicit replacement approval is required."};
     }
 
-    std::size_t key_length = 0;
-    int key_type = 0;
-    const auto* key = libssh2_session_hostkey(impl_->session, &key_length, &key_type);
-    const auto key_mask = known_key_mask(key_type);
-    auto* hosts = libssh2_knownhost_init(impl_->session);
-    if (hosts == nullptr) {
+    std::size_t nKeyLength = 0;
+    int nKeyType = 0;
+    const auto *pKey = libssh2_session_hostkey(m_pImpl->session, &nKeyLength, &nKeyType);
+    const auto tKeyMask = KnownKeyMask(nKeyType);
+    auto *pHosts = libssh2_knownhost_init(m_pImpl->session);
+    if (pHosts == nullptr)
+    {
         return {ErrorCode::protocol_error, L"Cannot initialize known-hosts parser."};
     }
-    struct Guard {
-        LIBSSH2_KNOWNHOSTS* value;
-        ~Guard() {
-            libssh2_knownhost_free(value);
+    struct TGuard
+    {
+        LIBSSH2_KNOWNHOSTS *m_pValue;
+        ~TGuard()
+        {
+            libssh2_knownhost_free(m_pValue);
         }
-    } guard{hosts};
-    const auto filename = path_utf8(known_hosts_file);
-    if (std::filesystem::exists(known_hosts_file) &&
-        libssh2_knownhost_readfile(hosts, filename.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH) < 0) {
+    } tGuard{pHosts};
+    const auto tFilename = PathUtf8(sKnownHostsFile);
+    if (std::filesystem::exists(sKnownHostsFile) &&
+        libssh2_knownhost_readfile(pHosts, tFilename.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH) < 0)
+    {
         return {ErrorCode::io_error, L"Cannot read known_hosts."};
     }
-    struct libssh2_knownhost* existing = nullptr;
-    const auto checked = libssh2_knownhost_checkp(hosts,
-                                                  impl_->config.host.c_str(),
-                                                  impl_->config.port,
-                                                  key,
-                                                  key_length,
-                                                  LIBSSH2_KNOWNHOST_TYPE_PLAIN |
-                                                      LIBSSH2_KNOWNHOST_KEYENC_RAW | key_mask,
-                                                  &existing);
-    if (checked == LIBSSH2_KNOWNHOST_CHECK_MISMATCH && replace_changed && existing != nullptr) {
-        if (libssh2_knownhost_del(hosts, existing) != 0) {
+    struct libssh2_knownhost *pExisting = nullptr;
+    const auto tChecked =
+        libssh2_knownhost_checkp(pHosts,
+                                 m_pImpl->m_tConfig.host.c_str(),
+                                 m_pImpl->m_tConfig.port,
+                                 pKey,
+                                 nKeyLength,
+                                 LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW | tKeyMask,
+                                 &pExisting);
+    if (tChecked == LIBSSH2_KNOWNHOST_CHECK_MISMATCH && bReplaceChanged && pExisting != nullptr)
+    {
+        if (libssh2_knownhost_del(pHosts, pExisting) != 0)
+        {
             return {ErrorCode::io_error, L"Cannot remove changed known-host entry."};
         }
-    } else if (checked == LIBSSH2_KNOWNHOST_CHECK_MISMATCH && replace_changed) {
-        return {ErrorCode::protocol_error,
-                L"Changed host key could not be located for safe replacement."};
     }
-    std::string host = impl_->config.port == 22
-                           ? impl_->config.host
-                           : "[" + impl_->config.host + "]:" + std::to_string(impl_->config.port);
-    constexpr std::string_view comment = "SLink";
-    if (libssh2_knownhost_addc(hosts,
-                               host.data(),
+    else if (tChecked == LIBSSH2_KNOWNHOST_CHECK_MISMATCH && bReplaceChanged)
+    {
+        return {ErrorCode::protocol_error, L"Changed host key could not be located for safe replacement."};
+    }
+    std::string sHost = m_pImpl->m_tConfig.port == 22
+                            ? m_pImpl->m_tConfig.host
+                            : "[" + m_pImpl->m_tConfig.host + "]:" + std::to_string(m_pImpl->m_tConfig.port);
+    constexpr std::string_view sComment = "SLink";
+    if (libssh2_knownhost_addc(pHosts,
+                               sHost.data(),
                                nullptr,
-                               const_cast<char*>(key),
-                               key_length,
-                               comment.data(),
-                               comment.size(),
-                               LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW |
-                                   key_mask,
-                               nullptr) != 0) {
+                               const_cast<char *>(pKey),
+                               nKeyLength,
+                               sComment.data(),
+                               sComment.size(),
+                               LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW | tKeyMask,
+                               nullptr) != 0)
+    {
         return {ErrorCode::io_error, L"Cannot add known-host entry."};
     }
-    if (!known_hosts_file.parent_path().empty()) {
-        std::error_code directory_error;
-        std::filesystem::create_directories(known_hosts_file.parent_path(), directory_error);
-        if (directory_error) {
+    if (!sKnownHostsFile.parent_path().empty())
+    {
+        std::error_code tDirectoryError;
+        std::filesystem::create_directories(sKnownHostsFile.parent_path(), tDirectoryError);
+        if (tDirectoryError)
+        {
             return {ErrorCode::io_error, L"Cannot create known_hosts directory."};
         }
     }
-    const auto temporary =
-        known_hosts_file.parent_path() /
-        (known_hosts_file.filename().wstring() + L".SLink.tmp." +
-         std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId()) +
-         L"." + std::to_wstring(known_hosts_temp_sequence.fetch_add(1, std::memory_order_relaxed)));
-    const auto temporary_filename = path_utf8(temporary);
-    if (libssh2_knownhost_writefile(
-            hosts, temporary_filename.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH) != 0) {
+    const auto tTemporary = sKnownHostsFile.parent_path() /
+                            (sKnownHostsFile.filename().wstring() + L".SLink.tmp." +
+                             std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId()) +
+                             L"." + std::to_wstring(nKnownHostsTempSequence.fetch_add(1, std::memory_order_relaxed)));
+    const auto tTemporaryFilename = PathUtf8(tTemporary);
+    if (libssh2_knownhost_writefile(pHosts, tTemporaryFilename.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH) != 0)
+    {
         return {ErrorCode::io_error, L"Cannot write known_hosts."};
     }
-    if (!MoveFileExW(temporary.c_str(),
-                     known_hosts_file.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD move_error = GetLastError();
-        DeleteFileW(temporary.c_str());
+    if (!MoveFileExW(tTemporary.c_str(), sKnownHostsFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        const DWORD nMoveError = GetLastError();
+        DeleteFileW(tTemporary.c_str());
         return {ErrorCode::io_error,
-                L"Cannot atomically replace known_hosts (Windows error " +
-                    std::to_wstring(move_error) + L")."};
+                L"Cannot atomically replace known_hosts (Windows error " + std::to_wstring(nMoveError) + L")."};
     }
-    impl_->host_key_verified = true;
+    m_pImpl->m_bHostKeyVerified = true;
     return Status::ok();
 }
 
-Status SshSession::authenticate(const PasswordAuth& auth) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (!impl_->handshake_done) {
+Status SshSession::authenticate(const PasswordAuth &tAuth)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (!m_pImpl->m_bHandshakeDone)
+    {
         return {ErrorCode::protocol_error, L"Authentication requires a completed handshake."};
     }
-    if (!impl_->host_key_verified) {
-        return {ErrorCode::host_key_rejected,
-                L"Authentication is blocked until the host key is verified."};
+    if (!m_pImpl->m_bHostKeyVerified)
+    {
+        return {ErrorCode::host_key_rejected, L"Authentication is blocked until the host key is verified."};
     }
-    if (auth.username.empty()) {
+    if (tAuth.username.empty())
+    {
         return {ErrorCode::invalid_argument, L"Authentication username is required."};
     }
-    const auto result = impl_->retry([&] {
-        return libssh2_userauth_password_ex(impl_->session,
-                                            auth.username.data(),
-                                            static_cast<unsigned int>(auth.username.size()),
-                                            auth.password.data(),
-                                            static_cast<unsigned int>(auth.password.size()),
-                                            nullptr);
-    });
-    const auto status = impl_->result_status("Password authentication", result);
-    if (status)
-        impl_->authenticated = true;
-    return status;
+    const auto tResult = m_pImpl->Retry(
+        [&]
+        {
+            return libssh2_userauth_password_ex(m_pImpl->session,
+                                                tAuth.username.data(),
+                                                static_cast<unsigned int>(tAuth.username.size()),
+                                                tAuth.password.data(),
+                                                static_cast<unsigned int>(tAuth.password.size()),
+                                                nullptr);
+        });
+    const auto tStatus = m_pImpl->ResultStatus("Password authentication", tResult);
+    if (tStatus)
+    {
+        m_pImpl->m_bAuthenticated = true;
+    }
+    return tStatus;
 }
 
-Status SshSession::authenticate(const PrivateKeyAuth& auth) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (!impl_->handshake_done) {
+Status SshSession::authenticate(const PrivateKeyAuth &tAuth)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (!m_pImpl->m_bHandshakeDone)
+    {
         return {ErrorCode::protocol_error, L"Authentication requires a completed handshake."};
     }
-    if (!impl_->host_key_verified) {
-        return {ErrorCode::host_key_rejected,
-                L"Authentication is blocked until the host key is verified."};
+    if (!m_pImpl->m_bHostKeyVerified)
+    {
+        return {ErrorCode::host_key_rejected, L"Authentication is blocked until the host key is verified."};
     }
-    if (auth.username.empty() || auth.private_key.empty()) {
+    if (tAuth.username.empty() || tAuth.private_key.empty())
+    {
         return {ErrorCode::invalid_argument, L"Username and in-memory private key are required."};
     }
-    const auto* public_data = auth.public_key.empty() ? nullptr : auth.public_key.data();
-    const auto* passphrase = auth.passphrase.empty() ? nullptr : auth.passphrase.c_str();
-    const auto result = impl_->retry([&] {
-        return libssh2_userauth_publickey_frommemory(impl_->session,
-                                                     auth.username.data(),
-                                                     auth.username.size(),
-                                                     public_data,
-                                                     auth.public_key.size(),
-                                                     auth.private_key.data(),
-                                                     auth.private_key.size(),
-                                                     passphrase);
-    });
-    const auto status = impl_->result_status("Private-key authentication", result);
-    if (status)
-        impl_->authenticated = true;
-    return status;
+    const auto *pPublicData = tAuth.public_key.empty() ? nullptr : tAuth.public_key.data();
+    const auto *pPassphrase = tAuth.passphrase.empty() ? nullptr : tAuth.passphrase.c_str();
+    const auto tResult = m_pImpl->Retry(
+        [&]
+        {
+            return libssh2_userauth_publickey_frommemory(m_pImpl->session,
+                                                         tAuth.username.data(),
+                                                         tAuth.username.size(),
+                                                         pPublicData,
+                                                         tAuth.public_key.size(),
+                                                         tAuth.private_key.data(),
+                                                         tAuth.private_key.size(),
+                                                         pPassphrase);
+        });
+    const auto tStatus = m_pImpl->ResultStatus("Private-key authentication", tResult);
+    if (tStatus)
+    {
+        m_pImpl->m_bAuthenticated = true;
+    }
+    return tStatus;
 }
 
-Status SshSession::authenticate(const AgentAuth& auth) {
-    return authenticate(auth, impl_->config.io_timeout, {});
+Status SshSession::authenticate(const AgentAuth &tAuth)
+{
+    return authenticate(tAuth, m_pImpl->m_tConfig.io_timeout, {});
 }
 
-Status SshSession::authenticate(const AgentAuth& auth,
-                                std::chrono::milliseconds timeout,
-                                OperationCancelled cancelled) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (!impl_->handshake_done) {
+Status
+SshSession::authenticate(const AgentAuth &tAuth, std::chrono::milliseconds tTimeout, OperationCancelled tCancelled)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (!m_pImpl->m_bHandshakeDone)
+    {
         return {ErrorCode::protocol_error, L"Authentication requires a completed handshake."};
     }
-    if (!impl_->host_key_verified) {
-        return {ErrorCode::host_key_rejected,
-                L"Authentication is blocked until the host key is verified."};
+    if (!m_pImpl->m_bHostKeyVerified)
+    {
+        return {ErrorCode::host_key_rejected, L"Authentication is blocked until the host key is verified."};
     }
-    if (auth.username.empty()) {
+    if (tAuth.username.empty())
+    {
         return {ErrorCode::invalid_argument, L"Authentication username is required."};
     }
-    if (timeout <= std::chrono::milliseconds::zero() || timeout > std::chrono::minutes(5))
+    if (tTimeout <= std::chrono::milliseconds::zero() || tTimeout > std::chrono::minutes(5))
+    {
         return {ErrorCode::invalid_argument, L"Invalid Agent authentication timeout."};
-    Impl::BoundedOperation operation(*impl_, timeout, std::move(cancelled));
-    operation.wait_quantum = std::chrono::milliseconds(25);
-    const auto failure = [&](std::string_view name, int result) {
-        (void)operation.ready();
-        if (operation.interrupted) {
-            impl_->abort_transport();
-            return Status{operation.was_cancelled ? ErrorCode::cancelled : ErrorCode::network_error,
-                          operation.was_cancelled ? L"Agent authentication was cancelled."
-                                                  : L"Agent authentication exceeded its deadline."};
+    }
+    Impl::TBoundedOperation tOperation(*m_pImpl, tTimeout, std::move(tCancelled));
+    tOperation.m_tWaitQuantum = std::chrono::milliseconds(25);
+    const auto tFailure = [&](std::string_view sName, int nResult)
+    {
+        (void)tOperation.Ready();
+        if (tOperation.m_bInterrupted)
+        {
+            m_pImpl->AbortTransport();
+            return Status{tOperation.m_bWasCancelled ? ErrorCode::cancelled : ErrorCode::network_error,
+                          tOperation.m_bWasCancelled ? L"Agent authentication was cancelled."
+                                                     : L"Agent authentication exceeded its deadline."};
         }
-        if (result == LIBSSH2_ERROR_AGENT_PROTOCOL)
+        if (nResult == LIBSSH2_ERROR_AGENT_PROTOCOL)
+        {
             return Status{ErrorCode::protocol_error,
                           L"Windows OpenSSH Agent returned invalid data or closed its pipe."};
-        return operation.failure(name, result);
+        }
+        return tOperation.Failure(sName, nResult);
     };
-    if (!operation.ready())
-        return failure("Agent connection", LIBSSH2_ERROR_SOCKET_TIMEOUT);
-    WindowsOpenSshAgent agent([&] {
-        return operation.ready();
-    });
-    auto result = agent.connect();
-    if (result != 0 || !operation.ready())
-        return failure("Agent connection", result);
-    std::vector<WindowsOpenSshAgent::Bytes> keys;
-    result = agent.identities(keys);
-    if (result != 0 || !operation.ready())
-        return failure("Agent identity listing", result);
-    for (const auto& key : keys) {
-        WindowsOpenSshAgent::SignContext context{agent, key};
-        void* abstract = &context;
-        result = operation.retry([&] {
-            // RSA 签名算法回退可能经历 EAGAIN，随后服务器直接拒绝而不再次签名。
-            // 旧回调错误不能泄漏到这次调用，误阻止枚举剩余身份。
-            context.error = 0;
-            return libssh2_userauth_publickey(impl_->session,
-                                              auth.username.c_str(),
-                                              key.data(),
-                                              key.size(),
-                                              WindowsOpenSshAgent::Sign,
-                                              &abstract);
+    if (!tOperation.Ready())
+    {
+        return tFailure("Agent connection", LIBSSH2_ERROR_SOCKET_TIMEOUT);
+    }
+    CWindowsOpenSshAgent tAgent(
+        [&]
+        {
+            return tOperation.Ready();
         });
-        if (!operation.ready())
-            return failure("Agent authentication", result);
-        if (result == 0) {
-            impl_->authenticated = true;
+    auto tResult = tAgent.Connect();
+    if (tResult != 0 || !tOperation.Ready())
+    {
+        return tFailure("Agent connection", tResult);
+    }
+    std::vector<CWindowsOpenSshAgent::Bytes> arKeys;
+    tResult = tAgent.Identities(arKeys);
+    if (tResult != 0 || !tOperation.Ready())
+    {
+        return tFailure("Agent identity listing", tResult);
+    }
+    for (const auto &tKey : arKeys)
+    {
+        CWindowsOpenSshAgent::TSignContext tContext{tAgent, tKey};
+        void *pAbstract = &tContext;
+        tResult = tOperation.Retry(
+            [&]
+            {
+                // RSA 签名算法回退可能经历 EAGAIN，随后服务器直接拒绝而不再次签名。
+                // 旧回调错误不能泄漏到这次调用，误阻止枚举剩余身份。
+                tContext.m_nError = 0;
+                return libssh2_userauth_publickey(m_pImpl->session,
+                                                  tAuth.username.c_str(),
+                                                  tKey.data(),
+                                                  tKey.size(),
+                                                  CWindowsOpenSshAgent::Sign,
+                                                  &pAbstract);
+            });
+        if (!tOperation.Ready())
+        {
+            return tFailure("Agent authentication", tResult);
+        }
+        if (tResult == 0)
+        {
+            m_pImpl->m_bAuthenticated = true;
             return Status::ok();
         }
-        if (result == LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED && context.error &&
-            context.error != LIBSSH2_ERROR_AUTHENTICATION_FAILED)
-            return failure("Agent signing", context.error);
-        if (result != LIBSSH2_ERROR_AUTHENTICATION_FAILED &&
-            result != LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED) {
-            return failure("Agent authentication", result);
+        if (tResult == LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED && tContext.m_nError &&
+            tContext.m_nError != LIBSSH2_ERROR_AUTHENTICATION_FAILED)
+        {
+            return tFailure("Agent signing", tContext.m_nError);
+        }
+        if (tResult != LIBSSH2_ERROR_AUTHENTICATION_FAILED && tResult != LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED)
+        {
+            return tFailure("Agent authentication", tResult);
         }
     }
-    return {ErrorCode::authentication_failed,
-            L"No OpenSSH agent identity authenticated successfully."};
+    return {ErrorCode::authentication_failed, L"No OpenSSH agent identity authenticated successfully."};
 }
 
-Status SshSession::authenticate(const KeyboardInteractiveAuth& auth) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (!impl_->handshake_done) {
+Status SshSession::authenticate(const KeyboardInteractiveAuth &tAuth)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (!m_pImpl->m_bHandshakeDone)
+    {
         return {ErrorCode::protocol_error, L"Authentication requires a completed handshake."};
     }
-    if (!impl_->host_key_verified) {
-        return {ErrorCode::host_key_rejected,
-                L"Authentication is blocked until the host key is verified."};
+    if (!m_pImpl->m_bHostKeyVerified)
+    {
+        return {ErrorCode::host_key_rejected, L"Authentication is blocked until the host key is verified."};
     }
-    if (!auth.respond) {
-        return {ErrorCode::unsupported,
-                L"Keyboard-interactive authentication requires a secure prompt callback."};
+    if (!tAuth.respond)
+    {
+        return {ErrorCode::unsupported, L"Keyboard-interactive authentication requires a secure prompt callback."};
     }
-    impl_->active_keyboard = &auth;
-    struct ActiveKeyboardGuard {
-        Impl& owner;
-        ~ActiveKeyboardGuard() {
-            owner.active_keyboard = nullptr;
+    m_pImpl->m_pActiveKeyboard = &tAuth;
+    struct TActiveKeyboardGuard
+    {
+        Impl &m_tOwner;
+        ~TActiveKeyboardGuard()
+        {
+            m_tOwner.m_pActiveKeyboard = nullptr;
         }
-    } active{*impl_};
-    impl_->keyboard_error = Status::ok();
-    impl_->keyboard_callback_failed = false;
-    const auto result = impl_->retry([&] {
-        return libssh2_userauth_keyboard_interactive_ex(
-            impl_->session,
-            auth.username.data(),
-            static_cast<unsigned int>(auth.username.size()),
-            &Impl::keyboard_callback);
-    });
-    impl_->active_keyboard = nullptr;
-    if (impl_->keyboard_callback_failed)
+    } tActive{*m_pImpl};
+    m_pImpl->m_tKeyboardError = Status::ok();
+    m_pImpl->m_bKeyboardCallbackFailed = false;
+    const auto tResult = m_pImpl->Retry(
+        [&]
+        {
+            return libssh2_userauth_keyboard_interactive_ex(m_pImpl->session,
+                                                            tAuth.username.data(),
+                                                            static_cast<unsigned int>(tAuth.username.size()),
+                                                            &Impl::KeyboardCallback);
+        });
+    m_pImpl->m_pActiveKeyboard = nullptr;
+    if (m_pImpl->m_bKeyboardCallbackFailed)
+    {
         return {ErrorCode::io_error, L"Keyboard-interactive response callback failed."};
-    if (!impl_->keyboard_error)
-        return impl_->keyboard_error;
-    const auto status = impl_->result_status("Keyboard-interactive authentication", result);
-    if (status)
-        impl_->authenticated = true;
-    return status;
+    }
+    if (!m_pImpl->m_tKeyboardError)
+    {
+        return m_pImpl->m_tKeyboardError;
+    }
+    const auto tStatus = m_pImpl->ResultStatus("Keyboard-interactive authentication", tResult);
+    if (tStatus)
+    {
+        m_pImpl->m_bAuthenticated = true;
+    }
+    return tStatus;
 }
 
-const SessionConfig& SshSession::config() const noexcept {
-    return impl_->config;
+const SessionConfig &SshSession::config() const noexcept
+{
+    return m_pImpl->m_tConfig;
 }
-Status SshSession::configure_keepalive(const std::chrono::seconds interval, const bool want_reply) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (impl_->keepalive_pending != -1)
-        return {ErrorCode::conflict, L"Cannot reconfigure an in-flight SSH keepalive."};
-    if (interval.count() < 0 ||
-        static_cast<std::uint64_t>(interval.count()) > (std::numeric_limits<unsigned int>::max)()) {
-        return {ErrorCode::invalid_argument,
-                L"SSH keepalive interval is outside the supported range."};
+Status SshSession::configure_keepalive(const std::chrono::seconds tInterval, const bool bWantReply)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
     }
-    libssh2_keepalive_config(
-        impl_->session, want_reply ? 1 : 0, static_cast<unsigned int>(interval.count()));
+    if (m_pImpl->m_nKeepalivePending != -1)
+    {
+        return {ErrorCode::conflict, L"Cannot reconfigure an in-flight SSH keepalive."};
+    }
+    if (tInterval.count() < 0 ||
+        static_cast<std::uint64_t>(tInterval.count()) > (std::numeric_limits<unsigned int>::max)())
+    {
+        return {ErrorCode::invalid_argument, L"SSH keepalive interval is outside the supported range."};
+    }
+    libssh2_keepalive_config(m_pImpl->session, bWantReply ? 1 : 0, static_cast<unsigned int>(tInterval.count()));
     return Status::ok();
 }
 
-Result<AsyncProgress> SshSession::advance_keepalive() {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (!impl_->authenticated || impl_->disconnected) {
-        return Status{ErrorCode::protocol_error,
-                      L"SSH keepalive requires a live authenticated session."};
+Result<AsyncProgress> SshSession::advance_keepalive()
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
     }
-    int seconds_to_next = 0;
-    const int result =
-        slink_ssh_keepalive_step(impl_->session, &impl_->keepalive_pending, &seconds_to_next);
-    if (result == LIBSSH2_ERROR_EAGAIN)
-        return AsyncProgress{AsyncState::would_block, impl_->directions()};
-    if (result != 0)
-        return impl_->result_status("SSH keepalive", result);
+    if (!m_pImpl->m_bAuthenticated || m_pImpl->m_bDisconnected)
+    {
+        return Status{ErrorCode::protocol_error, L"SSH keepalive requires a live authenticated session."};
+    }
+    int nSecondsToNext = 0;
+    const int nResult = slink_ssh_keepalive_step(m_pImpl->session, &m_pImpl->m_nKeepalivePending, &nSecondsToNext);
+    if (nResult == LIBSSH2_ERROR_EAGAIN)
+    {
+        return AsyncProgress{AsyncState::would_block, m_pImpl->Directions()};
+    }
+    if (nResult != 0)
+    {
+        return m_pImpl->ResultStatus("SSH keepalive", nResult);
+    }
     return AsyncProgress{};
 }
-Status SshSession::send_keepalive() {
-    for (;;) {
-        auto progress = advance_keepalive();
-        if (!progress)
-            return progress.status();
-        if (progress.value().state == AsyncState::complete)
+Status SshSession::send_keepalive()
+{
+    for (;;)
+    {
+        auto tProgress = advance_keepalive();
+        if (!tProgress)
+        {
+            return tProgress.status();
+        }
+        if (tProgress.value().state == AsyncState::complete)
+        {
             return Status::ok();
-        if (!impl_->wait(progress.value().wait_for, impl_->config.io_timeout)) {
-            impl_->abort_transport();
+        }
+        if (!m_pImpl->m_tWait(tProgress.value().wait_for, m_pImpl->m_tConfig.io_timeout))
+        {
+            m_pImpl->AbortTransport();
             return {ErrorCode::network_error, L"SSH keepalive wait failed; transport was fenced."};
         }
     }
 }
-Status SshSession::abandon() {
-    if (impl_->owner != std::this_thread::get_id())
-        return {ErrorCode::invalid_argument,
-                L"SSH native finalization requires its owning thread."};
-    return impl_->abandon_native();
+Status SshSession::abandon()
+{
+    if (m_pImpl->m_tOwner != std::this_thread::get_id())
+    {
+        return {ErrorCode::invalid_argument, L"SSH native finalization requires its owning thread."};
+    }
+    return m_pImpl->AbandonNative();
 }
-bool SshSession::native_closed() const noexcept {
-    return impl_->session == nullptr;
+bool SshSession::native_closed() const noexcept
+{
+    return m_pImpl->session == nullptr;
 }
-bool SshSession::is_owner_thread() const noexcept {
-    return impl_->owner == std::this_thread::get_id();
+bool SshSession::is_owner_thread() const noexcept
+{
+    return m_pImpl->m_tOwner == std::this_thread::get_id();
 }
 
-Status SshSession::set_socket_waiter(SocketWaitCallback wait) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (!wait) {
+Status SshSession::set_socket_waiter(SocketWaitCallback tWait)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (!tWait)
+    {
         return {ErrorCode::invalid_argument, L"Socket wait callback cannot be empty."};
     }
-    impl_->wait = std::move(wait);
+    m_pImpl->m_tWait = std::move(tWait);
     return Status::ok();
 }
-std::uintptr_t SshSession::native_socket() const noexcept {
-    return static_cast<std::uintptr_t>(impl_->socket);
+std::uintptr_t SshSession::native_socket() const noexcept
+{
+    return static_cast<std::uintptr_t>(m_pImpl->m_hSocket);
 }
 
-Status SshSession::disconnect() {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    const auto result = impl_->retry([&] {
-        return libssh2_session_disconnect_ex(
-            impl_->session, SSH_DISCONNECT_BY_APPLICATION, "SLink disconnect", "");
-    });
-    if (result == 0)
-        impl_->disconnected = true;
-    return impl_->result_status("SSH disconnect", result);
-}
-
-class ShellChannel::Impl {
-public:
-    Impl(std::shared_ptr<SshSession> parent, LIBSSH2_CHANNEL* value)
-        : session(std::move(parent)), channel(value) {}
-    ~Impl() {
-        if (channel != nullptr)
-            session->impl_->release_channel(channel);
+Status SshSession::disconnect()
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
     }
-    std::shared_ptr<SshSession> session;
-    LIBSSH2_CHANNEL* channel{};
-    std::optional<std::pair<std::uint32_t, std::uint32_t>> pending_resize;
-};
-
-ShellChannel::ShellChannel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-ShellChannel::~ShellChannel() = default;
-bool ShellChannel::belongs_to(const SshSession& session) const noexcept {
-    return impl_->session.get() == &session;
+    const auto tResult = m_pImpl->Retry(
+        [&]
+        {
+            return libssh2_session_disconnect_ex(
+                m_pImpl->session, SSH_DISCONNECT_BY_APPLICATION, "SLink disconnect", "");
+        });
+    if (tResult == 0)
+    {
+        m_pImpl->m_bDisconnected = true;
+    }
+    return m_pImpl->ResultStatus("SSH disconnect", tResult);
 }
 
-class AuxiliaryChannel::Impl {
+class ShellChannel::Impl
+{
 public:
-    Impl(std::shared_ptr<SshSession> parent, std::size_t slot_index)
-        : session(std::move(parent)), index(slot_index) {}
-    ~Impl() {
-        if (!reserved)
-            return;
-        auto& parent = *session->impl_;
-        std::scoped_lock lock(parent.auxiliary_mutex);
-        auto& slot = parent.auxiliaries[index];
-        // No libssh2 call, including on a non-owner thread. Parent lifetime must
-        // still be owned by the Reactor so releasing this reference is harmless.
-        if (slot.phase == SshSession::Impl::AuxiliaryPhase::created ||
-            slot.phase == SshSession::Impl::AuxiliaryPhase::closed) {
-            SshSession::Impl::clear_auxiliary_buffers(slot);
-            slot = {};
-        } else {
-            slot.retired = true;
-            slot.close_requested = true;
+    Impl(std::shared_ptr<SshSession> pParent, LIBSSH2_CHANNEL *pValue) : session(std::move(pParent)), m_pChannel(pValue)
+    {
+    }
+    ~Impl()
+    {
+        if (m_pChannel != nullptr)
+        {
+            session->m_pImpl->ReleaseChannel(m_pChannel);
         }
     }
     std::shared_ptr<SshSession> session;
-    std::size_t index;
-    bool reserved{};
+    LIBSSH2_CHANNEL *m_pChannel{};
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> m_nPendingResize;
 };
 
-AuxiliaryChannel::AuxiliaryChannel(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ShellChannel::ShellChannel(std::unique_ptr<Impl> pImpl) : m_pImpl(std::move(pImpl))
+{
+}
+ShellChannel::~ShellChannel() = default;
+bool ShellChannel::belongs_to(const SshSession &tSession) const noexcept
+{
+    return m_pImpl->session.get() == &tSession;
+}
+
+class AuxiliaryChannel::Impl
+{
+public:
+    Impl(std::shared_ptr<SshSession> pParent, std::size_t nSlotIndex)
+        : session(std::move(pParent)), m_nIndex(nSlotIndex)
+    {
+    }
+    ~Impl()
+    {
+        if (!m_bReserved)
+        {
+            return;
+        }
+        auto &tParent = *session->m_pImpl;
+        std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+        auto &tSlot = tParent.m_arAuxiliaries[m_nIndex];
+        // No libssh2 call, including on a non-owner thread. Parent lifetime must
+        // still be owned by the Reactor so releasing this reference is harmless.
+        if (tSlot.m_tPhase == SshSession::Impl::AuxiliaryPhase::created ||
+            tSlot.m_tPhase == SshSession::Impl::AuxiliaryPhase::closed)
+        {
+            SshSession::Impl::ClearAuxiliaryBuffers(tSlot);
+            tSlot = {};
+        }
+        else
+        {
+            tSlot.m_bRetired = true;
+            tSlot.m_tCloseRequested = true;
+        }
+    }
+    std::shared_ptr<SshSession> session;
+    std::size_t m_nIndex;
+    bool m_bReserved{};
+};
+
+AuxiliaryChannel::AuxiliaryChannel(std::unique_ptr<Impl> pImpl) : m_pImpl(std::move(pImpl))
+{
+}
 AuxiliaryChannel::~AuxiliaryChannel() = default;
 
-Result<std::unique_ptr<AuxiliaryChannel>>
-SshSession::create_auxiliary_channel(std::string command) {
-    SensitiveStringGuard command_guard{command};
-    if (const auto status = impl_->require_owner(); !status)
-        return status;
-    if (command.empty() || command.size() > 64 * 1024 || command.find('\0') != command.npos)
+Result<std::unique_ptr<AuxiliaryChannel>> SshSession::create_auxiliary_channel(std::string sCommand)
+{
+    TSensitiveStringGuard tCommandGuard{sCommand};
+    if (const auto tStatus = m_pImpl->RequireOwner(); !tStatus)
+    {
+        return tStatus;
+    }
+    if (sCommand.empty() || sCommand.size() > 64 * 1024 || sCommand.find('\0') != sCommand.npos)
+    {
         return Status{ErrorCode::invalid_argument, L"Invalid auxiliary exec command."};
-    if (!impl_->authenticated)
-        return Status{ErrorCode::authentication_failed,
-                      L"Auxiliary channel requires authentication."};
-    std::scoped_lock lock(impl_->auxiliary_mutex);
-    for (std::size_t i = 0; i < impl_->auxiliaries.size(); ++i) {
-        auto& slot = impl_->auxiliaries[i];
-        if (slot.phase != Impl::AuxiliaryPhase::unused)
+    }
+    if (!m_pImpl->m_bAuthenticated)
+    {
+        return Status{ErrorCode::authentication_failed, L"Auxiliary channel requires authentication."};
+    }
+    std::scoped_lock tLock(m_pImpl->m_tAuxiliaryMutex);
+    for (std::size_t nI = 0; nI < m_pImpl->m_arAuxiliaries.size(); ++nI)
+    {
+        auto &tSlot = m_pImpl->m_arAuxiliaries[nI];
+        if (tSlot.m_tPhase != Impl::AuxiliaryPhase::unused)
+        {
             continue;
+        }
         // Allocate wrappers before claiming the slot; allocation failure cannot
         // strand quota or invoke a locking retirement destructor under this lock.
-        auto state = std::make_unique<AuxiliaryChannel::Impl>(shared_from_this(), i);
-        auto result = std::unique_ptr<AuxiliaryChannel>(new AuxiliaryChannel(std::move(state)));
+        auto tState = std::make_unique<AuxiliaryChannel::Impl>(shared_from_this(), nI);
+        auto tResult = std::unique_ptr<AuxiliaryChannel>(new AuxiliaryChannel(std::move(tState)));
         // Copy then wipe the by-value parameter on every exit, including its
         // full live SSO range. An ordinary string move can leave a nonce tail.
-        slot.command = command;
-        slot.phase = Impl::AuxiliaryPhase::created;
-        result->impl_->reserved = true;
-        return result;
+        tSlot.m_sCommand = sCommand;
+        tSlot.m_tPhase = Impl::AuxiliaryPhase::created;
+        tResult->m_pImpl->m_bReserved = true;
+        return tResult;
     }
     return Status{ErrorCode::conflict, L"Auxiliary channel quota exhausted."};
 }
 
-Result<AsyncProgress> SshSession::advance_auxiliary_cleanup() {
-    if (const auto status = impl_->require_owner(); !status)
-        return status;
-    std::scoped_lock lock(impl_->auxiliary_mutex);
-    auto selected = impl_->auxiliaries.size();
+Result<AsyncProgress> SshSession::advance_auxiliary_cleanup()
+{
+    if (const auto tStatus = m_pImpl->RequireOwner(); !tStatus)
+    {
+        return tStatus;
+    }
+    std::scoped_lock tLock(m_pImpl->m_tAuxiliaryMutex);
+    auto tSelected = m_pImpl->m_arAuxiliaries.size();
     // Do not alternate retired operations across EAGAIN. This only arbitrates
     // the cleanup slots; it is not a gate for ordinary PTY/session operations.
-    for (std::size_t i = 0; i < impl_->auxiliaries.size(); ++i) {
-        const auto& slot = impl_->auxiliaries[i];
-        if (slot.retired && !slot.parked && slot.pending != Impl::AuxiliaryPending::none) {
-            selected = i;
+    for (std::size_t nI = 0; nI < m_pImpl->m_arAuxiliaries.size(); ++nI)
+    {
+        const auto &tSlot = m_pImpl->m_arAuxiliaries[nI];
+        if (tSlot.m_bRetired && !tSlot.m_bParked && tSlot.m_tPending != Impl::AuxiliaryPending::none)
+        {
+            tSelected = nI;
             break;
         }
     }
-    if (selected == impl_->auxiliaries.size()) {
-        for (std::size_t n = 0; n < impl_->auxiliaries.size(); ++n) {
-            const auto i = impl_->auxiliary_cleanup_cursor++ % impl_->auxiliaries.size();
-            if (impl_->auxiliaries[i].retired && !impl_->auxiliaries[i].parked) {
-                selected = i;
+    if (tSelected == m_pImpl->m_arAuxiliaries.size())
+    {
+        for (std::size_t nN = 0; nN < m_pImpl->m_arAuxiliaries.size(); ++nN)
+        {
+            const auto tI = m_pImpl->m_nAuxiliaryCleanupCursor++ % m_pImpl->m_arAuxiliaries.size();
+            if (m_pImpl->m_arAuxiliaries[tI].m_bRetired && !m_pImpl->m_arAuxiliaries[tI].m_bParked)
+            {
+                tSelected = tI;
                 break;
             }
         }
     }
-    if (selected == impl_->auxiliaries.size())
+    if (tSelected == m_pImpl->m_arAuxiliaries.size())
+    {
         return AsyncProgress{};
-    auto& slot = impl_->auxiliaries[selected];
-    auto progress = impl_->advance_auxiliary_close(slot);
-    if (slot.phase == Impl::AuxiliaryPhase::closed) {
-        Impl::clear_auxiliary_buffers(slot);
-        slot = {};
     }
-    if (!progress)
-        return progress.status();
-    for (const auto& remaining : impl_->auxiliaries)
-        if (remaining.retired && !remaining.parked)
-            return AsyncProgress{AsyncState::would_block, progress.value().wait_for};
+    auto &tSlot = m_pImpl->m_arAuxiliaries[tSelected];
+    auto tProgress = m_pImpl->AdvanceAuxiliaryClose(tSlot);
+    if (tSlot.m_tPhase == Impl::AuxiliaryPhase::closed)
+    {
+        Impl::ClearAuxiliaryBuffers(tSlot);
+        tSlot = {};
+    }
+    if (!tProgress)
+    {
+        return tProgress.status();
+    }
+    for (const auto &tRemaining : m_pImpl->m_arAuxiliaries)
+    {
+        if (tRemaining.m_bRetired && !tRemaining.m_bParked)
+        {
+            return AsyncProgress{AsyncState::would_block, tProgress.value().wait_for};
+        }
+    }
     return AsyncProgress{};
 }
 
-Result<AsyncProgress> AuxiliaryChannel::advance_open() {
-    auto& parent = *impl_->session->impl_;
-    if (const auto status = parent.require_owner(); !status)
-        return status;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    auto& slot = parent.auxiliaries[impl_->index];
-    if (slot.close_requested)
+Result<AsyncProgress> AuxiliaryChannel::advance_open()
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    if (const auto tStatus = tParent.RequireOwner(); !tStatus)
+    {
+        return tStatus;
+    }
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    auto &tSlot = tParent.m_arAuxiliaries[m_pImpl->m_nIndex];
+    if (tSlot.m_tCloseRequested)
+    {
         return Status{ErrorCode::conflict, L"Auxiliary channel is closing."};
-    return parent.advance_auxiliary_open(slot);
+    }
+    return tParent.AdvanceAuxiliaryOpen(tSlot);
 }
 
-Result<ChannelIo> AuxiliaryChannel::read(std::span<std::byte> output, bool stderr_stream) {
-    auto& parent = *impl_->session->impl_;
-    if (const auto status = parent.require_owner(); !status)
-        return status;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    auto& slot = parent.auxiliaries[impl_->index];
-    const auto operation = stderr_stream ? SshSession::Impl::AuxiliaryPending::read_err
-                                         : SshSession::Impl::AuxiliaryPending::read_out;
-    if (slot.phase != SshSession::Impl::AuxiliaryPhase::open || slot.close_requested ||
-        (slot.pending != SshSession::Impl::AuxiliaryPending::none && slot.pending != operation))
-        return Status{ErrorCode::conflict,
-                      L"Auxiliary read conflicts with an in-flight operation."};
-    if (output.empty() || output.size() > 64 * 1024)
+Result<ChannelIo> AuxiliaryChannel::read(std::span<std::byte> arOutput, bool bStderrStream)
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    if (const auto tStatus = tParent.RequireOwner(); !tStatus)
+    {
+        return tStatus;
+    }
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    auto &tSlot = tParent.m_arAuxiliaries[m_pImpl->m_nIndex];
+    const auto tOperation =
+        bStderrStream ? SshSession::Impl::AuxiliaryPending::read_err : SshSession::Impl::AuxiliaryPending::read_out;
+    if (tSlot.m_tPhase != SshSession::Impl::AuxiliaryPhase::open || tSlot.m_tCloseRequested ||
+        (tSlot.m_tPending != SshSession::Impl::AuxiliaryPending::none && tSlot.m_tPending != tOperation))
+    {
+        return Status{ErrorCode::conflict, L"Auxiliary read conflicts with an in-flight operation."};
+    }
+    if (arOutput.empty() || arOutput.size() > 64 * 1024)
+    {
         return Status{ErrorCode::invalid_argument, L"Invalid auxiliary read size."};
-    if (slot.pending == operation && slot.pending_read_size != output.size())
+    }
+    if (tSlot.m_tPending == tOperation && tSlot.m_nPendingReadSize != arOutput.size())
+    {
         return Status{ErrorCode::invalid_argument, L"Auxiliary read retry changed its size."};
-    const auto result = libssh2_channel_read_ex(slot.channel,
-                                                stderr_stream ? SSH_EXTENDED_DATA_STDERR : 0,
-                                                reinterpret_cast<char*>(output.data()),
-                                                output.size());
-    if (result == LIBSSH2_ERROR_EAGAIN) {
-        const auto directions = parent.directions();
+    }
+    const auto tResult = libssh2_channel_read_ex(tSlot.m_pChannel,
+                                                 bStderrStream ? SSH_EXTENDED_DATA_STDERR : 0,
+                                                 reinterpret_cast<char *>(arOutput.data()),
+                                                 arOutput.size());
+    if (tResult == LIBSSH2_ERROR_EAGAIN)
+    {
+        const auto tDirections = tParent.Directions();
         // A plain inbound wait has no pending window-adjust packet. Pin reads
         // conservatively when a write (or unknown) direction may be involved.
-        slot.pending = directions == WaitDirection::read ? SshSession::Impl::AuxiliaryPending::none
-                                                         : operation;
-        slot.pending_read_size = output.size();
-        return ChannelIo{0, false, directions};
+        tSlot.m_tPending = tDirections == WaitDirection::read ? SshSession::Impl::AuxiliaryPending::none : tOperation;
+        tSlot.m_nPendingReadSize = arOutput.size();
+        return ChannelIo{0, false, tDirections};
     }
-    slot.pending = SshSession::Impl::AuxiliaryPending::none;
-    if (result < 0)
-        return parent.auxiliary_error(static_cast<int>(result));
-    return ChannelIo{static_cast<std::size_t>(result), libssh2_channel_eof(slot.channel) != 0};
+    tSlot.m_tPending = SshSession::Impl::AuxiliaryPending::none;
+    if (tResult < 0)
+    {
+        return tParent.AuxiliaryError(static_cast<int>(tResult));
+    }
+    return ChannelIo{static_cast<std::size_t>(tResult), libssh2_channel_eof(tSlot.m_pChannel) != 0};
 }
 
-Result<ChannelIo> AuxiliaryChannel::write(std::span<const std::byte> input) {
-    auto& parent = *impl_->session->impl_;
-    if (const auto status = parent.require_owner(); !status)
-        return status;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    auto& slot = parent.auxiliaries[impl_->index];
-    if (slot.phase != SshSession::Impl::AuxiliaryPhase::open || slot.close_requested ||
-        (slot.pending != SshSession::Impl::AuxiliaryPending::none &&
-         slot.pending != SshSession::Impl::AuxiliaryPending::write))
-        return Status{ErrorCode::conflict,
-                      L"Auxiliary write conflicts with an in-flight operation."};
-    if (input.empty() || input.size() > 64 * 1024)
+Result<ChannelIo> AuxiliaryChannel::write(std::span<const std::byte> arInput)
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    if (const auto tStatus = tParent.RequireOwner(); !tStatus)
+    {
+        return tStatus;
+    }
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    auto &tSlot = tParent.m_arAuxiliaries[m_pImpl->m_nIndex];
+    if (tSlot.m_tPhase != SshSession::Impl::AuxiliaryPhase::open || tSlot.m_tCloseRequested ||
+        (tSlot.m_tPending != SshSession::Impl::AuxiliaryPending::none &&
+         tSlot.m_tPending != SshSession::Impl::AuxiliaryPending::write))
+    {
+        return Status{ErrorCode::conflict, L"Auxiliary write conflicts with an in-flight operation."};
+    }
+    if (arInput.empty() || arInput.size() > 64 * 1024)
+    {
         return Status{ErrorCode::invalid_argument, L"Invalid auxiliary write size."};
-    const std::string_view bytes(reinterpret_cast<const char*>(input.data()), input.size());
-    if (slot.pending == SshSession::Impl::AuxiliaryPending::write) {
-        if (bytes != slot.pending_write)
+    }
+    const std::string_view sBytes(reinterpret_cast<const char *>(arInput.data()), arInput.size());
+    if (tSlot.m_tPending == SshSession::Impl::AuxiliaryPending::write)
+    {
+        if (sBytes != tSlot.m_sPendingWrite)
+        {
             return Status{ErrorCode::invalid_argument, L"Auxiliary write retry changed its bytes."};
-    } else {
-        slot.pending_write.assign(bytes);
+        }
     }
-    const auto result = libssh2_channel_write_ex(
-        slot.channel, 0, slot.pending_write.data(), slot.pending_write.size());
-    if (result == LIBSSH2_ERROR_EAGAIN) {
-        slot.pending = SshSession::Impl::AuxiliaryPending::write;
-        return ChannelIo{0, false, parent.directions()};
+    else
+    {
+        tSlot.m_sPendingWrite.assign(sBytes);
     }
-    slot.pending = SshSession::Impl::AuxiliaryPending::none;
-    SshSession::Impl::clear_auxiliary_write(slot);
-    if (result < 0)
-        return parent.auxiliary_error(static_cast<int>(result));
-    return ChannelIo{static_cast<std::size_t>(result), libssh2_channel_eof(slot.channel) != 0};
+    const auto tResult =
+        libssh2_channel_write_ex(tSlot.m_pChannel, 0, tSlot.m_sPendingWrite.data(), tSlot.m_sPendingWrite.size());
+    if (tResult == LIBSSH2_ERROR_EAGAIN)
+    {
+        tSlot.m_tPending = SshSession::Impl::AuxiliaryPending::write;
+        return ChannelIo{0, false, tParent.Directions()};
+    }
+    tSlot.m_tPending = SshSession::Impl::AuxiliaryPending::none;
+    SshSession::Impl::ClearAuxiliaryWrite(tSlot);
+    if (tResult < 0)
+    {
+        return tParent.AuxiliaryError(static_cast<int>(tResult));
+    }
+    return ChannelIo{static_cast<std::size_t>(tResult), libssh2_channel_eof(tSlot.m_pChannel) != 0};
 }
 
-Status AuxiliaryChannel::request_close() {
-    auto& parent = *impl_->session->impl_;
-    if (const auto status = parent.require_owner(); !status)
-        return status;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    parent.auxiliaries[impl_->index].close_requested = true;
+Status AuxiliaryChannel::request_close()
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    if (const auto tStatus = tParent.RequireOwner(); !tStatus)
+    {
+        return tStatus;
+    }
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    tParent.m_arAuxiliaries[m_pImpl->m_nIndex].m_tCloseRequested = true;
     return Status::ok();
 }
 
-Result<AsyncProgress> AuxiliaryChannel::advance_close() {
-    auto& parent = *impl_->session->impl_;
-    if (const auto status = parent.require_owner(); !status)
-        return status;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    return parent.advance_auxiliary_close(parent.auxiliaries[impl_->index]);
+Result<AsyncProgress> AuxiliaryChannel::advance_close()
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    if (const auto tStatus = tParent.RequireOwner(); !tStatus)
+    {
+        return tStatus;
+    }
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    return tParent.AdvanceAuxiliaryClose(tParent.m_arAuxiliaries[m_pImpl->m_nIndex]);
 }
 
-bool AuxiliaryChannel::opened() const {
-    auto& parent = *impl_->session->impl_;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    const auto& slot = parent.auxiliaries[impl_->index];
-    return slot.phase == SshSession::Impl::AuxiliaryPhase::open && !slot.close_requested;
+bool AuxiliaryChannel::opened() const
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    const auto &tSlot = tParent.m_arAuxiliaries[m_pImpl->m_nIndex];
+    return tSlot.m_tPhase == SshSession::Impl::AuxiliaryPhase::open && !tSlot.m_tCloseRequested;
 }
 
-bool AuxiliaryChannel::closed() const {
-    auto& parent = *impl_->session->impl_;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    return parent.auxiliaries[impl_->index].phase == SshSession::Impl::AuxiliaryPhase::closed;
+bool AuxiliaryChannel::closed() const
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    return tParent.m_arAuxiliaries[m_pImpl->m_nIndex].m_tPhase == SshSession::Impl::AuxiliaryPhase::closed;
 }
 
-bool AuxiliaryChannel::busy() const {
-    auto& parent = *impl_->session->impl_;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    return parent.auxiliaries[impl_->index].pending != SshSession::Impl::AuxiliaryPending::none;
+bool AuxiliaryChannel::busy() const
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    return tParent.m_arAuxiliaries[m_pImpl->m_nIndex].m_tPending != SshSession::Impl::AuxiliaryPending::none;
 }
-bool AuxiliaryChannel::rejected() const {
-    auto& parent = *impl_->session->impl_;
-    std::scoped_lock lock(parent.auxiliary_mutex);
-    return parent.auxiliaries[impl_->index].startup_rejected;
+bool AuxiliaryChannel::rejected() const
+{
+    auto &tParent = *m_pImpl->session->m_pImpl;
+    std::scoped_lock tLock(tParent.m_tAuxiliaryMutex);
+    return tParent.m_arAuxiliaries[m_pImpl->m_nIndex].m_bStartupRejected;
 }
 
 Result<std::unique_ptr<ShellChannel>>
-SshSession::open_shell(std::string terminal_type, std::uint32_t columns, std::uint32_t rows) {
-    return open_terminal_channel(
-        std::move(terminal_type), columns, rows, {}, impl_->config.io_timeout, {});
+SshSession::open_shell(std::string sTerminalType, std::uint32_t nColumns, std::uint32_t nRows)
+{
+    return open_terminal_channel(std::move(sTerminalType), nColumns, nRows, {}, m_pImpl->m_tConfig.io_timeout, {});
 }
 
-Result<std::unique_ptr<ShellChannel>>
-SshSession::open_pty_command(std::string terminal_type,
-                             std::uint32_t columns,
-                             std::uint32_t rows,
-                             std::string command,
-                             std::chrono::milliseconds timeout,
-                             OperationCancelled cancelled) {
-    if (command.empty())
+Result<std::unique_ptr<ShellChannel>> SshSession::open_pty_command(std::string sTerminalType,
+                                                                   std::uint32_t nColumns,
+                                                                   std::uint32_t nRows,
+                                                                   std::string sCommand,
+                                                                   std::chrono::milliseconds tTimeout,
+                                                                   OperationCancelled tCancelled)
+{
+    if (sCommand.empty())
+    {
         return Status{ErrorCode::invalid_argument, L"PTY command cannot be empty."};
+    }
     return open_terminal_channel(
-        std::move(terminal_type), columns, rows, std::move(command), timeout, std::move(cancelled));
+        std::move(sTerminalType), nColumns, nRows, std::move(sCommand), tTimeout, std::move(tCancelled));
 }
 
-Result<std::unique_ptr<ShellChannel>>
-SshSession::open_terminal_channel(std::string terminal_type,
-                                  std::uint32_t columns,
-                                  std::uint32_t rows,
-                                  std::string command,
-                                  std::chrono::milliseconds timeout,
-                                  OperationCancelled cancelled) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (terminal_type.empty() || terminal_type.size() > 128 ||
-        terminal_type.find('\0') != std::string::npos || !columns || !rows ||
-        columns > static_cast<std::uint32_t>(INT_MAX) ||
-        rows > static_cast<std::uint32_t>(INT_MAX) || command.size() > 64 * 1024 ||
-        command.find('\0') != std::string::npos || timeout <= std::chrono::milliseconds::zero() ||
-        timeout > std::chrono::minutes(1))
+Result<std::unique_ptr<ShellChannel>> SshSession::open_terminal_channel(std::string sTerminalType,
+                                                                        std::uint32_t nColumns,
+                                                                        std::uint32_t nRows,
+                                                                        std::string sCommand,
+                                                                        std::chrono::milliseconds tTimeout,
+                                                                        OperationCancelled tCancelled)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (sTerminalType.empty() || sTerminalType.size() > 128 || sTerminalType.find('\0') != std::string::npos ||
+        !nColumns || !nRows || nColumns > static_cast<std::uint32_t>(INT_MAX) ||
+        nRows > static_cast<std::uint32_t>(INT_MAX) || sCommand.size() > 64 * 1024 ||
+        sCommand.find('\0') != std::string::npos || tTimeout <= std::chrono::milliseconds::zero() ||
+        tTimeout > std::chrono::minutes(1))
+    {
         return Status{ErrorCode::invalid_argument, L"Invalid PTY command parameters."};
-    if (!impl_->authenticated) {
-        return Status{ErrorCode::authentication_failed,
-                      L"Shell channel requires an authenticated session."};
     }
-    Impl::BoundedOperation operation(*impl_, timeout, std::move(cancelled));
-    auto* channel = operation.open();
-    if (channel == nullptr) {
-        const auto error = libssh2_session_last_errno(impl_->session);
-        return operation.failure("Open shell channel", error);
+    if (!m_pImpl->m_bAuthenticated)
+    {
+        return Status{ErrorCode::authentication_failed, L"Shell channel requires an authenticated session."};
     }
-    Impl::ChannelOwner owner{impl_.get(), channel};
-    auto result = operation.retry([&] {
-        return libssh2_channel_request_pty_ex(channel,
-                                              terminal_type.data(),
-                                              static_cast<unsigned int>(terminal_type.size()),
-                                              nullptr,
-                                              0,
-                                              static_cast<int>(columns),
-                                              static_cast<int>(rows),
-                                              0,
-                                              0);
-    });
-    if (result == 0) {
-        result = operation.retry([&] {
-            return command.empty()
-                       ? libssh2_channel_shell(channel)
-                       : libssh2_channel_process_startup(channel,
-                                                         "exec",
-                                                         4,
-                                                         command.data(),
-                                                         static_cast<unsigned int>(command.size()));
+    Impl::TBoundedOperation tOperation(*m_pImpl, tTimeout, std::move(tCancelled));
+    auto *pChannel = tOperation.open();
+    if (pChannel == nullptr)
+    {
+        const auto tError = libssh2_session_last_errno(m_pImpl->session);
+        return tOperation.Failure("Open shell channel", tError);
+    }
+    Impl::TChannelOwner tOwner{m_pImpl.get(), pChannel};
+    auto tResult = tOperation.Retry(
+        [&]
+        {
+            return libssh2_channel_request_pty_ex(pChannel,
+                                                  sTerminalType.data(),
+                                                  static_cast<unsigned int>(sTerminalType.size()),
+                                                  nullptr,
+                                                  0,
+                                                  static_cast<int>(nColumns),
+                                                  static_cast<int>(nRows),
+                                                  0,
+                                                  0);
         });
+    if (tResult == 0)
+    {
+        tResult = tOperation.Retry(
+            [&]
+            {
+                return sCommand.empty()
+                           ? libssh2_channel_shell(pChannel)
+                           : libssh2_channel_process_startup(
+                                 pChannel, "exec", 4, sCommand.data(), static_cast<unsigned int>(sCommand.size()));
+            });
     }
-    if (result != 0) {
-        return operation.failure("Start PTY shell", result);
+    if (tResult != 0)
+    {
+        return tOperation.Failure("Start PTY shell", tResult);
     }
     // 所有可能抛 bad_alloc 的包装器分配先用空 channel 完成。任一步分配失败都由
     // ChannelOwner 回收原生句柄，不能在 make_unique/new 之间出现泄漏或双重释放。
-    auto state = std::make_unique<ShellChannel::Impl>(shared_from_this(), nullptr);
-    auto shell = std::unique_ptr<ShellChannel>(new ShellChannel(std::move(state)));
-    shell->impl_->channel = owner.release();
-    return shell;
+    auto tState = std::make_unique<ShellChannel::Impl>(shared_from_this(), nullptr);
+    auto tShell = std::unique_ptr<ShellChannel>(new ShellChannel(std::move(tState)));
+    tShell->m_pImpl->m_pChannel = tOwner.release();
+    return tShell;
 }
 
-Result<CommandResult> SshSession::execute_command(std::string command,
-                                                  std::size_t maximum_output,
-                                                  std::chrono::milliseconds timeout,
-                                                  OperationCancelled cancelled) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (command.empty() || command.size() > 64 * 1024 || command.find('\0') != std::string::npos ||
-        maximum_output > 1024 * 1024 || timeout <= std::chrono::milliseconds::zero() ||
-        timeout > std::chrono::minutes(1))
+Result<CommandResult> SshSession::execute_command(std::string sCommand,
+                                                  std::size_t nMaximumOutput,
+                                                  std::chrono::milliseconds tTimeout,
+                                                  OperationCancelled tCancelled)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (sCommand.empty() || sCommand.size() > 64 * 1024 || sCommand.find('\0') != std::string::npos ||
+        nMaximumOutput > 1024 * 1024 || tTimeout <= std::chrono::milliseconds::zero() ||
+        tTimeout > std::chrono::minutes(1))
+    {
         return Status{ErrorCode::invalid_argument, L"Invalid SSH command parameters."};
-    if (!impl_->authenticated)
-        return Status{ErrorCode::authentication_failed,
-                      L"Command channel requires an authenticated session."};
-    Impl::BoundedOperation operation(*impl_, timeout, std::move(cancelled));
-    auto* channel = operation.open();
-    if (!channel)
-        return operation.failure("Open command channel",
-                                 libssh2_session_last_errno(impl_->session));
-    Impl::ChannelOwner owner{impl_.get(), channel};
-    int result = operation.retry([&] {
-        return libssh2_channel_process_startup(
-            channel, "exec", 4, command.data(), static_cast<unsigned int>(command.size()));
-    });
-    if (result != 0)
-        return operation.failure("Execute SSH command", result);
+    }
+    if (!m_pImpl->m_bAuthenticated)
+    {
+        return Status{ErrorCode::authentication_failed, L"Command channel requires an authenticated session."};
+    }
+    Impl::TBoundedOperation tOperation(*m_pImpl, tTimeout, std::move(tCancelled));
+    auto *pChannel = tOperation.open();
+    if (!pChannel)
+    {
+        return tOperation.Failure("Open command channel", libssh2_session_last_errno(m_pImpl->session));
+    }
+    Impl::TChannelOwner tOwner{m_pImpl.get(), pChannel};
+    int nResult = tOperation.Retry(
+        [&]
+        {
+            return libssh2_channel_process_startup(
+                pChannel, "exec", 4, sCommand.data(), static_cast<unsigned int>(sCommand.size()));
+        });
+    if (nResult != 0)
+    {
+        return tOperation.Failure("Execute SSH command", nResult);
+    }
     // 探测命令不读取用户输入。尽早关闭 stdin，避免 read/cat 之类错误配置一直等待，
     // 仍以同一总截止时间处理输出和远端退出。
-    result = operation.retry([&] {
-        return libssh2_channel_send_eof(channel);
-    });
-    if (result != 0)
-        return operation.failure("Close command input", result);
+    nResult = tOperation.Retry(
+        [&]
+        {
+            return libssh2_channel_send_eof(pChannel);
+        });
+    if (nResult != 0)
+    {
+        return tOperation.Failure("Close command input", nResult);
+    }
 
-    CommandResult output;
-    std::array<char, 4096> buffer{};
-    for (;;) {
-        if (!operation.ready())
-            return operation.failure("Read command output", LIBSSH2_ERROR_SOCKET_TIMEOUT);
-        bool read_any{};
-        for (const int stream : {0, SSH_EXTENDED_DATA_STDERR}) {
-            const auto count =
-                libssh2_channel_read_ex(channel, stream, buffer.data(), buffer.size());
-            if (count == LIBSSH2_ERROR_EAGAIN)
+    CommandResult tOutput;
+    std::array<char, 4096> arBuffer{};
+    for (;;)
+    {
+        if (!tOperation.Ready())
+        {
+            return tOperation.Failure("Read command output", LIBSSH2_ERROR_SOCKET_TIMEOUT);
+        }
+        bool bReadAny{};
+        for (const int nStream : {0, SSH_EXTENDED_DATA_STDERR})
+        {
+            const auto tCount = libssh2_channel_read_ex(pChannel, nStream, arBuffer.data(), arBuffer.size());
+            if (tCount == LIBSSH2_ERROR_EAGAIN)
+            {
                 continue;
-            if (count < 0)
-                return operation.failure("Read command output", static_cast<int>(count));
-            if (count == 0)
+            }
+            if (tCount < 0)
+            {
+                return tOperation.Failure("Read command output", static_cast<int>(tCount));
+            }
+            if (tCount == 0)
+            {
                 continue;
-            const auto bytes = static_cast<std::size_t>(count);
-            const auto total = output.stdout_data.size() + output.stderr_data.size();
-            if (bytes > maximum_output - total) {
-                impl_->abort_transport();
+            }
+            const auto tBytes = static_cast<std::size_t>(tCount);
+            const auto tTotal = tOutput.stdout_data.size() + tOutput.stderr_data.size();
+            if (tBytes > nMaximumOutput - tTotal)
+            {
+                m_pImpl->AbortTransport();
                 return Status{ErrorCode::protocol_error, L"SSH command output exceeded its limit."};
             }
-            (stream == 0 ? output.stdout_data : output.stderr_data).append(buffer.data(), bytes);
-            read_any = true;
+            (nStream == 0 ? tOutput.stdout_data : tOutput.stderr_data).append(arBuffer.data(), tBytes);
+            bReadAny = true;
         }
         // 两条流都读空后才确认 EOF，不能把 stderr 的最后一批数据遗漏。
-        if (!read_any && libssh2_channel_eof(channel))
+        if (!bReadAny && libssh2_channel_eof(pChannel))
+        {
             break;
-        if (!read_any && !operation.wait())
-            return operation.failure("Wait command output", LIBSSH2_ERROR_SOCKET_TIMEOUT);
+        }
+        if (!bReadAny && !tOperation.wait())
+        {
+            return tOperation.Failure("Wait command output", LIBSSH2_ERROR_SOCKET_TIMEOUT);
+        }
     }
-    result = operation.retry([&] {
-        return libssh2_channel_close(channel);
-    });
-    if (result == 0)
-        result = operation.retry([&] {
-            return libssh2_channel_wait_closed(channel);
+    nResult = tOperation.Retry(
+        [&]
+        {
+            return libssh2_channel_close(pChannel);
         });
-    if (result != 0)
-        return operation.failure("Close command channel", result);
-    output.exit_status = libssh2_channel_get_exit_status(channel);
-    result = operation.retry([&] {
-        return libssh2_channel_free(channel);
-    });
-    if (result != 0)
-        return operation.failure("Free command channel", result);
-    owner.release();
-    return output;
+    if (nResult == 0)
+    {
+        nResult = tOperation.Retry(
+            [&]
+            {
+                return libssh2_channel_wait_closed(pChannel);
+            });
+    }
+    if (nResult != 0)
+    {
+        return tOperation.Failure("Close command channel", nResult);
+    }
+    tOutput.exit_status = libssh2_channel_get_exit_status(pChannel);
+    nResult = tOperation.Retry(
+        [&]
+        {
+            return libssh2_channel_free(pChannel);
+        });
+    if (nResult != 0)
+    {
+        return tOperation.Failure("Free command channel", nResult);
+    }
+    tOwner.release();
+    return tOutput;
 }
 
-Result<ChannelIo> ShellChannel::read(std::span<std::byte> output, bool stderr_stream) {
-    if (const auto owner = impl_->session->impl_->require_owner(); !owner)
-        return owner;
-    const auto result = libssh2_channel_read_ex(impl_->channel,
-                                                stderr_stream ? SSH_EXTENDED_DATA_STDERR : 0,
-                                                reinterpret_cast<char*>(output.data()),
-                                                output.size());
-    if (result >= 0) {
-        return ChannelIo{static_cast<std::size_t>(result),
-                         libssh2_channel_eof(impl_->channel) != 0,
-                         WaitDirection::none};
+Result<ChannelIo> ShellChannel::read(std::span<std::byte> arOutput, bool bStderrStream)
+{
+    if (const auto tOwner = m_pImpl->session->m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
     }
-    if (result == LIBSSH2_ERROR_EAGAIN) {
-        return ChannelIo{0, false, impl_->session->impl_->directions()};
+    const auto tResult = libssh2_channel_read_ex(m_pImpl->m_pChannel,
+                                                 bStderrStream ? SSH_EXTENDED_DATA_STDERR : 0,
+                                                 reinterpret_cast<char *>(arOutput.data()),
+                                                 arOutput.size());
+    if (tResult >= 0)
+    {
+        return ChannelIo{
+            static_cast<std::size_t>(tResult), libssh2_channel_eof(m_pImpl->m_pChannel) != 0, WaitDirection::none};
     }
-    return Status{map_error(static_cast<int>(result)),
-                  libssh_error_message(impl_->session->impl_->session,
-                                       "Read shell channel",
-                                       static_cast<int>(result))};
+    if (tResult == LIBSSH2_ERROR_EAGAIN)
+    {
+        return ChannelIo{0, false, m_pImpl->session->m_pImpl->Directions()};
+    }
+    return Status{
+        MapError(static_cast<int>(tResult)),
+        LibsshErrorMessage(m_pImpl->session->m_pImpl->session, "Read shell channel", static_cast<int>(tResult))};
 }
 
-Result<ChannelIo> ShellChannel::write(std::span<const std::byte> input) {
-    if (const auto owner = impl_->session->impl_->require_owner(); !owner)
-        return owner;
-    const auto result = libssh2_channel_write_ex(
-        impl_->channel, 0, reinterpret_cast<const char*>(input.data()), input.size());
-    if (result >= 0) {
-        return ChannelIo{static_cast<std::size_t>(result), false, WaitDirection::none};
+Result<ChannelIo> ShellChannel::write(std::span<const std::byte> arInput)
+{
+    if (const auto tOwner = m_pImpl->session->m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
     }
-    if (result == LIBSSH2_ERROR_EAGAIN) {
-        return ChannelIo{0, false, impl_->session->impl_->directions()};
+    const auto tResult = libssh2_channel_write_ex(
+        m_pImpl->m_pChannel, 0, reinterpret_cast<const char *>(arInput.data()), arInput.size());
+    if (tResult >= 0)
+    {
+        return ChannelIo{static_cast<std::size_t>(tResult), false, WaitDirection::none};
     }
-    return Status{map_error(static_cast<int>(result)),
-                  libssh_error_message(impl_->session->impl_->session,
-                                       "Write shell channel",
-                                       static_cast<int>(result))};
+    if (tResult == LIBSSH2_ERROR_EAGAIN)
+    {
+        return ChannelIo{0, false, m_pImpl->session->m_pImpl->Directions()};
+    }
+    return Status{
+        MapError(static_cast<int>(tResult)),
+        LibsshErrorMessage(m_pImpl->session->m_pImpl->session, "Write shell channel", static_cast<int>(tResult))};
 }
 
-Result<AsyncProgress> ShellChannel::advance_resize_pty(std::uint32_t columns, std::uint32_t rows) {
-    if (const auto owner = impl_->session->impl_->require_owner(); !owner)
-        return owner;
-    if (!columns || !rows || columns > static_cast<std::uint32_t>(INT_MAX) ||
-        rows > static_cast<std::uint32_t>(INT_MAX))
+Result<AsyncProgress> ShellChannel::advance_resize_pty(std::uint32_t nColumns, std::uint32_t nRows)
+{
+    if (const auto tOwner = m_pImpl->session->m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (!nColumns || !nRows || nColumns > static_cast<std::uint32_t>(INT_MAX) ||
+        nRows > static_cast<std::uint32_t>(INT_MAX))
+    {
         return Status{ErrorCode::invalid_argument, L"Invalid PTY dimensions."};
-    const auto dimensions = std::pair{columns, rows};
-    if (impl_->pending_resize && *impl_->pending_resize != dimensions)
+    }
+    const auto tDimensions = std::pair{nColumns, nRows};
+    if (m_pImpl->m_nPendingResize && *m_pImpl->m_nPendingResize != tDimensions)
+    {
         return Status{ErrorCode::conflict, L"PTY resize retry changed its dimensions."};
-    impl_->pending_resize = dimensions;
-    const int result = libssh2_channel_request_pty_size_ex(
-        impl_->channel, static_cast<int>(columns), static_cast<int>(rows), 0, 0);
-    if (result == LIBSSH2_ERROR_EAGAIN)
-        return AsyncProgress{AsyncState::would_block, impl_->session->impl_->directions()};
-    impl_->pending_resize.reset();
-    if (result != 0)
-        return impl_->session->impl_->result_status("Resize PTY", result);
+    }
+    m_pImpl->m_nPendingResize = tDimensions;
+    const int nResult = libssh2_channel_request_pty_size_ex(
+        m_pImpl->m_pChannel, static_cast<int>(nColumns), static_cast<int>(nRows), 0, 0);
+    if (nResult == LIBSSH2_ERROR_EAGAIN)
+    {
+        return AsyncProgress{AsyncState::would_block, m_pImpl->session->m_pImpl->Directions()};
+    }
+    m_pImpl->m_nPendingResize.reset();
+    if (nResult != 0)
+    {
+        return m_pImpl->session->m_pImpl->ResultStatus("Resize PTY", nResult);
+    }
     return AsyncProgress{};
 }
-Status ShellChannel::resize_pty(std::uint32_t columns, std::uint32_t rows) {
-    for (;;) {
-        auto progress = advance_resize_pty(columns, rows);
-        if (!progress)
-            return progress.status();
-        if (progress.value().state == AsyncState::complete)
+Status ShellChannel::resize_pty(std::uint32_t nColumns, std::uint32_t nRows)
+{
+    for (;;)
+    {
+        auto tProgress = advance_resize_pty(nColumns, nRows);
+        if (!tProgress)
+        {
+            return tProgress.status();
+        }
+        if (tProgress.value().state == AsyncState::complete)
+        {
             return Status::ok();
-        auto& parent = *impl_->session->impl_;
-        if (!parent.wait(progress.value().wait_for, parent.config.io_timeout)) {
-            parent.abort_transport();
+        }
+        auto &tParent = *m_pImpl->session->m_pImpl;
+        if (!tParent.m_tWait(tProgress.value().wait_for, tParent.m_tConfig.io_timeout))
+        {
+            tParent.AbortTransport();
             return {ErrorCode::network_error, L"PTY resize wait failed; transport was fenced."};
         }
     }
 }
 
-Status ShellChannel::send_eof() {
-    if (const auto owner = impl_->session->impl_->require_owner(); !owner)
-        return owner;
-    const auto result = impl_->session->impl_->retry([&] {
-        return libssh2_channel_send_eof(impl_->channel);
-    });
-    return impl_->session->impl_->result_status("Send shell EOF", result);
+Status ShellChannel::send_eof()
+{
+    if (const auto tOwner = m_pImpl->session->m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    const auto tResult = m_pImpl->session->m_pImpl->Retry(
+        [&]
+        {
+            return libssh2_channel_send_eof(m_pImpl->m_pChannel);
+        });
+    return m_pImpl->session->m_pImpl->ResultStatus("Send shell EOF", tResult);
 }
 
-bool ShellChannel::eof() const {
-    if (impl_->session->impl_->owner != std::this_thread::get_id() ||
-        !impl_->session->impl_->session || impl_->session->impl_->disconnected ||
-        impl_->session->impl_->destroy_attempted)
+bool ShellChannel::eof() const
+{
+    if (m_pImpl->session->m_pImpl->m_tOwner != std::this_thread::get_id() || !m_pImpl->session->m_pImpl->session ||
+        m_pImpl->session->m_pImpl->m_bDisconnected || m_pImpl->session->m_pImpl->m_bDestroyAttempted)
+    {
         return true;
-    return libssh2_channel_eof(impl_->channel) != 0;
+    }
+    return libssh2_channel_eof(m_pImpl->m_pChannel) != 0;
 }
 
-class Libssh2SftpAdapter final : public transfer::ISftpAdapter,
-                                 public std::enable_shared_from_this<Libssh2SftpAdapter> {
+class Libssh2SftpAdapter final : public transfer::ISftpAdapter, public std::enable_shared_from_this<Libssh2SftpAdapter>
+{
 public:
     class ReadStream;
     class WriteStream;
 
-    Libssh2SftpAdapter(std::shared_ptr<SshSession> parent, std::string id, LIBSSH2_SFTP* value)
-        : session_(std::move(parent)), server_id_(std::move(id)), sftp_(value) {}
-    ~Libssh2SftpAdapter() override {
+    Libssh2SftpAdapter(std::shared_ptr<SshSession> pParent, std::string sId, LIBSSH2_SFTP *pValue)
+        : session_(std::move(pParent)), m_sServerId(std::move(sId)), m_pSftp(pValue)
+    {
+    }
+    ~Libssh2SftpAdapter() override
+    {
         // A wrong-thread destructor must not call into libssh2. The session owns
         // the underlying allocations and releases them at session teardown.
-        if (sftp_ != nullptr && session_->impl_->session != nullptr &&
-            !session_->impl_->destroy_attempted &&
-            session_->impl_->owner == std::this_thread::get_id()) {
-            libssh2_sftp_shutdown(sftp_);
+        if (m_pSftp != nullptr && session_->m_pImpl->session != nullptr && !session_->m_pImpl->m_bDestroyAttempted &&
+            session_->m_pImpl->m_tOwner == std::this_thread::get_id())
+        {
+            libssh2_sftp_shutdown(m_pSftp);
         }
     }
 
-    std::string_view server_id() const noexcept override {
-        return server_id_;
+    std::string_view server_id() const noexcept override
+    {
+        return m_sServerId;
     }
-    bool connected() const noexcept override {
-        return session_->impl_->owner == std::this_thread::get_id() && sftp_ != nullptr &&
-               session_->impl_->session != nullptr && !session_->impl_->destroy_attempted &&
-               !session_->impl_->disconnected;
+    bool connected() const noexcept override
+    {
+        return session_->m_pImpl->m_tOwner == std::this_thread::get_id() && m_pSftp != nullptr &&
+               session_->m_pImpl->session != nullptr && !session_->m_pImpl->m_bDestroyAttempted &&
+               !session_->m_pImpl->m_bDisconnected;
     }
 
-    std::string realpath(const std::string_view path) override {
-        require_owner();
-        const std::string requested(path);
-        std::array<char, 32 * 1024> resolved{};
-        const auto length = session_->impl_->retry([&] {
-            return libssh2_sftp_realpath(sftp_,
-                                         requested.c_str(),
-                                         resolved.data(),
-                                         static_cast<unsigned int>(resolved.size()));
-        });
-        if (length < 0) {
-            throw_last("Resolve SFTP path");
+    std::string realpath(const std::string_view sPath) override
+    {
+        RequireOwner();
+        const std::string sRequested(sPath);
+        std::array<char, 32 * 1024> arResolved{};
+        const auto tLength = session_->m_pImpl->Retry(
+            [&]
+            {
+                return libssh2_sftp_realpath(
+                    m_pSftp, sRequested.c_str(), arResolved.data(), static_cast<unsigned int>(arResolved.size()));
+            });
+        if (tLength < 0)
+        {
+            ThrowLast("Resolve SFTP path");
         }
-        return std::string(resolved.data(), static_cast<std::size_t>(length));
+        return std::string(arResolved.data(), static_cast<std::size_t>(tLength));
     }
 
-    void require_owner() const {
-        const auto status = session_->impl_->require_owner();
-        if (!status) {
+    void RequireOwner() const
+    {
+        const auto tStatus = session_->m_pImpl->RequireOwner();
+        if (!tStatus)
+        {
             throw std::logic_error("SFTP adapter used outside its owning reactor thread");
         }
-        if (sftp_ == nullptr || !session_->impl_->session || session_->impl_->destroy_attempted)
+        if (m_pSftp == nullptr || !session_->m_pImpl->session || session_->m_pImpl->m_bDestroyAttempted)
+        {
             throw std::runtime_error("SFTP subsystem is closed");
+        }
     }
 
-    static std::string owner_from_long_entry(const char* entry, std::size_t capacity) {
-        if (entry == nullptr || capacity == 0)
+    static std::string OwnerFromLongEntry(const char *pEntry, std::size_t nCapacity)
+    {
+        if (pEntry == nullptr || nCapacity == 0)
+        {
             return {};
+        }
         std::size_t length = 0;
-        while (length < capacity && entry[length] != '\0')
+        while (length < nCapacity && pEntry[length] != '\0')
+        {
             ++length;
-        std::istringstream stream(std::string(entry, std::min(length, capacity)));
-        std::string permissions;
-        std::string links;
-        std::string owner;
-        if (!(stream >> permissions >> links >> owner) || permissions.empty()) {
+        }
+        std::istringstream tStream(std::string(pEntry, std::min(length, nCapacity)));
+        std::string sPermissions;
+        std::string sLinks;
+        std::string sOwner;
+        if (!(tStream >> sPermissions >> sLinks >> sOwner) || sPermissions.empty())
+        {
             return {};
         }
-        const char type = permissions.front();
-        if (type != '-' && type != 'd' && type != 'l' && type != 'b' && type != 'c' &&
-            type != 'p' && type != 's') {
+        const char chType = sPermissions.front();
+        if (chType != '-' && chType != 'd' && chType != 'l' && chType != 'b' && chType != 'c' && chType != 'p' &&
+            chType != 's')
+        {
             return {};
         }
-        return owner;
+        return sOwner;
     }
 
-    transfer::FileStat convert_stat(const LIBSSH2_SFTP_ATTRIBUTES& attributes,
-                                    std::string_view reported_owner = {}) {
-        transfer::FileStat result;
-        if ((attributes.flags & LIBSSH2_SFTP_ATTR_SIZE) != 0)
-            result.size = attributes.filesize;
-        if ((attributes.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) != 0)
-            result.modified = std::chrono::system_clock::from_time_t(attributes.mtime);
-        if ((attributes.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) != 0) {
-            result.permissions = attributes.permissions;
-            if (LIBSSH2_SFTP_S_ISREG(attributes.permissions))
-                result.kind = transfer::FileKind::Regular;
-            else if (LIBSSH2_SFTP_S_ISDIR(attributes.permissions))
-                result.kind = transfer::FileKind::Directory;
-            else if (LIBSSH2_SFTP_S_ISLNK(attributes.permissions))
-                result.kind = transfer::FileKind::Symlink;
+    transfer::FileStat ConvertStat(const LIBSSH2_SFTP_ATTRIBUTES &tAttributes, std::string_view sReportedOwner = {})
+    {
+        transfer::FileStat tResult;
+        if ((tAttributes.flags & LIBSSH2_SFTP_ATTR_SIZE) != 0)
+        {
+            tResult.size = tAttributes.filesize;
+        }
+        if ((tAttributes.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) != 0)
+        {
+            tResult.modified = std::chrono::system_clock::from_time_t(tAttributes.mtime);
+        }
+        if ((tAttributes.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) != 0)
+        {
+            tResult.permissions = tAttributes.permissions;
+            if (LIBSSH2_SFTP_S_ISREG(tAttributes.permissions))
+            {
+                tResult.kind = transfer::FileKind::Regular;
+            }
+            else if (LIBSSH2_SFTP_S_ISDIR(tAttributes.permissions))
+            {
+                tResult.kind = transfer::FileKind::Directory;
+            }
+            else if (LIBSSH2_SFTP_S_ISLNK(tAttributes.permissions))
+            {
+                tResult.kind = transfer::FileKind::Symlink;
+            }
             else
-                result.kind = transfer::FileKind::Other;
-        }
-        if ((attributes.flags & LIBSSH2_SFTP_ATTR_UIDGID) != 0) {
-            if (!reported_owner.empty()) {
-                result.owner.assign(reported_owner);
-                owner_names_[attributes.uid] = result.owner;
-            } else if (const auto known = owner_names_.find(attributes.uid);
-                       known != owner_names_.end()) {
-                result.owner = known->second;
-            } else if (attributes.uid == 0) {
-                result.owner = "root";
+            {
+                tResult.kind = transfer::FileKind::Other;
             }
         }
-        return result;
+        if ((tAttributes.flags & LIBSSH2_SFTP_ATTR_UIDGID) != 0)
+        {
+            if (!sReportedOwner.empty())
+            {
+                tResult.owner.assign(sReportedOwner);
+                m_arOwnerNames[tAttributes.uid] = tResult.owner;
+            }
+            else if (const auto tKnown = m_arOwnerNames.find(tAttributes.uid); tKnown != m_arOwnerNames.end())
+            {
+                tResult.owner = tKnown->second;
+            }
+            else if (tAttributes.uid == 0)
+            {
+                tResult.owner = "root";
+            }
+        }
+        return tResult;
     }
 
-    std::vector<transfer::DirectoryEntry> list(std::string_view path) override {
-        require_owner();
-        auto* handle = session_->impl_->retry_pointer<LIBSSH2_SFTP_HANDLE>([&] {
-            return libssh2_sftp_open_ex(sftp_,
-                                        path.data(),
-                                        static_cast<unsigned int>(path.size()),
-                                        0,
-                                        0,
-                                        LIBSSH2_SFTP_OPENDIR);
-        });
-        if (handle == nullptr)
-            throw_last("Open SFTP directory");
-        struct Guard {
-            Libssh2SftpAdapter* self;
-            LIBSSH2_SFTP_HANDLE* value;
-            ~Guard() {
-                self->close_handle(value);
-            }
-        } guard{this, handle};
-
-        std::vector<transfer::DirectoryEntry> result;
-        std::array<char, 32 * 1024> name{};
-        std::array<char, 32 * 1024> long_entry{};
-        for (;;) {
-            LIBSSH2_SFTP_ATTRIBUTES attributes{};
-            long_entry.fill('\0');
-            const auto read = session_->impl_->retry([&] {
-                return libssh2_sftp_readdir_ex(handle,
-                                               name.data(),
-                                               name.size(),
-                                               long_entry.data(),
-                                               static_cast<unsigned int>(long_entry.size()),
-                                               &attributes);
+    std::vector<transfer::DirectoryEntry> list(std::string_view sPath) override
+    {
+        RequireOwner();
+        auto *pHandle = session_->m_pImpl->RetryPointer<LIBSSH2_SFTP_HANDLE>(
+            [&]
+            {
+                return libssh2_sftp_open_ex(
+                    m_pSftp, sPath.data(), static_cast<unsigned int>(sPath.size()), 0, 0, LIBSSH2_SFTP_OPENDIR);
             });
-            if (read == 0)
-                break;
-            if (read < 0)
-                throw_last("Read SFTP directory");
-            std::string filename(name.data(), static_cast<std::size_t>(read));
-            if (filename == "." || filename == "..")
-                continue;
-            transfer::ValidateFileName(filename);
-            result.push_back(
-                {filename,
-                 transfer::FileUri::sftp(
-                     server_id_, std::string(path) + (path.ends_with('/') ? "" : "/") + filename),
-                 convert_stat(attributes,
-                              owner_from_long_entry(long_entry.data(), long_entry.size()))});
+        if (pHandle == nullptr)
+        {
+            ThrowLast("Open SFTP directory");
         }
-        return result;
+        struct TGuard
+        {
+            Libssh2SftpAdapter *m_pSelf;
+            LIBSSH2_SFTP_HANDLE *m_pValue;
+            ~TGuard()
+            {
+                m_pSelf->close_handle(m_pValue);
+            }
+        } tGuard{this, pHandle};
+
+        std::vector<transfer::DirectoryEntry> arResult;
+        std::array<char, 32 * 1024> arName{};
+        std::array<char, 32 * 1024> arLongEntry{};
+        for (;;)
+        {
+            LIBSSH2_SFTP_ATTRIBUTES tAttributes{};
+            arLongEntry.fill('\0');
+            const auto tRead = session_->m_pImpl->Retry(
+                [&]
+                {
+                    return libssh2_sftp_readdir_ex(pHandle,
+                                                   arName.data(),
+                                                   arName.size(),
+                                                   arLongEntry.data(),
+                                                   static_cast<unsigned int>(arLongEntry.size()),
+                                                   &tAttributes);
+                });
+            if (tRead == 0)
+            {
+                break;
+            }
+            if (tRead < 0)
+            {
+                ThrowLast("Read SFTP directory");
+            }
+            std::string sFilename(arName.data(), static_cast<std::size_t>(tRead));
+            if (sFilename == "." || sFilename == "..")
+            {
+                continue;
+            }
+            transfer::ValidateFileName(sFilename);
+            arResult.push_back({sFilename,
+                                transfer::FileUri::sftp(
+                                    m_sServerId, std::string(sPath) + (sPath.ends_with('/') ? "" : "/") + sFilename),
+                                ConvertStat(tAttributes, OwnerFromLongEntry(arLongEntry.data(), arLongEntry.size()))});
+        }
+        return arResult;
     }
 
-    transfer::FileStat stat(std::string_view path) override {
-        require_owner();
-        LIBSSH2_SFTP_ATTRIBUTES attributes{};
-        const auto result = session_->impl_->retry([&] {
-            return libssh2_sftp_stat_ex(sftp_,
-                                        path.data(),
-                                        static_cast<unsigned int>(path.size()),
-                                        LIBSSH2_SFTP_LSTAT,
-                                        &attributes);
-        });
-        if (result != 0)
-            throw_last("Stat SFTP path");
-        return convert_stat(attributes);
+    transfer::FileStat stat(std::string_view sPath) override
+    {
+        RequireOwner();
+        LIBSSH2_SFTP_ATTRIBUTES tAttributes{};
+        const auto tResult = session_->m_pImpl->Retry(
+            [&]
+            {
+                return libssh2_sftp_stat_ex(
+                    m_pSftp, sPath.data(), static_cast<unsigned int>(sPath.size()), LIBSSH2_SFTP_LSTAT, &tAttributes);
+            });
+        if (tResult != 0)
+        {
+            ThrowLast("Stat SFTP path");
+        }
+        return ConvertStat(tAttributes);
     }
 
-    bool exists(std::string_view path) override {
-        require_owner();
-        LIBSSH2_SFTP_ATTRIBUTES attributes{};
-        const auto result = session_->impl_->retry([&] {
-            return libssh2_sftp_stat_ex(sftp_,
-                                        path.data(),
-                                        static_cast<unsigned int>(path.size()),
-                                        LIBSSH2_SFTP_LSTAT,
-                                        &attributes);
-        });
-        if (result == 0)
+    bool exists(std::string_view sPath) override
+    {
+        RequireOwner();
+        LIBSSH2_SFTP_ATTRIBUTES tAttributes{};
+        const auto tResult = session_->m_pImpl->Retry(
+            [&]
+            {
+                return libssh2_sftp_stat_ex(
+                    m_pSftp, sPath.data(), static_cast<unsigned int>(sPath.size()), LIBSSH2_SFTP_LSTAT, &tAttributes);
+            });
+        if (tResult == 0)
+        {
             return true;
-        const auto sftp_error = libssh2_sftp_last_error(sftp_);
-        if (sftp_error == LIBSSH2_FX_NO_SUCH_FILE)
+        }
+        const auto tSftpError = libssh2_sftp_last_error(m_pSftp);
+        if (tSftpError == LIBSSH2_FX_NO_SUCH_FILE)
+        {
             return false;
+        }
 #ifdef LIBSSH2_FX_NO_SUCH_PATH
-        if (sftp_error == LIBSSH2_FX_NO_SUCH_PATH)
+        if (tSftpError == LIBSSH2_FX_NO_SUCH_PATH)
+        {
             return false;
+        }
 #endif
-        throw_last("Check SFTP path");
+        ThrowLast("Check SFTP path");
     }
 
-    std::unique_ptr<transfer::IReadStream> open_read(std::string_view path,
-                                                     std::uint64_t offset) override;
+    std::unique_ptr<transfer::IReadStream> open_read(std::string_view sPath, std::uint64_t nOffset) override;
     std::unique_ptr<transfer::IWriteStream>
-    open_write(std::string_view path, std::uint64_t offset, bool truncate) override;
+    open_write(std::string_view sPath, std::uint64_t nOffset, bool bTruncate) override;
 
-    void rename(std::string_view from, std::string_view to, bool replace) override {
-        require_owner();
+    void rename(std::string_view sFrom, std::string_view sTo, bool bReplace) override
+    {
+        RequireOwner();
 
         // SFTP v3's ordinary SSH_FXP_RENAME does not define portable
         // replacement semantics. In particular, OpenSSH rejects an ordinary
@@ -2550,161 +3318,218 @@ public:
         // OVERWRITE preference flag is supplied. Its posix-rename extension
         // provides the atomic replace operation required by remote editor
         // saves, so use that first whenever replacement was requested.
-        if (replace) {
-            const auto posix_result = session_->impl_->retry([&] {
-                return libssh2_sftp_posix_rename_ex(
-                    sftp_, from.data(), from.size(), to.data(), to.size());
-            });
-            if (posix_result == 0) {
+        if (bReplace)
+        {
+            const auto tPosixResult = session_->m_pImpl->Retry(
+                [&]
+                {
+                    return libssh2_sftp_posix_rename_ex(m_pSftp, sFrom.data(), sFrom.size(), sTo.data(), sTo.size());
+                });
+            if (tPosixResult == 0)
+            {
                 return;
             }
-            const auto sftp_error = libssh2_sftp_last_error(sftp_);
-            if (sftp_error != LIBSSH2_FX_OP_UNSUPPORTED) {
-                throw_last("Atomically replace SFTP path");
+            const auto tSftpError = libssh2_sftp_last_error(m_pSftp);
+            if (tSftpError != LIBSSH2_FX_OP_UNSUPPORTED)
+            {
+                ThrowLast("Atomically replace SFTP path");
             }
         }
 
         // Servers without posix-rename@openssh.com may still implement the
         // standard rename request and honor libssh2's overwrite preference.
         // NATIVE/POSIX rename 可能替换目标，不能用于“不覆盖”的最终提交。
-        const long flags = replace ? LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE |
-                                         LIBSSH2_SFTP_RENAME_OVERWRITE
-                                   : 0;
-        const auto result = session_->impl_->retry([&] {
-            return libssh2_sftp_rename_ex(sftp_,
-                                          from.data(),
-                                          static_cast<unsigned int>(from.size()),
-                                          to.data(),
-                                          static_cast<unsigned int>(to.size()),
-                                          flags);
-        });
-        if (result != 0) {
-            throw_last(replace ? "Replace SFTP path" : "Rename SFTP path");
+        const long nFlags =
+            bReplace ? LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE | LIBSSH2_SFTP_RENAME_OVERWRITE : 0;
+        const auto tResult = session_->m_pImpl->Retry(
+            [&]
+            {
+                return libssh2_sftp_rename_ex(m_pSftp,
+                                              sFrom.data(),
+                                              static_cast<unsigned int>(sFrom.size()),
+                                              sTo.data(),
+                                              static_cast<unsigned int>(sTo.size()),
+                                              nFlags);
+            });
+        if (tResult != 0)
+        {
+            ThrowLast(bReplace ? "Replace SFTP path" : "Rename SFTP path");
         }
     }
 
-    void remove(std::string_view path, bool recursive) override {
-        require_owner();
-        const auto metadata = stat(path);
-        if (metadata.kind == transfer::FileKind::Directory) {
-            if (recursive) {
-                for (const auto& entry : list(path))
-                    remove(entry.uri.path(), true);
+    void remove(std::string_view sPath, bool bRecursive) override
+    {
+        RequireOwner();
+        const auto tMetadata = stat(sPath);
+        if (tMetadata.kind == transfer::FileKind::Directory)
+        {
+            if (bRecursive)
+            {
+                for (const auto &tEntry : list(sPath))
+                {
+                    remove(tEntry.uri.path(), true);
+                }
             }
-            const auto result = session_->impl_->retry([&] {
-                return libssh2_sftp_rmdir_ex(
-                    sftp_, path.data(), static_cast<unsigned int>(path.size()));
-            });
-            if (result != 0)
-                throw_last("Remove SFTP directory");
-        } else {
-            const auto result = session_->impl_->retry([&] {
-                return libssh2_sftp_unlink_ex(
-                    sftp_, path.data(), static_cast<unsigned int>(path.size()));
-            });
-            if (result != 0)
-                throw_last("Remove SFTP file");
+            const auto tResult = session_->m_pImpl->Retry(
+                [&]
+                {
+                    return libssh2_sftp_rmdir_ex(m_pSftp, sPath.data(), static_cast<unsigned int>(sPath.size()));
+                });
+            if (tResult != 0)
+            {
+                ThrowLast("Remove SFTP directory");
+            }
+        }
+        else
+        {
+            const auto tResult = session_->m_pImpl->Retry(
+                [&]
+                {
+                    return libssh2_sftp_unlink_ex(m_pSftp, sPath.data(), static_cast<unsigned int>(sPath.size()));
+                });
+            if (tResult != 0)
+            {
+                ThrowLast("Remove SFTP file");
+            }
         }
     }
 
-    void mkdir(std::string_view path, bool recursive) override {
-        require_owner();
-        if (!recursive) {
-            mkdir_one(path);
+    void mkdir(std::string_view sPath, bool bRecursive) override
+    {
+        RequireOwner();
+        if (!bRecursive)
+        {
+            MkdirOne(sPath);
             return;
         }
-        std::string current = path.starts_with('/') ? "/" : "";
-        std::size_t start = path.starts_with('/') ? 1 : 0;
-        while (start <= path.size()) {
-            const auto end = path.find('/', start);
-            const auto component = path.substr(
-                start, end == std::string_view::npos ? std::string_view::npos : end - start);
-            if (!component.empty()) {
-                if (!current.empty() && current.back() != '/')
-                    current += '/';
-                current.append(component);
-                if (!exists(current))
-                    mkdir_one(current);
+        std::string sCurrent = sPath.starts_with('/') ? "/" : "";
+        std::size_t nStart = sPath.starts_with('/') ? 1 : 0;
+        while (nStart <= sPath.size())
+        {
+            const auto tEnd = sPath.find('/', nStart);
+            const auto tComponent =
+                sPath.substr(nStart, tEnd == std::string_view::npos ? std::string_view::npos : tEnd - nStart);
+            if (!tComponent.empty())
+            {
+                if (!sCurrent.empty() && sCurrent.back() != '/')
+                {
+                    sCurrent += '/';
+                }
+                sCurrent.append(tComponent);
+                if (!exists(sCurrent))
+                {
+                    MkdirOne(sCurrent);
+                }
             }
-            if (end == std::string_view::npos)
+            if (tEnd == std::string_view::npos)
+            {
                 break;
-            start = end + 1;
+            }
+            nStart = tEnd + 1;
         }
     }
 
-    void set_permissions(std::string_view path, std::uint32_t permissions) override {
-        require_owner();
-        LIBSSH2_SFTP_ATTRIBUTES attributes{};
-        attributes.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
-        attributes.permissions = permissions;
-        const auto result = session_->impl_->retry([&] {
-            return libssh2_sftp_stat_ex(sftp_,
-                                        path.data(),
-                                        static_cast<unsigned int>(path.size()),
-                                        LIBSSH2_SFTP_SETSTAT,
-                                        &attributes);
-        });
-        if (result != 0)
-            throw_last("Set SFTP permissions");
+    void set_permissions(std::string_view sPath, std::uint32_t nPermissions) override
+    {
+        RequireOwner();
+        LIBSSH2_SFTP_ATTRIBUTES tAttributes{};
+        tAttributes.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
+        tAttributes.permissions = nPermissions;
+        const auto tResult = session_->m_pImpl->Retry(
+            [&]
+            {
+                return libssh2_sftp_stat_ex(
+                    m_pSftp, sPath.data(), static_cast<unsigned int>(sPath.size()), LIBSSH2_SFTP_SETSTAT, &tAttributes);
+            });
+        if (tResult != 0)
+        {
+            ThrowLast("Set SFTP permissions");
+        }
     }
 
-    void close_handle(LIBSSH2_SFTP_HANDLE* handle) noexcept {
+    void close_handle(LIBSSH2_SFTP_HANDLE *pHandle) noexcept
+    {
         // Explicit abandon can release the native SFTP subsystem and all its
         // handles while these C++ stream wrappers still retain their addresses.
-        if (handle == nullptr || !session_->impl_->session || session_->impl_->destroy_attempted ||
-            session_->impl_->owner != std::this_thread::get_id())
+        if (pHandle == nullptr || !session_->m_pImpl->session || session_->m_pImpl->m_bDestroyAttempted ||
+            session_->m_pImpl->m_tOwner != std::this_thread::get_id())
+        {
             return;
-        session_->impl_->retry([&] {
-            return libssh2_sftp_close_handle(handle);
-        });
+        }
+        session_->m_pImpl->Retry(
+            [&]
+            {
+                return libssh2_sftp_close_handle(pHandle);
+            });
     }
 
-    [[noreturn]] void throw_last(std::string_view operation) const {
-        const auto code = libssh2_session_last_errno(session_->impl_->session);
-        throw_error(operation, code);
+    [[noreturn]] void ThrowLast(std::string_view sOperation) const
+    {
+        const auto tCode = libssh2_session_last_errno(session_->m_pImpl->session);
+        ThrowError(sOperation, tCode);
     }
 
-    [[noreturn]] void throw_error(std::string_view operation, int code) const {
+    [[noreturn]] void ThrowError(std::string_view sOperation, int nCode) const
+    {
         // abandon 之后原始 SFTP 分配可能已随父 Session 释放，不得为了读取错误码触碰
         // 该旧指针。错误类型仍保留 native code，协议状态只在存活的所属线程读取。
-        const auto protocol_code = connected() ? libssh2_sftp_last_error(sftp_) : 0UL;
-        const auto message = libssh_error_message(session_->impl_->session, operation, code);
-        std::string narrow;
-        narrow.reserve(message.size());
-        for (const auto value : message) {
-            narrow.push_back(value <= 0xff ? static_cast<char>(value) : '?');
+        const auto tProtocolCode = connected() ? libssh2_sftp_last_error(m_pSftp) : 0UL;
+        const auto tMessage = LibsshErrorMessage(session_->m_pImpl->session, sOperation, nCode);
+        std::string sNarrow;
+        sNarrow.reserve(tMessage.size());
+        for (const auto tValue : tMessage)
+        {
+            sNarrow.push_back(tValue <= 0xff ? static_cast<char>(tValue) : '?');
         }
-        throw transfer::SftpOperationError(std::move(narrow), code, protocol_code);
+        throw transfer::SftpOperationError(std::move(sNarrow), nCode, tProtocolCode);
     }
 
 private:
-    void mkdir_one(std::string_view path) {
-        int result;
-        try {
-            result = session_->impl_->retry([&] {
-                return libssh2_sftp_mkdir_ex(
-                    sftp_, path.data(), static_cast<unsigned int>(path.size()), 0755);
-            });
-        } catch (...) {
+    void MkdirOne(std::string_view sPath)
+    {
+        int nResult;
+        try
+        {
+            nResult = session_->m_pImpl->Retry(
+                [&]
+                {
+                    return libssh2_sftp_mkdir_ex(m_pSftp, sPath.data(), static_cast<unsigned int>(sPath.size()), 0755);
+                });
+        }
+        catch (...)
+        {
             // An interrupted native state machine cannot safely reach the raw
             // SFTP shutdown destructor. Preserve the original local exception.
-            try {
+            try
+            {
                 (void)session_->abandon();
-            } catch (...) {}
+            }
+            catch (...)
+            {
+            }
             throw;
         }
-        if (result != 0) {
-            try {
-                throw_error("Create SFTP directory",
-                            result); // Capture before final native release.
-            } catch (...) {
+        if (nResult != 0)
+        {
+            try
+            {
+                ThrowError("Create SFTP directory",
+                           nResult); // Capture before final native release.
+            }
+            catch (...)
+            {
                 // Fixed libssh2 1.11.1 can leave an idle dangling mkdir_packet
                 // after a failed send. The opaque finalizer knows this state;
                 // stock sftp_shutdown would otherwise free that address twice.
-                if (map_error(result) == ErrorCode::network_error) {
-                    try {
+                if (MapError(nResult) == ErrorCode::network_error)
+                {
+                    try
+                    {
                         (void)session_->abandon();
-                    } catch (...) {}
+                    }
+                    catch (...)
+                    {
+                    }
                 }
                 throw; // A remote protocol denial remains an ordinary SFTP error.
             }
@@ -2712,22 +3537,29 @@ private:
     }
 
     std::shared_ptr<SshSession> session_;
-    std::string server_id_;
-    LIBSSH2_SFTP* sftp_{};
-    std::unordered_map<unsigned long, std::string> owner_names_;
+    std::string m_sServerId;
+    LIBSSH2_SFTP *m_pSftp{};
+    std::unordered_map<unsigned long, std::string> m_arOwnerNames;
 };
 
-class Libssh2SftpAdapter::ReadStream final : public transfer::IReadStream {
+class Libssh2SftpAdapter::ReadStream final : public transfer::IReadStream
+{
 public:
-    ReadStream(std::shared_ptr<Libssh2SftpAdapter> parent, LIBSSH2_SFTP_HANDLE* handle)
-        : parent_(std::move(parent)), handle_(handle) {}
-    ~ReadStream() override {
-        parent_->close_handle(handle_);
+    ReadStream(std::shared_ptr<Libssh2SftpAdapter> pParent, LIBSSH2_SFTP_HANDLE *pHandle)
+        : m_pParent(std::move(pParent)), m_pHandle(pHandle)
+    {
     }
-    std::size_t read(std::span<std::byte> output) override {
-        parent_->require_owner();
-        if (output.empty())
+    ~ReadStream() override
+    {
+        m_pParent->close_handle(m_pHandle);
+    }
+    std::size_t read(std::span<std::byte> arOutput) override
+    {
+        m_pParent->RequireOwner();
+        if (arOutput.empty())
+        {
             return 0;
+        }
 
         // libssh2 commonly returns one SFTP packet (roughly 32 KiB) even
         // when the caller supplies a multi-megabyte transfer buffer. Returning
@@ -2735,67 +3567,88 @@ public:
         // for each packet. Aggregate packets that libssh2 already has ready,
         // but stop immediately at EAGAIN so one transfer never waits inside a
         // batch and starves terminal channels sharing the reactor.
-        constexpr std::size_t kMaximumBatch = 256U * 1024U;
-        const std::size_t requested = (std::min)(output.size(), kMaximumBatch);
-        const auto first = parent_->session_->impl_->retry([&] {
-            const auto value =
-                libssh2_sftp_read(handle_, reinterpret_cast<char*>(output.data()), requested);
-            return static_cast<int>(value);
-        });
+        constexpr std::size_t nKMaximumBatch = 256U * 1024U;
+        const std::size_t nRequested = (std::min)(arOutput.size(), nKMaximumBatch);
+        const auto first = m_pParent->session_->m_pImpl->Retry(
+            [&]
+            {
+                const auto tValue = libssh2_sftp_read(m_pHandle, reinterpret_cast<char *>(arOutput.data()), nRequested);
+                return static_cast<int>(tValue);
+            });
         if (first < 0)
-            parent_->throw_last("Read SFTP file");
-        if (first == 0)
-            return 0;
-
-        std::size_t total = static_cast<std::size_t>(first);
-        while (total < requested) {
-            const auto value = libssh2_sftp_read(
-                handle_, reinterpret_cast<char*>(output.data() + total), requested - total);
-            if (value == LIBSSH2_ERROR_EAGAIN || value == 0)
-                break;
-            if (value < 0)
-                parent_->throw_last("Read SFTP file");
-            total += static_cast<std::size_t>(value);
+        {
+            m_pParent->ThrowLast("Read SFTP file");
         }
-        return total;
+        if (first == 0)
+        {
+            return 0;
+        }
+
+        std::size_t nTotal = static_cast<std::size_t>(first);
+        while (nTotal < nRequested)
+        {
+            const auto tValue =
+                libssh2_sftp_read(m_pHandle, reinterpret_cast<char *>(arOutput.data() + nTotal), nRequested - nTotal);
+            if (tValue == LIBSSH2_ERROR_EAGAIN || tValue == 0)
+            {
+                break;
+            }
+            if (tValue < 0)
+            {
+                m_pParent->ThrowLast("Read SFTP file");
+            }
+            nTotal += static_cast<std::size_t>(tValue);
+        }
+        return nTotal;
     }
 
 private:
-    std::shared_ptr<Libssh2SftpAdapter> parent_;
-    LIBSSH2_SFTP_HANDLE* handle_{};
+    std::shared_ptr<Libssh2SftpAdapter> m_pParent;
+    LIBSSH2_SFTP_HANDLE *m_pHandle{};
 };
 
-class Libssh2SftpAdapter::WriteStream final : public transfer::IWriteStream {
+class Libssh2SftpAdapter::WriteStream final : public transfer::IWriteStream
+{
 public:
-    WriteStream(std::shared_ptr<Libssh2SftpAdapter> parent, LIBSSH2_SFTP_HANDLE* handle)
-        : parent_(std::move(parent)), handle_(handle) {}
-    ~WriteStream() override {
-        parent_->close_handle(handle_);
+    WriteStream(std::shared_ptr<Libssh2SftpAdapter> pParent, LIBSSH2_SFTP_HANDLE *pHandle)
+        : m_pParent(std::move(pParent)), m_pHandle(pHandle)
+    {
     }
-    void set_cancellation_flag(std::shared_ptr<const std::atomic_bool> flag) override {
-        cancellation_flag_ = std::move(flag);
+    ~WriteStream() override
+    {
+        m_pParent->close_handle(m_pHandle);
     }
-    void write(std::span<const std::byte> input) override {
-        parent_->require_owner();
-        std::size_t offset = 0;
-        while (offset < input.size()) {
-            if (cancellation_flag_ && cancellation_flag_->load(std::memory_order_acquire)) {
+    void set_cancellation_flag(std::shared_ptr<const std::atomic_bool> pFlag) override
+    {
+        m_pCancellationFlag = std::move(pFlag);
+    }
+    void write(std::span<const std::byte> arInput) override
+    {
+        m_pParent->RequireOwner();
+        std::size_t nOffset = 0;
+        while (nOffset < arInput.size())
+        {
+            if (m_pCancellationFlag && m_pCancellationFlag->load(std::memory_order_acquire))
+            {
                 throw std::runtime_error("SFTP write cancelled");
             }
-            const auto result = parent_->session_->impl_->retry([&] {
-                const auto value =
-                    libssh2_sftp_write(handle_,
-                                       reinterpret_cast<const char*>(input.data() + offset),
-                                       input.size() - offset);
-                return static_cast<int>(value);
-            });
-            if (result <= 0)
-                parent_->throw_last("Write SFTP file");
-            offset += static_cast<std::size_t>(result);
+            const auto tResult = m_pParent->session_->m_pImpl->Retry(
+                [&]
+                {
+                    const auto tValue = libssh2_sftp_write(
+                        m_pHandle, reinterpret_cast<const char *>(arInput.data() + nOffset), arInput.size() - nOffset);
+                    return static_cast<int>(tValue);
+                });
+            if (tResult <= 0)
+            {
+                m_pParent->ThrowLast("Write SFTP file");
+            }
+            nOffset += static_cast<std::size_t>(tResult);
         }
     }
-    void flush() override {
-        parent_->require_owner();
+    void flush() override
+    {
+        m_pParent->RequireOwner();
         // SFTP fsync is an optional OpenSSH extension. Some servers advertise
         // it but never complete the request, leaving libssh2 at EAGAIN until
         // the generic I/O timeout and incorrectly failing an otherwise fully
@@ -2805,78 +3658,98 @@ public:
     }
 
 private:
-    std::shared_ptr<Libssh2SftpAdapter> parent_;
-    LIBSSH2_SFTP_HANDLE* handle_{};
-    std::shared_ptr<const std::atomic_bool> cancellation_flag_;
+    std::shared_ptr<Libssh2SftpAdapter> m_pParent;
+    LIBSSH2_SFTP_HANDLE *m_pHandle{};
+    std::shared_ptr<const std::atomic_bool> m_pCancellationFlag;
 };
 
-std::unique_ptr<transfer::IReadStream> Libssh2SftpAdapter::open_read(std::string_view path,
-                                                                     std::uint64_t offset) {
-    require_owner();
-    auto* handle = session_->impl_->retry_pointer<LIBSSH2_SFTP_HANDLE>([&] {
-        return libssh2_sftp_open_ex(sftp_,
-                                    path.data(),
-                                    static_cast<unsigned int>(path.size()),
-                                    LIBSSH2_FXF_READ,
-                                    0,
-                                    LIBSSH2_SFTP_OPENFILE);
-    });
-    if (handle == nullptr)
-        throw_last("Open SFTP file for reading");
-    if (offset != 0)
-        libssh2_sftp_seek64(handle, offset);
-    return std::make_unique<ReadStream>(shared_from_this(), handle);
+std::unique_ptr<transfer::IReadStream> Libssh2SftpAdapter::open_read(std::string_view sPath, std::uint64_t nOffset)
+{
+    RequireOwner();
+    auto *pHandle = session_->m_pImpl->RetryPointer<LIBSSH2_SFTP_HANDLE>(
+        [&]
+        {
+            return libssh2_sftp_open_ex(m_pSftp,
+                                        sPath.data(),
+                                        static_cast<unsigned int>(sPath.size()),
+                                        LIBSSH2_FXF_READ,
+                                        0,
+                                        LIBSSH2_SFTP_OPENFILE);
+        });
+    if (pHandle == nullptr)
+    {
+        ThrowLast("Open SFTP file for reading");
+    }
+    if (nOffset != 0)
+    {
+        libssh2_sftp_seek64(pHandle, nOffset);
+    }
+    return std::make_unique<ReadStream>(shared_from_this(), pHandle);
 }
 
 std::unique_ptr<transfer::IWriteStream>
-Libssh2SftpAdapter::open_write(std::string_view path, std::uint64_t offset, bool truncate) {
-    require_owner();
-    unsigned long flags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT;
-    if (truncate)
-        flags |= LIBSSH2_FXF_TRUNC;
-    auto* handle = session_->impl_->retry_pointer<LIBSSH2_SFTP_HANDLE>([&] {
-        return libssh2_sftp_open_ex(sftp_,
-                                    path.data(),
-                                    static_cast<unsigned int>(path.size()),
-                                    flags,
-                                    0644,
-                                    LIBSSH2_SFTP_OPENFILE);
-    });
-    if (handle == nullptr)
-        throw_last("Open SFTP file for writing");
-    if (offset != 0)
-        libssh2_sftp_seek64(handle, offset);
-    return std::make_unique<WriteStream>(shared_from_this(), handle);
+Libssh2SftpAdapter::open_write(std::string_view sPath, std::uint64_t nOffset, bool bTruncate)
+{
+    RequireOwner();
+    unsigned long nFlags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT;
+    if (bTruncate)
+    {
+        nFlags |= LIBSSH2_FXF_TRUNC;
+    }
+    auto *pHandle = session_->m_pImpl->RetryPointer<LIBSSH2_SFTP_HANDLE>(
+        [&]
+        {
+            return libssh2_sftp_open_ex(
+                m_pSftp, sPath.data(), static_cast<unsigned int>(sPath.size()), nFlags, 0644, LIBSSH2_SFTP_OPENFILE);
+        });
+    if (pHandle == nullptr)
+    {
+        ThrowLast("Open SFTP file for writing");
+    }
+    if (nOffset != 0)
+    {
+        libssh2_sftp_seek64(pHandle, nOffset);
+    }
+    return std::make_unique<WriteStream>(shared_from_this(), pHandle);
 }
 
-Result<std::shared_ptr<transfer::ISftpAdapter>>
-SshSession::create_sftp_adapter(std::string server_id) {
-    if (const auto owner = impl_->require_owner(); !owner)
-        return owner;
-    if (!impl_->authenticated) {
+Result<std::shared_ptr<transfer::ISftpAdapter>> SshSession::create_sftp_adapter(std::string sServerId)
+{
+    if (const auto tOwner = m_pImpl->RequireOwner(); !tOwner)
+    {
+        return tOwner;
+    }
+    if (!m_pImpl->m_bAuthenticated)
+    {
         return Status{ErrorCode::authentication_failed, L"SFTP requires an authenticated session."};
     }
-    if (server_id.empty()) {
+    if (sServerId.empty())
+    {
         return Status{ErrorCode::invalid_argument, L"SFTP server id is required."};
     }
-    auto* sftp = impl_->retry_pointer<LIBSSH2_SFTP>([&] {
-        return libssh2_sftp_init(impl_->session);
-    });
-    if (sftp == nullptr) {
-        const auto error = libssh2_session_last_errno(impl_->session);
-        return Status{map_error(error),
-                      libssh_error_message(impl_->session, "Start SFTP subsystem", error)};
+    auto *pSftp = m_pImpl->RetryPointer<LIBSSH2_SFTP>(
+        [&]
+        {
+            return libssh2_sftp_init(m_pImpl->session);
+        });
+    if (pSftp == nullptr)
+    {
+        const auto tError = libssh2_session_last_errno(m_pImpl->session);
+        return Status{MapError(tError), LibsshErrorMessage(m_pImpl->session, "Start SFTP subsystem", tError)};
     }
     // Register complete local handle/request teardown before publishing any C++
     // wrapper. A rejected registration cannot safely reuse this parent Session.
-    if (slink_ssh_sftp_track(sftp) != 0) {
-        const auto finalized = abandon();
-        if (!finalized)
-            return finalized;
+    if (slink_ssh_sftp_track(pSftp) != 0)
+    {
+        const auto tFinalized = abandon();
+        if (!tFinalized)
+        {
+            return tFinalized;
+        }
         return Status{ErrorCode::protocol_error, L"SFTP native ownership registration failed."};
     }
     return std::static_pointer_cast<transfer::ISftpAdapter>(
-        std::make_shared<Libssh2SftpAdapter>(shared_from_this(), std::move(server_id), sftp));
+        std::make_shared<Libssh2SftpAdapter>(shared_from_this(), std::move(sServerId), pSftp));
 }
 
 #endif

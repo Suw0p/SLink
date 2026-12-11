@@ -12,382 +12,489 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
-namespace SLink::app {
-namespace {
+namespace SLink::app
+{
+namespace
+{
 
-constexpr std::size_t kRelayBufferSize = 32U * 1024U;
-constexpr std::size_t kMaximumConnections = 24;
-constexpr auto kConnectTimeout = std::chrono::seconds(10);
+constexpr std::size_t nKRelayBufferSize = 32U * 1024U;
+constexpr std::size_t nKMaximumConnections = 24;
+constexpr auto tKConnectTimeout = std::chrono::seconds(10);
 
-struct WinsockGuard {
-    bool initialized{};
-    WinsockGuard() {
-        WSADATA data{};
-        initialized = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+struct TWinsockGuard
+{
+    bool m_bInitialized{};
+    TWinsockGuard()
+    {
+        WSADATA tData{};
+        m_bInitialized = WSAStartup(MAKEWORD(2, 2), &tData) == 0;
     }
-    ~WinsockGuard() {
-        if (initialized)
+    ~TWinsockGuard()
+    {
+        if (m_bInitialized)
+        {
             WSACleanup();
+        }
     }
 };
 
-struct SocketGuard {
-    SOCKET value{INVALID_SOCKET};
+struct SocketGuard
+{
+    SOCKET m_hValue{INVALID_SOCKET};
     SocketGuard() = default;
-    explicit SocketGuard(SOCKET socket) : value(socket) {}
-    SocketGuard(const SocketGuard&) = delete;
-    SocketGuard& operator=(const SocketGuard&) = delete;
-    SocketGuard(SocketGuard&& other) noexcept : value(std::exchange(other.value, INVALID_SOCKET)) {}
-    SocketGuard& operator=(SocketGuard&& other) noexcept {
-        if (this == &other)
+    explicit SocketGuard(SOCKET hSocket) : m_hValue(hSocket)
+    {
+    }
+    SocketGuard(const SocketGuard &) = delete;
+    SocketGuard &operator=(const SocketGuard &) = delete;
+    SocketGuard(SocketGuard &&tOther) noexcept : m_hValue(std::exchange(tOther.m_hValue, INVALID_SOCKET))
+    {
+    }
+    SocketGuard &operator=(SocketGuard &&tOther) noexcept
+    {
+        if (this == &tOther)
+        {
             return *this;
-        if (value != INVALID_SOCKET)
-            closesocket(value);
-        value = std::exchange(other.value, INVALID_SOCKET);
+        }
+        if (m_hValue != INVALID_SOCKET)
+        {
+            closesocket(m_hValue);
+        }
+        m_hValue = std::exchange(tOther.m_hValue, INVALID_SOCKET);
         return *this;
     }
-    ~SocketGuard() {
-        if (value != INVALID_SOCKET)
-            closesocket(value);
+    ~SocketGuard()
+    {
+        if (m_hValue != INVALID_SOCKET)
+        {
+            closesocket(m_hValue);
+        }
     }
 };
 
-Result<SocketGuard> CreateListener(const TcpForwardSpec& spec) {
-    SocketGuard listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (listener.value == INVALID_SOCKET) {
+Result<SocketGuard> CreateListener(const TcpForwardSpec &tSpec)
+{
+    SocketGuard tListener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (tListener.m_hValue == INVALID_SOCKET)
+    {
         return Status{ErrorCode::network_error, L"无法创建本机监听套接字。"};
     }
-    u_long nonblocking = 1;
-    if (ioctlsocket(listener.value, FIONBIO, &nonblocking) != 0) {
+    u_long tNonblocking = 1;
+    if (ioctlsocket(tListener.m_hValue, FIONBIO, &tNonblocking) != 0)
+    {
         return Status{ErrorCode::network_error, L"无法启用非阻塞本机监听。"};
     }
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(spec.local_port);
-    if (InetPtonA(AF_INET, spec.bind_address.c_str(), &address.sin_addr) != 1) {
+    sockaddr_in tAddress{};
+    tAddress.sin_family = AF_INET;
+    tAddress.sin_port = htons(tSpec.local_port);
+    if (InetPtonA(AF_INET, tSpec.bind_address.c_str(), &tAddress.sin_addr) != 1)
+    {
         return Status{ErrorCode::invalid_argument, L"本机监听地址无效。"};
     }
-    if (bind(listener.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-        listen(listener.value, SOMAXCONN) != 0) {
+    if (bind(tListener.m_hValue, reinterpret_cast<const sockaddr *>(&tAddress), sizeof(tAddress)) != 0 ||
+        listen(tListener.m_hValue, SOMAXCONN) != 0)
+    {
         return Status{ErrorCode::network_error, L"本机监听地址不可用，端口可能已被占用。"};
     }
-    return std::move(listener);
+    return std::move(tListener);
 }
 
-Result<SocketGuard> ConnectTarget(const TcpForwardSpec& spec, bool& connecting) {
-    SocketGuard target(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (target.value == INVALID_SOCKET) {
+Result<SocketGuard> ConnectTarget(const TcpForwardSpec &tSpec, bool &bConnecting)
+{
+    SocketGuard tTarget(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (tTarget.m_hValue == INVALID_SOCKET)
+    {
         return Status{ErrorCode::network_error, L"无法创建目标连接套接字。"};
     }
-    u_long nonblocking = 1;
-    if (ioctlsocket(target.value, FIONBIO, &nonblocking) != 0) {
+    u_long tNonblocking = 1;
+    if (ioctlsocket(tTarget.m_hValue, FIONBIO, &tNonblocking) != 0)
+    {
         return Status{ErrorCode::network_error, L"无法启用非阻塞目标连接。"};
     }
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(spec.target_port);
-    if (InetPtonA(AF_INET, spec.target_address.c_str(), &address.sin_addr) != 1) {
+    sockaddr_in tAddress{};
+    tAddress.sin_family = AF_INET;
+    tAddress.sin_port = htons(tSpec.target_port);
+    if (InetPtonA(AF_INET, tSpec.target_address.c_str(), &tAddress.sin_addr) != 1)
+    {
         return Status{ErrorCode::invalid_argument, L"目标服务器 IP 无效。"};
     }
-    const int result =
-        connect(target.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
-    if (result == 0) {
-        connecting = false;
-        return std::move(target);
+    const int nResult = connect(tTarget.m_hValue, reinterpret_cast<const sockaddr *>(&tAddress), sizeof(tAddress));
+    if (nResult == 0)
+    {
+        bConnecting = false;
+        return std::move(tTarget);
     }
-    const int error = WSAGetLastError();
-    if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS && error != WSAEINVAL) {
+    const int nError = WSAGetLastError();
+    if (nError != WSAEWOULDBLOCK && nError != WSAEINPROGRESS && nError != WSAEINVAL)
+    {
         return Status{ErrorCode::network_error, L"无法连接目标服务器。"};
     }
-    connecting = true;
-    return std::move(target);
+    bConnecting = true;
+    return std::move(tTarget);
 }
 
-struct RelayConnection {
-    SocketGuard client;
-    SocketGuard target;
-    std::array<std::byte, kRelayBufferSize> client_to_target{};
-    std::size_t client_to_target_begin{};
-    std::size_t client_to_target_end{};
-    std::array<std::byte, kRelayBufferSize> target_to_client{};
-    std::size_t target_to_client_begin{};
-    std::size_t target_to_client_end{};
-    std::chrono::steady_clock::time_point connect_deadline;
-    bool connecting{};
-    bool client_read_closed{};
-    bool target_read_closed{};
-    bool client_write_closed{};
-    bool target_write_closed{};
-    bool failed{};
+struct TRelayConnection
+{
+    SocketGuard m_tClient;
+    SocketGuard m_tTarget;
+    std::array<std::byte, nKRelayBufferSize> m_arClientToTarget{};
+    std::size_t m_nClientToTargetBegin{};
+    std::size_t m_nClientToTargetEnd{};
+    std::array<std::byte, nKRelayBufferSize> m_arTargetToClient{};
+    std::size_t m_nTargetToClientBegin{};
+    std::size_t m_nTargetToClientEnd{};
+    std::chrono::steady_clock::time_point m_tConnectDeadline;
+    bool m_bConnecting{};
+    bool m_bClientReadClosed{};
+    bool m_bTargetReadClosed{};
+    bool m_bClientWriteClosed{};
+    bool m_bTargetWriteClosed{};
+    bool m_bFailed{};
 
-    RelayConnection(SocketGuard accepted, SocketGuard destination, bool connection_pending)
-        : client(std::move(accepted)), target(std::move(destination)),
-          connect_deadline(std::chrono::steady_clock::now() + kConnectTimeout),
-          connecting(connection_pending) {}
+    TRelayConnection(SocketGuard tAccepted, SocketGuard tDestination, bool bConnectionPending)
+        : m_tClient(std::move(tAccepted)), m_tTarget(std::move(tDestination)),
+          m_tConnectDeadline(std::chrono::steady_clock::now() + tKConnectTimeout), m_bConnecting(bConnectionPending)
+    {
+    }
 };
 
-Status
-RunProxy(const TcpForwardSpec& spec, std::stop_token stop, const std::function<void()>& listening) {
-    WinsockGuard winsock;
-    if (!winsock.initialized) {
+Status RunProxy(const TcpForwardSpec &tSpec, std::stop_token tStop, const std::function<void()> &tListening)
+{
+    TWinsockGuard tWinsock;
+    if (!tWinsock.m_bInitialized)
+    {
         return {ErrorCode::network_error, L"Windows Socket 初始化失败。"};
     }
-    auto listener_result = CreateListener(spec);
-    if (!listener_result)
-        return listener_result.status();
-    SocketGuard listener = std::move(listener_result).value();
-    if (listening)
-        listening();
+    auto tListenerResult = CreateListener(tSpec);
+    if (!tListenerResult)
+    {
+        return tListenerResult.status();
+    }
+    SocketGuard tListener = std::move(tListenerResult).value();
+    if (tListening)
+    {
+        tListening();
+    }
 
-    std::list<RelayConnection> connections;
-    while (!stop.stop_requested()) {
-        fd_set reads;
-        fd_set writes;
-        fd_set errors;
-        FD_ZERO(&reads);
-        FD_ZERO(&writes);
-        FD_ZERO(&errors);
+    std::list<TRelayConnection> arConnections;
+    while (!tStop.stop_requested())
+    {
+        fd_set tReads;
+        fd_set tWrites;
+        fd_set tErrors;
+        FD_ZERO(&tReads);
+        FD_ZERO(&tWrites);
+        FD_ZERO(&tErrors);
         // 满额时不再订阅监听读事件；待有连接释放后再接受积压连接，避免 select 空转。
-        if (connections.size() < kMaximumConnections)
-            FD_SET(listener.value, &reads);
-
-        for (auto& connection : connections) {
-            if (connection.connecting) {
-                FD_SET(connection.target.value, &writes);
-                FD_SET(connection.target.value, &errors);
-                continue;
-            }
-            if (!connection.client_read_closed &&
-                connection.client_to_target_begin == connection.client_to_target_end) {
-                FD_SET(connection.client.value, &reads);
-            }
-            if (!connection.target_read_closed &&
-                connection.target_to_client_begin == connection.target_to_client_end) {
-                FD_SET(connection.target.value, &reads);
-            }
-            if (connection.client_to_target_begin < connection.client_to_target_end) {
-                FD_SET(connection.target.value, &writes);
-            }
-            if (connection.target_to_client_begin < connection.target_to_client_end) {
-                FD_SET(connection.client.value, &writes);
-            }
-            FD_SET(connection.client.value, &errors);
-            FD_SET(connection.target.value, &errors);
+        if (arConnections.size() < nKMaximumConnections)
+        {
+            FD_SET(tListener.m_hValue, &tReads);
         }
 
-        timeval timeout{0, 50'000};
-        const int selected = select(0, &reads, &writes, &errors, &timeout);
-        if (selected == SOCKET_ERROR) {
+        for (auto &tConnection : arConnections)
+        {
+            if (tConnection.m_bConnecting)
+            {
+                FD_SET(tConnection.m_tTarget.m_hValue, &tWrites);
+                FD_SET(tConnection.m_tTarget.m_hValue, &tErrors);
+                continue;
+            }
+            if (!tConnection.m_bClientReadClosed &&
+                tConnection.m_nClientToTargetBegin == tConnection.m_nClientToTargetEnd)
+            {
+                FD_SET(tConnection.m_tClient.m_hValue, &tReads);
+            }
+            if (!tConnection.m_bTargetReadClosed &&
+                tConnection.m_nTargetToClientBegin == tConnection.m_nTargetToClientEnd)
+            {
+                FD_SET(tConnection.m_tTarget.m_hValue, &tReads);
+            }
+            if (tConnection.m_nClientToTargetBegin < tConnection.m_nClientToTargetEnd)
+            {
+                FD_SET(tConnection.m_tTarget.m_hValue, &tWrites);
+            }
+            if (tConnection.m_nTargetToClientBegin < tConnection.m_nTargetToClientEnd)
+            {
+                FD_SET(tConnection.m_tClient.m_hValue, &tWrites);
+            }
+            FD_SET(tConnection.m_tClient.m_hValue, &tErrors);
+            FD_SET(tConnection.m_tTarget.m_hValue, &tErrors);
+        }
+
+        timeval tTimeout{0, 50'000};
+        const int nSelected = select(0, &tReads, &tWrites, &tErrors, &tTimeout);
+        if (nSelected == SOCKET_ERROR)
+        {
             return {ErrorCode::network_error, L"端口代理的 socket 轮询失败。"};
         }
 
-        if (FD_ISSET(listener.value, &reads)) {
-            while (connections.size() < kMaximumConnections) {
-                SocketGuard accepted(accept(listener.value, nullptr, nullptr));
-                if (accepted.value == INVALID_SOCKET)
+        if (FD_ISSET(tListener.m_hValue, &tReads))
+        {
+            while (arConnections.size() < nKMaximumConnections)
+            {
+                SocketGuard tAccepted(accept(tListener.m_hValue, nullptr, nullptr));
+                if (tAccepted.m_hValue == INVALID_SOCKET)
+                {
                     break;
-                u_long nonblocking = 1;
-                if (ioctlsocket(accepted.value, FIONBIO, &nonblocking) != 0)
+                }
+                u_long tNonblocking = 1;
+                if (ioctlsocket(tAccepted.m_hValue, FIONBIO, &tNonblocking) != 0)
+                {
                     continue;
-                bool connecting = false;
-                auto target = ConnectTarget(spec, connecting);
-                if (!target)
+                }
+                bool bConnecting = false;
+                auto tTarget = ConnectTarget(tSpec, bConnecting);
+                if (!tTarget)
+                {
                     continue;
-                connections.emplace_back(
-                    std::move(accepted), std::move(target).value(), connecting);
+                }
+                arConnections.emplace_back(std::move(tAccepted), std::move(tTarget).value(), bConnecting);
             }
         }
 
-        const auto now = std::chrono::steady_clock::now();
-        for (auto& connection : connections) {
-            if (FD_ISSET(connection.client.value, &errors) ||
-                FD_ISSET(connection.target.value, &errors)) {
-                connection.failed = true;
+        const auto tNow = std::chrono::steady_clock::now();
+        for (auto &tConnection : arConnections)
+        {
+            if (FD_ISSET(tConnection.m_tClient.m_hValue, &tErrors) ||
+                FD_ISSET(tConnection.m_tTarget.m_hValue, &tErrors))
+            {
+                tConnection.m_bFailed = true;
                 continue;
             }
-            if (connection.connecting) {
-                if (now >= connection.connect_deadline) {
-                    connection.failed = true;
+            if (tConnection.m_bConnecting)
+            {
+                if (tNow >= tConnection.m_tConnectDeadline)
+                {
+                    tConnection.m_bFailed = true;
                     continue;
                 }
-                if (!FD_ISSET(connection.target.value, &writes))
+                if (!FD_ISSET(tConnection.m_tTarget.m_hValue, &tWrites))
+                {
                     continue;
-                int socket_error = 0;
-                int length = sizeof(socket_error);
-                if (getsockopt(connection.target.value,
+                }
+                int nSocketError = 0;
+                int length = sizeof(nSocketError);
+                if (getsockopt(tConnection.m_tTarget.m_hValue,
                                SOL_SOCKET,
                                SO_ERROR,
-                               reinterpret_cast<char*>(&socket_error),
+                               reinterpret_cast<char *>(&nSocketError),
                                &length) != 0 ||
-                    socket_error != 0) {
-                    connection.failed = true;
+                    nSocketError != 0)
+                {
+                    tConnection.m_bFailed = true;
                     continue;
                 }
-                connection.connecting = false;
+                tConnection.m_bConnecting = false;
             }
 
-            if (FD_ISSET(connection.client.value, &reads)) {
-                const int received =
-                    recv(connection.client.value,
-                         reinterpret_cast<char*>(connection.client_to_target.data()),
-                         static_cast<int>(connection.client_to_target.size()),
-                         0);
-                if (received > 0) {
-                    connection.client_to_target_begin = 0;
-                    connection.client_to_target_end = static_cast<std::size_t>(received);
-                } else if (received == 0) {
-                    connection.client_read_closed = true;
-                } else if (WSAGetLastError() != WSAEWOULDBLOCK) {
-                    connection.failed = true;
+            if (FD_ISSET(tConnection.m_tClient.m_hValue, &tReads))
+            {
+                const int nReceived = recv(tConnection.m_tClient.m_hValue,
+                                           reinterpret_cast<char *>(tConnection.m_arClientToTarget.data()),
+                                           static_cast<int>(tConnection.m_arClientToTarget.size()),
+                                           0);
+                if (nReceived > 0)
+                {
+                    tConnection.m_nClientToTargetBegin = 0;
+                    tConnection.m_nClientToTargetEnd = static_cast<std::size_t>(nReceived);
+                }
+                else if (nReceived == 0)
+                {
+                    tConnection.m_bClientReadClosed = true;
+                }
+                else if (WSAGetLastError() != WSAEWOULDBLOCK)
+                {
+                    tConnection.m_bFailed = true;
                 }
             }
-            if (FD_ISSET(connection.target.value, &reads)) {
-                const int received =
-                    recv(connection.target.value,
-                         reinterpret_cast<char*>(connection.target_to_client.data()),
-                         static_cast<int>(connection.target_to_client.size()),
-                         0);
-                if (received > 0) {
-                    connection.target_to_client_begin = 0;
-                    connection.target_to_client_end = static_cast<std::size_t>(received);
-                } else if (received == 0) {
-                    connection.target_read_closed = true;
-                } else if (WSAGetLastError() != WSAEWOULDBLOCK) {
-                    connection.failed = true;
+            if (FD_ISSET(tConnection.m_tTarget.m_hValue, &tReads))
+            {
+                const int nReceived = recv(tConnection.m_tTarget.m_hValue,
+                                           reinterpret_cast<char *>(tConnection.m_arTargetToClient.data()),
+                                           static_cast<int>(tConnection.m_arTargetToClient.size()),
+                                           0);
+                if (nReceived > 0)
+                {
+                    tConnection.m_nTargetToClientBegin = 0;
+                    tConnection.m_nTargetToClientEnd = static_cast<std::size_t>(nReceived);
+                }
+                else if (nReceived == 0)
+                {
+                    tConnection.m_bTargetReadClosed = true;
+                }
+                else if (WSAGetLastError() != WSAEWOULDBLOCK)
+                {
+                    tConnection.m_bFailed = true;
                 }
             }
-            if (FD_ISSET(connection.target.value, &writes) &&
-                connection.client_to_target_begin < connection.client_to_target_end) {
-                const int sent =
-                    send(connection.target.value,
-                         reinterpret_cast<const char*>(connection.client_to_target.data() +
-                                                       connection.client_to_target_begin),
-                         static_cast<int>(connection.client_to_target_end -
-                                          connection.client_to_target_begin),
+            if (FD_ISSET(tConnection.m_tTarget.m_hValue, &tWrites) &&
+                tConnection.m_nClientToTargetBegin < tConnection.m_nClientToTargetEnd)
+            {
+                const int nSent =
+                    send(tConnection.m_tTarget.m_hValue,
+                         reinterpret_cast<const char *>(tConnection.m_arClientToTarget.data() +
+                                                        tConnection.m_nClientToTargetBegin),
+                         static_cast<int>(tConnection.m_nClientToTargetEnd - tConnection.m_nClientToTargetBegin),
                          0);
-                if (sent > 0) {
-                    connection.client_to_target_begin += static_cast<std::size_t>(sent);
-                } else if (sent < 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
-                    connection.failed = true;
+                if (nSent > 0)
+                {
+                    tConnection.m_nClientToTargetBegin += static_cast<std::size_t>(nSent);
+                }
+                else if (nSent < 0 && WSAGetLastError() != WSAEWOULDBLOCK)
+                {
+                    tConnection.m_bFailed = true;
                 }
             }
-            if (FD_ISSET(connection.client.value, &writes) &&
-                connection.target_to_client_begin < connection.target_to_client_end) {
-                const int sent =
-                    send(connection.client.value,
-                         reinterpret_cast<const char*>(connection.target_to_client.data() +
-                                                       connection.target_to_client_begin),
-                         static_cast<int>(connection.target_to_client_end -
-                                          connection.target_to_client_begin),
+            if (FD_ISSET(tConnection.m_tClient.m_hValue, &tWrites) &&
+                tConnection.m_nTargetToClientBegin < tConnection.m_nTargetToClientEnd)
+            {
+                const int nSent =
+                    send(tConnection.m_tClient.m_hValue,
+                         reinterpret_cast<const char *>(tConnection.m_arTargetToClient.data() +
+                                                        tConnection.m_nTargetToClientBegin),
+                         static_cast<int>(tConnection.m_nTargetToClientEnd - tConnection.m_nTargetToClientBegin),
                          0);
-                if (sent > 0) {
-                    connection.target_to_client_begin += static_cast<std::size_t>(sent);
-                } else if (sent < 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
-                    connection.failed = true;
+                if (nSent > 0)
+                {
+                    tConnection.m_nTargetToClientBegin += static_cast<std::size_t>(nSent);
+                }
+                else if (nSent < 0 && WSAGetLastError() != WSAEWOULDBLOCK)
+                {
+                    tConnection.m_bFailed = true;
                 }
             }
 
-            if (connection.client_read_closed &&
-                connection.client_to_target_begin == connection.client_to_target_end &&
-                !connection.target_write_closed) {
-                shutdown(connection.target.value, SD_SEND);
-                connection.target_write_closed = true;
+            if (tConnection.m_bClientReadClosed &&
+                tConnection.m_nClientToTargetBegin == tConnection.m_nClientToTargetEnd &&
+                !tConnection.m_bTargetWriteClosed)
+            {
+                shutdown(tConnection.m_tTarget.m_hValue, SD_SEND);
+                tConnection.m_bTargetWriteClosed = true;
             }
-            if (connection.target_read_closed &&
-                connection.target_to_client_begin == connection.target_to_client_end &&
-                !connection.client_write_closed) {
-                shutdown(connection.client.value, SD_SEND);
-                connection.client_write_closed = true;
+            if (tConnection.m_bTargetReadClosed &&
+                tConnection.m_nTargetToClientBegin == tConnection.m_nTargetToClientEnd &&
+                !tConnection.m_bClientWriteClosed)
+            {
+                shutdown(tConnection.m_tClient.m_hValue, SD_SEND);
+                tConnection.m_bClientWriteClosed = true;
             }
         }
-        connections.remove_if([](const RelayConnection& connection) {
-            const bool drained =
-                connection.client_to_target_begin == connection.client_to_target_end &&
-                connection.target_to_client_begin == connection.target_to_client_end;
-            return connection.failed ||
-                   (drained && connection.client_read_closed && connection.target_read_closed);
-        });
+        arConnections.remove_if(
+            [](const TRelayConnection &tConnection)
+            {
+                const bool bDrained = tConnection.m_nClientToTargetBegin == tConnection.m_nClientToTargetEnd &&
+                                      tConnection.m_nTargetToClientBegin == tConnection.m_nTargetToClientEnd;
+                return tConnection.m_bFailed ||
+                       (bDrained && tConnection.m_bClientReadClosed && tConnection.m_bTargetReadClosed);
+            });
     }
     return {ErrorCode::cancelled, L"端口转发已停止。"};
 }
 
 } // namespace
 
-struct PortForwardController::Impl {
-    struct Job {
-        TcpForwardSpec spec;
-        std::jthread worker;
+struct PortForwardController::Impl
+{
+    struct Job
+    {
+        TcpForwardSpec m_tSpec;
+        std::jthread m_tWorker;
     };
 
-    std::shared_ptr<ssh::IUiDispatcher> dispatcher;
-    std::unordered_map<std::uint16_t, std::unique_ptr<Job>> jobs;
+    std::shared_ptr<ssh::IUiDispatcher> m_pDispatcher;
+    std::unordered_map<std::uint16_t, std::unique_ptr<Job>> m_arJobs;
 
-    void Post(UpdateCallback callback, PortForwardUpdate update) const {
-        if (!dispatcher || !callback)
+    void Post(UpdateCallback tCallback, PortForwardUpdate tUpdate) const
+    {
+        if (!m_pDispatcher || !tCallback)
+        {
             return;
-        dispatcher->post([callback = std::move(callback), update = std::move(update)]() mutable {
-            callback(std::move(update));
-        });
+        }
+        m_pDispatcher->post(
+            [tCallback = std::move(tCallback), tUpdate = std::move(tUpdate)]() mutable
+            {
+                tCallback(std::move(tUpdate));
+            });
     }
 
-    void Stop(std::uint16_t port) {
-        const auto found = jobs.find(port);
-        if (found == jobs.end())
+    void Stop(std::uint16_t nPort)
+    {
+        const auto tFound = m_arJobs.find(nPort);
+        if (tFound == m_arJobs.end())
+        {
             return;
-        found->second->worker.request_stop();
-        jobs.erase(found); // jthread joins before the job is destroyed.
+        }
+        tFound->second->m_tWorker.request_stop();
+        m_arJobs.erase(tFound); // jthread joins before the job is destroyed.
     }
 
-    void Shutdown() noexcept {
-        while (!jobs.empty())
-            Stop(jobs.begin()->first);
+    void Shutdown() noexcept
+    {
+        while (!m_arJobs.empty())
+        {
+            Stop(m_arJobs.begin()->first);
+        }
     }
 };
 
-PortForwardController::PortForwardController(std::shared_ptr<ssh::IUiDispatcher> ui_dispatcher)
-    : impl_(std::make_unique<Impl>()) {
-    impl_->dispatcher = std::move(ui_dispatcher);
+PortForwardController::PortForwardController(std::shared_ptr<ssh::IUiDispatcher> pUiDispatcher)
+    : m_pImpl(std::make_unique<Impl>())
+{
+    m_pImpl->m_pDispatcher = std::move(pUiDispatcher);
 }
 
-PortForwardController::~PortForwardController() {
+PortForwardController::~PortForwardController()
+{
     Shutdown();
 }
 
-void PortForwardController::Start(TcpForwardSpec spec, UpdateCallback callback) {
-    if (spec.local_port == 0 || spec.target_port == 0 || spec.bind_address.empty() ||
-        spec.target_address.empty() || !callback) {
+void PortForwardController::Start(TcpForwardSpec tSpec, UpdateCallback tCallback)
+{
+    if (tSpec.local_port == 0 || tSpec.target_port == 0 || tSpec.bind_address.empty() || tSpec.target_address.empty() ||
+        !tCallback)
+    {
         return;
     }
-    impl_->Stop(spec.local_port);
-    callback({spec, PortForwardState::starting, L"正在启动本机监听..."});
+    m_pImpl->Stop(tSpec.local_port);
+    tCallback({tSpec, PortForwardState::starting, L"正在启动本机监听..."});
 
-    auto job = std::make_unique<Impl::Job>();
-    job->spec = spec;
-    auto* state = impl_.get();
-    job->worker = std::jthread([state, spec, callback](std::stop_token stop) mutable {
-        const auto listening = [state, spec, callback] {
-            state->Post(callback,
-                        {spec,
-                         PortForwardState::running,
-                         L"SLink.exe (PID " + std::to_wstring(GetCurrentProcessId()) + L")"});
-        };
-        const Status result = RunProxy(spec, stop, listening);
-        if (result.code() == ErrorCode::cancelled) {
-            state->Post(callback, {spec, PortForwardState::stopped, {}});
-        } else if (!result) {
-            state->Post(callback, {spec, PortForwardState::failed, result.message()});
-        }
-    });
-    impl_->jobs.emplace(spec.local_port, std::move(job));
+    auto tJob = std::make_unique<Impl::Job>();
+    tJob->m_tSpec = tSpec;
+    auto *pState = m_pImpl.get();
+    tJob->m_tWorker = std::jthread(
+        [pState, tSpec, tCallback](std::stop_token tStop) mutable
+        {
+            const auto tListening = [pState, tSpec, tCallback]
+            {
+                pState->Post(tCallback,
+                             {tSpec,
+                              PortForwardState::running,
+                              L"SLink.exe (PID " + std::to_wstring(GetCurrentProcessId()) + L")"});
+            };
+            const Status tResult = RunProxy(tSpec, tStop, tListening);
+            if (tResult.code() == ErrorCode::cancelled)
+            {
+                pState->Post(tCallback, {tSpec, PortForwardState::stopped, {}});
+            }
+            else if (!tResult)
+            {
+                pState->Post(tCallback, {tSpec, PortForwardState::failed, tResult.message()});
+            }
+        });
+    m_pImpl->m_arJobs.emplace(tSpec.local_port, std::move(tJob));
 }
 
-void PortForwardController::Stop(std::uint16_t local_port) {
-    impl_->Stop(local_port);
+void PortForwardController::Stop(std::uint16_t nLocalPort)
+{
+    m_pImpl->Stop(nLocalPort);
 }
 
-void PortForwardController::Shutdown() noexcept {
-    if (impl_)
-        impl_->Shutdown();
+void PortForwardController::Shutdown() noexcept
+{
+    if (m_pImpl)
+    {
+        m_pImpl->Shutdown();
+    }
 }
 
 } // namespace SLink::app

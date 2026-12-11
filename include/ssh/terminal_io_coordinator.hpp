@@ -13,9 +13,11 @@
 #include <string>
 #include <string_view>
 
-namespace SLink::ssh {
+namespace SLink::ssh
+{
 
-enum class TerminalIoKind {
+enum class TerminalIoKind
+{
     PtyRead,
     PtyWrite,
     AuxiliaryOpen,
@@ -26,7 +28,8 @@ enum class TerminalIoKind {
     Keepalive
 };
 
-struct TerminalIoRequest {
+struct TerminalIoRequest
+{
     TerminalIoRequest() = default;
     TerminalIoRequest(TerminalIoKind kind,
                       std::uint64_t channel = 0,
@@ -37,10 +40,10 @@ struct TerminalIoRequest {
                       std::uint32_t columns = 0,
                       std::uint32_t rows = 0,
                       std::chrono::milliseconds timeout = {});
-    TerminalIoRequest(const TerminalIoRequest& other);
-    TerminalIoRequest& operator=(const TerminalIoRequest& other);
-    TerminalIoRequest(TerminalIoRequest&& other) noexcept;
-    TerminalIoRequest& operator=(TerminalIoRequest&& other) noexcept;
+    TerminalIoRequest(const TerminalIoRequest &other);
+    TerminalIoRequest &operator=(const TerminalIoRequest &other);
+    TerminalIoRequest(TerminalIoRequest &&other) noexcept;
+    TerminalIoRequest &operator=(TerminalIoRequest &&other) noexcept;
     ~TerminalIoRequest();
 
     TerminalIoKind kind{TerminalIoKind::PtyRead};
@@ -50,13 +53,13 @@ struct TerminalIoRequest {
     std::size_t read_size{4096};
     bool stderr_stream{};
     std::uint32_t columns{}, rows{};
-    std::chrono::milliseconds
-        timeout{}; // Optional logical deadline; idle reads may wait indefinitely.
+    std::chrono::milliseconds timeout{}; // Optional logical deadline; idle reads may wait indefinitely.
 };
 
 // All spans/parameters are owned by the coordinator and remain at the same
 // address and length across a pinned EAGAIN, including across Pump calls.
-struct TerminalIoOperation {
+struct TerminalIoOperation
+{
     TerminalIoKind kind;
     std::uint64_t ticket{}, channel{}, user_tag{};
     std::span<const std::byte> input;
@@ -66,14 +69,16 @@ struct TerminalIoOperation {
     bool stderr_stream{};
 };
 
-enum class TerminalIoStepState {
+enum class TerminalIoStepState
+{
     Complete,
     Blocked,
     Yield,
     BusinessFailure,
     NativeFailure
 };
-struct TerminalIoStep {
+struct TerminalIoStep
+{
     TerminalIoStepState state{TerminalIoStepState::Complete};
     WaitDirection wait_for{WaitDirection::none};
     std::size_t transferred{};
@@ -86,25 +91,34 @@ struct TerminalIoStep {
     Status cause;
 };
 
-class ITerminalIoBackend {
+class ITerminalIoBackend
+{
 public:
     virtual ~ITerminalIoBackend() = default;
     // One short, nonwaiting edge on the owning Reactor; no callback into Pump.
     // Yield means a multistep open/close advanced but NO native op is pending.
     // Existing blocking resize/keepalive wrappers are NOT suitable adapters.
     // Throws, NativeFailure, malformed results and unknown outcomes all fence.
-    virtual TerminalIoStep Step(const TerminalIoOperation& operation) = 0;
+    virtual TerminalIoStep Step(const TerminalIoOperation &operation) = 0;
     // 运行时 fence 后先作废父 native 会话，再销毁可能仍被借用的请求参数。
     // 纯调度 mock 不必实现；持真实会话的后端必须给出物理关闭证明。
-    virtual Status Abandon() { return {ErrorCode::unsupported, L"后端不支持父会话销毁。"}; }
-    [[nodiscard]] virtual bool NativeClosed() const noexcept { return false; }
+    virtual Status Abandon()
+    {
+        return {ErrorCode::unsupported, L"后端不支持父会话销毁。"};
+    }
+    [[nodiscard]] virtual bool NativeClosed() const noexcept
+    {
+        return false;
+    }
 };
 
-class TerminalIoCoordinator final {
+class TerminalIoCoordinator final
+{
 public:
     using Clock = std::chrono::steady_clock;
     using TimePoint = Clock::time_point;
-    struct Options {
+    struct Options
+    {
         std::size_t maximum_requests{64};
         std::size_t maximum_queued_bytes{256 * 1024};
         std::size_t maximum_payload_bytes{64 * 1024};
@@ -115,19 +129,21 @@ public:
         std::chrono::milliseconds native_pending_timeout{3000};
         std::chrono::milliseconds auxiliary_close_timeout{3000};
     };
-    enum class EventKind {
+    enum class EventKind
+    {
         Read,
         Completed,
         Cancelled,
         AuxiliaryRetired,
         Fenced
     };
-    struct Event {
+    struct Event
+    {
         Event() = default;
-        Event(Event&&) noexcept;
-        Event& operator=(Event&&) noexcept;
-        Event(const Event&) = delete;
-        Event& operator=(const Event&) = delete;
+        Event(Event &&) noexcept;
+        Event &operator=(Event &&) noexcept;
+        Event(const Event &) = delete;
+        Event &operator=(const Event &) = delete;
         ~Event();
         EventKind kind{EventKind::Fenced};
         TerminalIoKind operation{TerminalIoKind::Keepalive};
@@ -137,7 +153,8 @@ public:
         std::string data;
         Status status;
     };
-    struct Progress {
+    struct Progress
+    {
         std::size_t calls{}, bytes{}, work_items{};
         // While pinned/retiring, only the exclusive gate owner's wait/deadline
         // is serviceable. Unrelated queued read readiness must not wake a writer.
@@ -151,8 +168,8 @@ public:
     TerminalIoCoordinator();
     explicit TerminalIoCoordinator(Options options, Wake wake = {});
     ~TerminalIoCoordinator();
-    TerminalIoCoordinator(const TerminalIoCoordinator&) = delete;
-    TerminalIoCoordinator& operator=(const TerminalIoCoordinator&) = delete;
+    TerminalIoCoordinator(const TerminalIoCoordinator &) = delete;
+    TerminalIoCoordinator &operator=(const TerminalIoCoordinator &) = delete;
 
     // Multi-producer UI edges: validate/copy/mark only, never invoke the backend.
     // The byte/count bounds include active and pinned requests, not just the deque.
@@ -178,11 +195,11 @@ public:
     // retires the whole aux channel, not a truncated frame on a reusable stream.
     // A fence retains in-flight buffers: destroy the backend/native Session BEFORE
     // this coordinator after a fence. Destructor performs no native cleanup.
-    [[nodiscard]] Progress Pump(ITerminalIoBackend& backend, TimePoint now, const Sink& sink);
+    [[nodiscard]] Progress Pump(ITerminalIoBackend &backend, TimePoint now, const Sink &sink);
 
 private:
     class Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::ssh

@@ -8,9 +8,11 @@
 #include <string>
 #include <string_view>
 
-namespace SLink::ui {
+namespace SLink::ui
+{
 
-struct PortForwardRequest {
+struct PortForwardRequest
+{
     std::string bind_address;
     std::uint16_t local_port{};
     std::string target_address;
@@ -20,7 +22,8 @@ struct PortForwardRequest {
 // 端口转发页只维护显示模型和用户请求，不直接创建监听 socket 或修改防火墙。
 // 一条规则由 bind_address + local_port 唯一确定，因此 127.0.0.1:3306 和
 // 0.0.0.0:3306 可以同时持久化，实际运行冲突由控制器处理。
-struct PortForwardEntry {
+struct PortForwardEntry
+{
     std::string bind_address;
     std::uint16_t local_port{};
     std::wstring local_endpoint;
@@ -35,7 +38,8 @@ struct PortForwardEntry {
     bool firewall_busy{};
 };
 
-enum class FirewallHelperUiState {
+enum class FirewallHelperUiState
+{
     off,
     starting,
     running,
@@ -46,7 +50,8 @@ enum class FirewallHelperUiState {
 [[nodiscard]] std::optional<PortForwardRequest> ParsePortForwardRequest(std::wstring bind_text,
                                                                         std::wstring target_text);
 
-class PortForwardPage final {
+class PortForwardPage final
+{
 public:
     using StartRequestedCallback = std::function<void(PortForwardRequest)>;
     using DeleteRequestedCallback = std::function<void(std::string, std::uint16_t)>;
@@ -57,8 +62,8 @@ public:
     PortForwardPage();
     ~PortForwardPage();
 
-    PortForwardPage(const PortForwardPage&) = delete;
-    PortForwardPage& operator=(const PortForwardPage&) = delete;
+    PortForwardPage(const PortForwardPage &) = delete;
+    PortForwardPage &operator=(const PortForwardPage &) = delete;
 
     bool Create(HWND parent, HINSTANCE instance);
     void SetBounds(int x, int y, int width, int height);
@@ -89,7 +94,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::ui

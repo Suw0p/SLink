@@ -12,20 +12,25 @@
 #include <memory>
 #include <winsock2.h>
 
-namespace SLink::ui {
+namespace SLink::ui
+{
 class TerminalControl;
 }
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 class CommandHistoryService;
 class CachedPathCompletion;
 } // namespace SLink::terminal
 
-namespace SLink::app {
+namespace SLink::app
+{
 
 class CompletionValidationService;
 
-struct TerminalAuthentication {
-    enum class Mode {
+struct TerminalAuthentication
+{
+    enum class Mode
+    {
         password,
         private_key,
         open_ssh_agent,
@@ -45,13 +50,14 @@ struct TerminalAuthentication {
 // 每个已连接终端窗格独占一个 Reactor。SshSession 和 ShellChannel 的完整生命周期
 // 都属于 Reactor 任务；UI 只投递不可变的输入和尺寸快照，不跨线程操作 SSH 句柄。
 // 本机 CMD 也通过相同控制器管理，但不需要 SSH 保活或主机密钥校验。
-class TerminalSessionController final {
+class TerminalSessionController final
+{
 public:
-    using AuthenticationProvider = std::function<Result<TerminalAuthentication>(
-        ui::TerminalControl&, const storage::ServerProfile&)>;
-    using HostKeyApproval = std::function<bool(
-        ui::TerminalControl&, const storage::ServerProfile&, const ssh::HostKeyInfo&)>;
-    using StateCallback = std::function<void(ui::TerminalControl&, ui::ViewState)>;
+    using AuthenticationProvider =
+        std::function<Result<TerminalAuthentication>(ui::TerminalControl &, const storage::ServerProfile &)>;
+    using HostKeyApproval =
+        std::function<bool(ui::TerminalControl &, const storage::ServerProfile &, const ssh::HostKeyInfo &)>;
+    using StateCallback = std::function<void(ui::TerminalControl &, ui::ViewState)>;
 
     TerminalSessionController(HWND owner,
                               std::shared_ptr<ssh::IUiDispatcher> ui_dispatcher,
@@ -60,18 +66,17 @@ public:
                               HostKeyApproval host_key_approval);
     ~TerminalSessionController();
 
-    TerminalSessionController(const TerminalSessionController&) = delete;
-    TerminalSessionController& operator=(const TerminalSessionController&) = delete;
+    TerminalSessionController(const TerminalSessionController &) = delete;
+    TerminalSessionController &operator=(const TerminalSessionController &) = delete;
 
-    void Connect(ui::TerminalControl& terminal, const storage::ServerProfile& profile);
-    void ConnectLocalCmd(ui::TerminalControl& terminal);
-    void Disconnect(ui::TerminalControl& terminal);
+    void Connect(ui::TerminalControl &terminal, const storage::ServerProfile &profile);
+    void ConnectLocalCmd(ui::TerminalControl &terminal);
+    void Disconnect(ui::TerminalControl &terminal);
     void Shutdown();
     void SetStateCallback(StateCallback callback);
     void SetCommandHistoryService(std::shared_ptr<terminal::CommandHistoryService> history);
     // 首个已验证 POSIX 会话才请求历史能力；仅打开本地主机/设置页不创建历史库。
-    void SetCommandHistoryServiceProvider(
-        std::function<std::shared_ptr<terminal::CommandHistoryService>()> provider);
+    void SetCommandHistoryServiceProvider(std::function<std::shared_ptr<terminal::CommandHistoryService>()> provider);
     void SetCachedPathCompletion(std::shared_ptr<terminal::CachedPathCompletion> cache);
     void SetCompletionValidationService(std::shared_ptr<CompletionValidationService> service);
     void InvalidateCompletionValidation(std::string_view server_id);
@@ -81,7 +86,7 @@ public:
 private:
     friend struct TerminalHistoryTestAccess;
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::app

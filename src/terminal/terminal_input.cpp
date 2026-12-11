@@ -2,48 +2,61 @@
 // 重复 WM_CHAR 控制字符。
 #include "terminal/terminal_input.hpp"
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 
-std::wstring NormalizePasteLineEndings(const std::wstring_view text) {
-    std::wstring normalized;
-    normalized.reserve(text.size());
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        if (text[index] != L'\r') {
-            normalized.push_back(text[index]);
+std::wstring NormalizePasteLineEndings(const std::wstring_view sText)
+{
+    std::wstring sNormalized;
+    sNormalized.reserve(sText.size());
+    for (std::size_t nIndex = 0; nIndex < sText.size(); ++nIndex)
+    {
+        if (sText[nIndex] != L'\r')
+        {
+            sNormalized.push_back(sText[nIndex]);
             continue;
         }
-        normalized.push_back(L'\n');
-        if (index + 1 < text.size() && text[index + 1] == L'\n') {
-            ++index;
+        sNormalized.push_back(L'\n');
+        if (nIndex + 1 < sText.size() && sText[nIndex + 1] == L'\n')
+        {
+            ++nIndex;
         }
     }
-    return normalized;
+    return sNormalized;
 }
 
-bool IsClipboardShortcutCharacter(const wchar_t character,
-                                  const bool control,
-                                  const bool shift) noexcept {
-    return control && shift && (character == L'\x03' || character == L'\x16');
+bool IsClipboardShortcutCharacter(const wchar_t chCharacter, const bool bControl, const bool bShift) noexcept
+{
+    return bControl && bShift && (chCharacter == L'\x03' || chCharacter == L'\x16');
 }
 
-std::optional<std::size_t> InlineSuggestionColumns(std::wstring_view text) noexcept {
-    if (text.empty() || text.size() > 8192)
+std::optional<std::size_t> InlineSuggestionColumns(std::wstring_view sText) noexcept
+{
+    if (sText.empty() || sText.size() > 8192)
+    {
         return std::nullopt;
-    std::size_t columns = 0;
-    for (const auto ch : text) {
-        const auto value = static_cast<unsigned>(ch);
-        if (value >= 0x20 && value <= 0x7e) {
-            ++columns;
-        } else if ((value >= 0x2e80 && value <= 0x303e) || (value >= 0x3040 && value <= 0x30ff) ||
-                   (value >= 0x3400 && value <= 0x4dbf) || (value >= 0x4e00 && value <= 0x9fff) ||
-                   (value >= 0xac00 && value <= 0xd7a3) || (value >= 0xf900 && value <= 0xfaff) ||
-                   (value >= 0xff01 && value <= 0xff60) || (value >= 0xffe0 && value <= 0xffe6)) {
-            columns += 2;
-        } else {
+    }
+    std::size_t nColumns = 0;
+    for (const auto tCh : sText)
+    {
+        const auto tValue = static_cast<unsigned>(tCh);
+        if (tValue >= 0x20 && tValue <= 0x7e)
+        {
+            ++nColumns;
+        }
+        else if ((tValue >= 0x2e80 && tValue <= 0x303e) || (tValue >= 0x3040 && tValue <= 0x30ff) ||
+                 (tValue >= 0x3400 && tValue <= 0x4dbf) || (tValue >= 0x4e00 && tValue <= 0x9fff) ||
+                 (tValue >= 0xac00 && tValue <= 0xd7a3) || (tValue >= 0xf900 && tValue <= 0xfaff) ||
+                 (tValue >= 0xff01 && tValue <= 0xff60) || (tValue >= 0xffe0 && tValue <= 0xffe6))
+        {
+            nColumns += 2;
+        }
+        else
+        {
             return std::nullopt;
         }
     }
-    return columns;
+    return nColumns;
 }
 
 } // namespace SLink::terminal

@@ -13,9 +13,11 @@
 #include <string>
 #include <vector>
 
-namespace SLink::app {
+namespace SLink::app
+{
 
-struct CompletionValidationIdentity {
+struct CompletionValidationIdentity
+{
     storage::ServerProfile profile;
     terminal::HistoryContext context;
     std::uint64_t configuration_generation{};
@@ -23,18 +25,20 @@ struct CompletionValidationIdentity {
     [[nodiscard]] bool valid() const noexcept;
 };
 
-struct CompletionValidationTarget {
+struct CompletionValidationTarget
+{
     std::string path;
     transfer::FileKind expected_kind{transfer::FileKind::Regular};
     // 普通路径参数可指向文件或目录；程序首词保持默认 false，不能把目录当可执行程序。
     bool allow_directory{};
     // 新建目标不能按“必须存在”过滤；只读检查父目录/最近的已有目录，不创建文件。
     terminal::CompletionPathRequirement requirement{terminal::CompletionPathRequirement::Existing};
-    bool operator==(const CompletionValidationTarget&) const = default;
+    bool operator==(const CompletionValidationTarget &) const = default;
     [[nodiscard]] bool valid() const noexcept;
 };
 
-struct CompletionValidationResult {
+struct CompletionValidationResult
+{
     Status status;
     std::string verified_home;
     std::vector<bool> valid;
@@ -45,14 +49,14 @@ struct CompletionValidationResult {
 using CompletionValidationCancellation = std::shared_ptr<const std::atomic_bool>;
 
 // 专用只读能力，不向补全调用方暴露读正文、写文件或执行命令的接口。
-class ICompletionMetadataConnection {
+class ICompletionMetadataConnection
+{
 public:
     virtual ~ICompletionMetadataConnection() = default;
-    [[nodiscard]] virtual const std::string& verified_home() const noexcept = 0;
-    [[nodiscard]] virtual Result<std::vector<bool>>
-    Validate(std::span<const CompletionValidationTarget> targets,
-             std::chrono::steady_clock::time_point deadline,
-             const CompletionValidationCancellation& cancellation) = 0;
+    [[nodiscard]] virtual const std::string &verified_home() const noexcept = 0;
+    [[nodiscard]] virtual Result<std::vector<bool>> Validate(std::span<const CompletionValidationTarget> targets,
+                                                             std::chrono::steady_clock::time_point deadline,
+                                                             const CompletionValidationCancellation &cancellation) = 0;
 };
 
 // 工厂运行在后台。材料必须预先以非交互方式获取；这里绝不确认主机密钥或弹出认证框。
@@ -60,14 +64,16 @@ public:
 OpenCompletionMetadataConnection(CompletionValidationIdentity identity,
                                  FileSessionAuthentication authentication,
                                  std::filesystem::path known_hosts,
-                                 const CompletionValidationCancellation& cancellation);
+                                 const CompletionValidationCancellation &cancellation);
 
-class CompletionValidationService final {
+class CompletionValidationService final
+{
 public:
     using Factory = std::function<Result<std::unique_ptr<ICompletionMetadataConnection>>(
-        const CompletionValidationIdentity&, const CompletionValidationCancellation&)>;
+        const CompletionValidationIdentity &, const CompletionValidationCancellation &)>;
     using Completion = std::function<void(CompletionValidationResult)>;
-    struct Options {
+    struct Options
+    {
         std::size_t maximum_connections{4};
         std::chrono::milliseconds idle_timeout{60'000};
         std::chrono::milliseconds failure_cooldown{30'000};
@@ -78,12 +84,10 @@ public:
     };
 
     CompletionValidationService(std::shared_ptr<ssh::IUiDispatcher> dispatcher, Factory factory);
-    CompletionValidationService(std::shared_ptr<ssh::IUiDispatcher> dispatcher,
-                                Factory factory,
-                                Options options);
+    CompletionValidationService(std::shared_ptr<ssh::IUiDispatcher> dispatcher, Factory factory, Options options);
     ~CompletionValidationService();
-    CompletionValidationService(const CompletionValidationService&) = delete;
-    CompletionValidationService& operator=(const CompletionValidationService&) = delete;
+    CompletionValidationService(const CompletionValidationService &) = delete;
+    CompletionValidationService &operator=(const CompletionValidationService &) = delete;
 
     // 同一 pane 只保留最新请求；空 targets 也可建立连接并返回 SFTP 主目录快照。
     // 原生线程仍在收尾且占满容量时立即拒绝，不等待TLS、不保留本次身份/回调；
@@ -102,7 +106,8 @@ public:
 
 private:
     friend struct CompletionValidationServiceTestAccess;
-    struct Diagnostics {
+    struct Diagnostics
+    {
         std::size_t running_workers{}, registered_threads{}, connections{}, retiring{};
         std::size_t pending_requests{}, clients{}, latest_requests{};
         std::size_t native_finished_threads{};
@@ -110,7 +115,7 @@ private:
     };
     [[nodiscard]] Diagnostics DiagnosticsForTests() const;
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::app

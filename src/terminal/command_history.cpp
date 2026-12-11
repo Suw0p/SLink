@@ -24,15 +24,18 @@
 #include <unordered_set>
 #include <utility>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 #ifdef SLINK_HISTORY_TEST_EPILOGUE
-namespace test_hooks {
+namespace test_hooks
+{
 void HistoryWorkerEpilogue();
 void HistorySuggestionScanned();
 void HistorySuggestionCacheHit();
 } // namespace test_hooks
 #endif
-namespace {
+namespace
+{
 using storage::SecureBuffer;
 using storage::SensitiveOperationScope;
 using storage::StorageErrc;
@@ -40,1378 +43,1843 @@ using storage::StorageResult;
 using storage::StorageStatus;
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t kKeyBytes = crypto_aead_xchacha20poly1305_ietf_KEYBYTES;
-constexpr std::size_t kNonceBytes = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
-constexpr std::size_t kMaximumPayload = 48 * 1024;
+constexpr std::size_t nKNonceBytes = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+constexpr std::size_t nKMaximumPayload = 48 * 1024;
 
-StorageStatus Error(StorageErrc code, const wchar_t* text) {
-    return StorageStatus::Error(code, text);
+StorageStatus Error(StorageErrc tCode, const wchar_t *pText)
+{
+    return StorageStatus::Error(tCode, pText);
 }
-template <class T> StorageResult<T> CancelledQuery() {
-    return StorageResult<T>::Failure(
-        Error(StorageErrc::locked, L"终端历史状态已变化，请重新查询。"));
+template <class T> StorageResult<T> CancelledQuery()
+{
+    return StorageResult<T>::Failure(Error(StorageErrc::locked, L"终端历史状态已变化，请重新查询。"));
 }
-bool IsCancelled(const CommandHistoryService::SuggestionCancellation& cancellation) noexcept {
-    return cancellation && cancellation->load(std::memory_order_relaxed);
+bool IsCancelled(const CommandHistoryService::SuggestionCancellation &tCancellation) noexcept
+{
+    return tCancellation && tCancellation->load(std::memory_order_relaxed);
 }
-void Wipe(std::string& value) noexcept {
-    if (!value.empty())
-        sodium_memzero(value.data(), value.size());
-    value.clear();
+void Wipe(std::string &sValue) noexcept
+{
+    if (!sValue.empty())
+    {
+        sodium_memzero(sValue.data(), sValue.size());
+    }
+    sValue.clear();
 }
-void Wipe(CommandHistoryItem& item) noexcept {
-    Wipe(item.command);
-    Wipe(item.cwd);
+void Wipe(CommandHistoryItem &tItem) noexcept
+{
+    Wipe(tItem.command);
+    Wipe(tItem.cwd);
 }
-struct ItemWiper {
-    CommandHistoryItem& item;
-    ~ItemWiper() {
-        Wipe(item);
+struct TItemWiper
+{
+    CommandHistoryItem &m_tItem;
+    ~TItemWiper()
+    {
+        Wipe(m_tItem);
     }
 };
-struct TextWiper {
-    std::string& text;
-    ~TextWiper() {
+struct TextWiper
+{
+    std::string &text;
+    ~TextWiper()
+    {
         Wipe(text);
     }
 };
-struct QueryText {
+struct TQueryText
+{
     // Enqueue may reject or replace a query without invoking its lambda. Keep
     // both dump suppression and erasure attached to the queued data itself.
-    storage::SensitiveDataLease sensitive;
-    std::string cwd;
+    storage::SensitiveDataLease m_tSensitive;
+    std::string m_sCwd;
     std::string text;
-    void Clear() noexcept {
-        Wipe(cwd);
+    void Clear() noexcept
+    {
+        Wipe(m_sCwd);
         Wipe(text);
     }
-    ~QueryText() {
+    ~TQueryText()
+    {
         Clear();
     }
 };
-struct ItemsWiper {
-    std::vector<CommandHistoryItem>& items;
-    bool active{true};
-    ~ItemsWiper() {
-        if (active)
-            for (auto& item : items)
-                Wipe(item);
+struct TItemsWiper
+{
+    std::vector<CommandHistoryItem> &m_arItems;
+    bool m_bActive{true};
+    ~TItemsWiper()
+    {
+        if (m_bActive)
+        {
+            for (auto &tItem : m_arItems)
+            {
+                Wipe(tItem);
+            }
+        }
     }
 };
-bool ValidUtf8(std::string_view text) noexcept {
-    return text.empty() || (text.size() <= static_cast<std::size_t>(INT_MAX) &&
-                            MultiByteToWideChar(CP_UTF8,
-                                                MB_ERR_INVALID_CHARS,
-                                                text.data(),
-                                                static_cast<int>(text.size()),
-                                                nullptr,
-                                                0) > 0);
+bool ValidUtf8(std::string_view sText) noexcept
+{
+    return sText.empty() ||
+           (sText.size() <= static_cast<std::size_t>(INT_MAX) &&
+            MultiByteToWideChar(
+                CP_UTF8, MB_ERR_INVALID_CHARS, sText.data(), static_cast<int>(sText.size()), nullptr, 0) > 0);
 }
 // 历史界面以“一条记录一行”展示原文。拒绝换行、控制符和双向书写控制标记，
 // 不因文字本身为 RTL、组合字符或 emoji 而误判。先验证 UTF-8 再顺序读取码点。
-bool ValidHistoryText(std::string_view text, bool reject_leading_space = false) noexcept {
-    if (!ValidUtf8(text))
+bool ValidHistoryText(std::string_view sText, bool bRejectLeadingSpace = false) noexcept
+{
+    if (!ValidUtf8(sText))
+    {
         return false;
-    for (std::size_t i = 0; i < text.size();) {
-        const bool first = i == 0;
-        auto cp = static_cast<unsigned char>(text[i++]);
-        unsigned scalar = cp;
-        if (cp >= 0x80) {
-            const unsigned tails = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
-            scalar = cp & (0x7fU >> (tails + 1));
-            for (unsigned j = 0; j < tails; ++j)
-                scalar = (scalar << 6) | (static_cast<unsigned char>(text[i++]) & 0x3f);
+    }
+    for (std::size_t nI = 0; nI < sText.size();)
+    {
+        const bool bFirst = nI == 0;
+        auto tCp = static_cast<unsigned char>(sText[nI++]);
+        unsigned nScalar = tCp;
+        if (tCp >= 0x80)
+        {
+            const unsigned nTails = tCp < 0xe0 ? 1 : tCp < 0xf0 ? 2 : 3;
+            nScalar = tCp & (0x7fU >> (nTails + 1));
+            for (unsigned nJ = 0; nJ < nTails; ++nJ)
+            {
+                nScalar = (nScalar << 6) | (static_cast<unsigned char>(sText[nI++]) & 0x3f);
+            }
         }
-        if (scalar < 0x20 || (scalar >= 0x7f && scalar <= 0x9f) || scalar == 0x2028 ||
-            scalar == 0x2029 || scalar == 0x061c || scalar == 0x200e || scalar == 0x200f ||
-            (scalar >= 0x202a && scalar <= 0x202e) || (scalar >= 0x2066 && scalar <= 0x2069))
+        if (nScalar < 0x20 || (nScalar >= 0x7f && nScalar <= 0x9f) || nScalar == 0x2028 || nScalar == 0x2029 ||
+            nScalar == 0x061c || nScalar == 0x200e || nScalar == 0x200f || (nScalar >= 0x202a && nScalar <= 0x202e) ||
+            (nScalar >= 0x2066 && nScalar <= 0x2069))
+        {
             return false;
-        if (first && reject_leading_space &&
-            (scalar == 0x20 || scalar == 0xa0 || scalar == 0x1680 ||
-             (scalar >= 0x2000 && scalar <= 0x200a) || scalar == 0x202f || scalar == 0x205f ||
-             scalar == 0x3000))
+        }
+        if (bFirst && bRejectLeadingSpace &&
+            (nScalar == 0x20 || nScalar == 0xa0 || nScalar == 0x1680 || (nScalar >= 0x2000 && nScalar <= 0x200a) ||
+             nScalar == 0x202f || nScalar == 0x205f || nScalar == 0x3000))
+        {
             return false;
+        }
     }
     return true;
 }
 
-bool ValidContext(const HistoryContext& context) noexcept {
-    return !context.server_id.empty() && context.server_id.size() <= 256 &&
-           !context.target_identity.empty() && context.target_identity.size() <= 2048 &&
-           context.username.size() <= 256 && !context.shell.empty() && context.shell.size() <= 64 &&
-           ValidHistoryText(context.server_id) && ValidHistoryText(context.target_identity) &&
-           ValidHistoryText(context.username) && ValidHistoryText(context.shell);
+bool ValidContext(const HistoryContext &tContext) noexcept
+{
+    return !tContext.server_id.empty() && tContext.server_id.size() <= 256 && !tContext.target_identity.empty() &&
+           tContext.target_identity.size() <= 2048 && tContext.username.size() <= 256 && !tContext.shell.empty() &&
+           tContext.shell.size() <= 64 && ValidHistoryText(tContext.server_id) &&
+           ValidHistoryText(tContext.target_identity) && ValidHistoryText(tContext.username) &&
+           ValidHistoryText(tContext.shell);
 }
 
 // 只把单条、可按字面理解的基础命令当作低价值历史。这里不执行 Shell 展开，
 // 也不从复合命令里摘出 ls/cd：例如 `cd /work && ./run` 仍是完整业务历史。
 // 分类不分配命令参数字符串，只暂存最多 16 字节的当前词并在析构时擦除。
-bool IsRoutineShellCommand(std::string_view command) noexcept {
-    struct Word {
+bool IsRoutineShellCommand(std::string_view sCommand) noexcept
+{
+    struct TWord
+    {
         std::array<char, 16> bytes{};
         std::size_t size{};
-        bool overflow{};
-        ~Word() {
+        bool m_bOverflow{};
+        ~TWord()
+        {
             sodium_memzero(bytes.data(), bytes.size());
         }
-        [[nodiscard]] bool equals(std::string_view text) const noexcept {
-            return !overflow && size == text.size() && std::string_view(bytes.data(), size) == text;
+        [[nodiscard]] bool Equals(std::string_view sText) const noexcept
+        {
+            return !m_bOverflow && size == sText.size() && std::string_view(bytes.data(), size) == sText;
         }
-        void append(char value) noexcept {
+        void append(char chValue) noexcept
+        {
             if (size < bytes.size())
-                bytes[size++] = value;
+            {
+                bytes[size++] = chValue;
+            }
             else
-                overflow = true;
-        }
-    };
-    std::size_t offset{};
-    bool valid = true;
-    const auto next = [&]() -> std::optional<Word> {
-        while (offset < command.size() && command[offset] == ' ')
-            ++offset;
-        if (offset == command.size())
-            return {};
-        Word word;
-        char quote{};
-        while (offset < command.size()) {
-            const char value = command[offset++];
-            if (!quote && value == ' ')
-                break;
-            if (quote == '\'') {
-                if (value == '\'')
-                    quote = 0;
-                else
-                    word.append(value);
-            } else if (value == '\\') {
-                if (offset == command.size()) {
-                    valid = false;
-                    return {};
-                }
-                const auto escaped = command[offset++];
-                if (quote == '"' && escaped != '\\' && escaped != '"' && escaped != '$' &&
-                    escaped != '`')
-                    word.append('\\');
-                word.append(escaped);
-            } else if (value == '"') {
-                quote = quote == '"' ? 0 : '"';
-            } else if (!quote && value == '\'') {
-                quote = '\'';
-            } else if (value == '$' || value == '`' || value == '!' ||
-                       (!quote &&
-                        std::string_view(";&|<>(){}*?[]#").find(value) != std::string_view::npos)) {
-                valid = false;
-                return {};
-            } else {
-                word.append(value);
+            {
+                m_bOverflow = true;
             }
         }
-        if (quote)
-            valid = false;
-        return word;
     };
-    const auto first = next();
-    if (!valid || !first)
+    std::size_t nOffset{};
+    bool bValid = true;
+    const auto tNext = [&]() -> std::optional<TWord>
+    {
+        while (nOffset < sCommand.size() && sCommand[nOffset] == ' ')
+        {
+            ++nOffset;
+        }
+        if (nOffset == sCommand.size())
+        {
+            return {};
+        }
+        TWord tWord;
+        char chQuote{};
+        while (nOffset < sCommand.size())
+        {
+            const char chValue = sCommand[nOffset++];
+            if (!chQuote && chValue == ' ')
+            {
+                break;
+            }
+            if (chQuote == '\'')
+            {
+                if (chValue == '\'')
+                {
+                    chQuote = 0;
+                }
+                else
+                {
+                    tWord.append(chValue);
+                }
+            }
+            else if (chValue == '\\')
+            {
+                if (nOffset == sCommand.size())
+                {
+                    bValid = false;
+                    return {};
+                }
+                const auto tEscaped = sCommand[nOffset++];
+                if (chQuote == '"' && tEscaped != '\\' && tEscaped != '"' && tEscaped != '$' && tEscaped != '`')
+                {
+                    tWord.append('\\');
+                }
+                tWord.append(tEscaped);
+            }
+            else if (chValue == '"')
+            {
+                chQuote = chQuote == '"' ? 0 : '"';
+            }
+            else if (!chQuote && chValue == '\'')
+            {
+                chQuote = '\'';
+            }
+            else if (chValue == '$' || chValue == '`' || chValue == '!' ||
+                     (!chQuote && std::string_view(";&|<>(){}*?[]#").find(chValue) != std::string_view::npos))
+            {
+                bValid = false;
+                return {};
+            }
+            else
+            {
+                tWord.append(chValue);
+            }
+        }
+        if (chQuote)
+        {
+            bValid = false;
+        }
+        return tWord;
+    };
+    const auto first = tNext();
+    if (!bValid || !first)
+    {
         return false;
-    const bool directory = first->equals("cd");
-    if (!directory && !first->equals("ls") && !first->equals("pwd") && !first->equals("clear"))
+    }
+    const bool bDirectory = first->Equals("cd");
+    if (!bDirectory && !first->Equals("ls") && !first->Equals("pwd") && !first->Equals("clear"))
+    {
         return false;
+    }
     bool options_ended{}, have_directory{};
-    while (const auto word = next()) {
-        if (!valid)
+    while (const auto tWord = tNext())
+    {
+        if (!bValid)
+        {
             return false;
-        if (!directory)
+        }
+        if (!bDirectory)
+        {
             continue;
+        }
         if (have_directory)
+        {
             return false;
-        if (!options_ended && word->equals("--")) {
+        }
+        if (!options_ended && tWord->Equals("--"))
+        {
             options_ended = true;
-        } else if (!options_ended && (word->equals("-L") || word->equals("-P"))) {
-        } else {
+        }
+        else if (!options_ended && (tWord->Equals("-L") || tWord->Equals("-P")))
+        {
+        }
+        else
+        {
             // 只支持普通 cd 导航；未知选项不猜，不误伤可能有特定含义的命令。
-            if (!options_ended && word->size > 1 && word->bytes[0] == '-')
+            if (!options_ended && tWord->size > 1 && tWord->bytes[0] == '-')
+            {
                 return false;
+            }
             have_directory = true;
         }
     }
-    return valid;
+    return bValid;
 }
 
-std::vector<HistoryContext> ScopeContexts(HistorySuggestionScope scope) {
-    std::vector<HistoryContext> contexts;
-    contexts.push_back(std::move(scope.primary));
-    if (contexts.front().shell == "client-posix") {
-        auto legacy = contexts.front();
-        legacy.shell = "bash";
-        contexts.push_back(std::move(legacy));
+std::vector<HistoryContext> ScopeContexts(HistorySuggestionScope tScope)
+{
+    std::vector<HistoryContext> arContexts;
+    arContexts.push_back(std::move(tScope.primary));
+    if (arContexts.front().shell == "client-posix")
+    {
+        auto tLegacy = arContexts.front();
+        tLegacy.shell = "bash";
+        arContexts.push_back(std::move(tLegacy));
     }
-    return contexts;
+    return arContexts;
 }
-std::int64_t Now() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::system_clock::now().time_since_epoch())
+std::int64_t Now()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
-std::string Hex(std::span<const unsigned char> bytes) {
-    std::string result(bytes.size() * 2, '0');
-    constexpr char digits[] = "0123456789abcdef";
-    for (std::size_t i = 0; i < bytes.size(); ++i) {
-        result[i * 2] = digits[bytes[i] >> 4];
-        result[i * 2 + 1] = digits[bytes[i] & 15];
+std::string Hex(std::span<const unsigned char> arBytes)
+{
+    std::string sResult(arBytes.size() * 2, '0');
+    constexpr char chDigits[] = "0123456789abcdef";
+    for (std::size_t nI = 0; nI < arBytes.size(); ++nI)
+    {
+        sResult[nI * 2] = chDigits[arBytes[nI] >> 4];
+        sResult[nI * 2 + 1] = chDigits[arBytes[nI] & 15];
     }
-    return result;
+    return sResult;
 }
 // 长度前缀避免 [ab,c] 与 [a,bc] 发生拼接歧义；带密钥散列不泄露常见命令字典。
-std::string Digest(std::span<const std::byte> key,
-                   std::string_view domain,
-                   std::initializer_list<std::string_view> fields) {
-    crypto_generichash_state state;
-    crypto_generichash_init(
-        &state, reinterpret_cast<const unsigned char*>(key.data()), key.size(), 32);
-    crypto_generichash_update(
-        &state, reinterpret_cast<const unsigned char*>(domain.data()), domain.size());
-    for (auto field : fields) {
-        std::array<unsigned char, 8> length{};
-        for (unsigned i = 0; i < 8; ++i)
-            length[i] = static_cast<unsigned char>(field.size() >> (i * 8));
-        crypto_generichash_update(&state, length.data(), length.size());
-        crypto_generichash_update(
-            &state, reinterpret_cast<const unsigned char*>(field.data()), field.size());
+std::string
+Digest(std::span<const std::byte> arKey, std::string_view sDomain, std::initializer_list<std::string_view> sFields)
+{
+    crypto_generichash_state tState;
+    crypto_generichash_init(&tState, reinterpret_cast<const unsigned char *>(arKey.data()), arKey.size(), 32);
+    crypto_generichash_update(&tState, reinterpret_cast<const unsigned char *>(sDomain.data()), sDomain.size());
+    for (auto tField : sFields)
+    {
+        std::array<unsigned char, 8> arLength{};
+        for (unsigned nI = 0; nI < 8; ++nI)
+        {
+            arLength[nI] = static_cast<unsigned char>(tField.size() >> (nI * 8));
+        }
+        crypto_generichash_update(&tState, arLength.data(), arLength.size());
+        crypto_generichash_update(&tState, reinterpret_cast<const unsigned char *>(tField.data()), tField.size());
     }
-    std::array<unsigned char, 32> digest{};
-    crypto_generichash_final(&state, digest.data(), digest.size());
-    sodium_memzero(&state, sizeof(state));
-    return Hex(digest);
+    std::array<unsigned char, 32> arDigest{};
+    crypto_generichash_final(&tState, arDigest.data(), arDigest.size());
+    sodium_memzero(&tState, sizeof(tState));
+    return Hex(arDigest);
 }
-std::string Namespace(std::span<const std::byte> key, const HistoryContext& context) {
-    return Digest(key,
-                  "namespace-v1",
-                  {context.server_id, context.target_identity, context.username, context.shell});
+std::string Namespace(std::span<const std::byte> arKey, const HistoryContext &tContext)
+{
+    return Digest(
+        arKey, "namespace-v1", {tContext.server_id, tContext.target_identity, tContext.username, tContext.shell});
 }
-std::string Dedup(std::span<const std::byte> key, const CommandHistoryItem& item) {
-    return Digest(key,
+std::string Dedup(std::span<const std::byte> arKey, const CommandHistoryItem &tItem)
+{
+    return Digest(arKey,
                   "command-v1",
-                  {item.context.server_id,
-                   item.context.target_identity,
-                   item.context.username,
-                   item.context.shell,
-                   item.cwd,
-                   item.command});
+                  {tItem.context.server_id,
+                   tItem.context.target_identity,
+                   tItem.context.username,
+                   tItem.context.shell,
+                   tItem.cwd,
+                   tItem.command});
 }
-SecureBuffer Serialize(const CommandHistoryItem& item) {
-    const std::array<std::string_view, 6> fields{item.context.server_id,
-                                                 item.context.target_identity,
-                                                 item.context.username,
-                                                 item.context.shell,
-                                                 item.cwd,
-                                                 item.command};
-    std::size_t size = 1;
-    for (auto field : fields)
-        size += 4 + field.size();
-    if (size > kMaximumPayload)
+SecureBuffer Serialize(const CommandHistoryItem &tItem)
+{
+    const std::array<std::string_view, 6> arFields{tItem.context.server_id,
+                                                   tItem.context.target_identity,
+                                                   tItem.context.username,
+                                                   tItem.context.shell,
+                                                   tItem.cwd,
+                                                   tItem.command};
+    std::size_t nSize = 1;
+    for (auto tField : arFields)
+    {
+        nSize += 4 + tField.size();
+    }
+    if (nSize > nKMaximumPayload)
+    {
         throw std::length_error("history payload");
-    SecureBuffer result(size);
-    auto* cursor = result.bytes().data();
-    *cursor++ = std::byte{1};
-    for (auto field : fields) {
-        const auto length = static_cast<std::uint32_t>(field.size());
-        for (unsigned i = 0; i < 4; ++i)
-            *cursor++ = static_cast<std::byte>((length >> (8 * i)) & 255);
-        std::memcpy(cursor, field.data(), field.size());
-        cursor += field.size();
     }
-    return result;
+    SecureBuffer tResult(nSize);
+    auto *pCursor = tResult.bytes().data();
+    *pCursor++ = std::byte{1};
+    for (auto tField : arFields)
+    {
+        const auto tLength = static_cast<std::uint32_t>(tField.size());
+        for (unsigned nI = 0; nI < 4; ++nI)
+        {
+            *pCursor++ = static_cast<std::byte>((tLength >> (8 * nI)) & 255);
+        }
+        std::memcpy(pCursor, tField.data(), tField.size());
+        pCursor += tField.size();
+    }
+    return tResult;
 }
-bool Deserialize(std::span<const std::byte> bytes, CommandHistoryItem& item) {
-    if (bytes.empty() || bytes.front() != std::byte{1})
+bool Deserialize(std::span<const std::byte> arBytes, CommandHistoryItem &tItem)
+{
+    if (arBytes.empty() || arBytes.front() != std::byte{1})
+    {
         return false;
-    bytes = bytes.subspan(1);
-    const std::array<std::string*, 6> fields{&item.context.server_id,
-                                             &item.context.target_identity,
-                                             &item.context.username,
-                                             &item.context.shell,
-                                             &item.cwd,
-                                             &item.command};
-    for (auto* field : fields) {
-        if (bytes.size() < 4)
-            return false;
-        std::size_t length = 0;
-        for (unsigned i = 0; i < 4; ++i)
-            length |= static_cast<std::size_t>(std::to_integer<unsigned char>(bytes[i])) << (i * 8);
-        bytes = bytes.subspan(4);
-        if (length > bytes.size())
-            return false;
-        field->assign(reinterpret_cast<const char*>(bytes.data()), length);
-        bytes = bytes.subspan(length);
     }
-    return bytes.empty() && ValidContext(item.context) && item.cwd.size() <= 32768 &&
-           ValidHistoryText(item.cwd) &&
-           item.command.size() <= CommandHistoryService::kMaximumCommandBytes &&
-           ValidHistoryText(item.command);
+    arBytes = arBytes.subspan(1);
+    const std::array<std::string *, 6> arFields{&tItem.context.server_id,
+                                                &tItem.context.target_identity,
+                                                &tItem.context.username,
+                                                &tItem.context.shell,
+                                                &tItem.cwd,
+                                                &tItem.command};
+    for (auto *pField : arFields)
+    {
+        if (arBytes.size() < 4)
+        {
+            return false;
+        }
+        std::size_t length = 0;
+        for (unsigned nI = 0; nI < 4; ++nI)
+        {
+            length |= static_cast<std::size_t>(std::to_integer<unsigned char>(arBytes[nI])) << (nI * 8);
+        }
+        arBytes = arBytes.subspan(4);
+        if (length > arBytes.size())
+        {
+            return false;
+        }
+        pField->assign(reinterpret_cast<const char *>(arBytes.data()), length);
+        arBytes = arBytes.subspan(length);
+    }
+    return arBytes.empty() && ValidContext(tItem.context) && tItem.cwd.size() <= 32768 && ValidHistoryText(tItem.cwd) &&
+           tItem.command.size() <= CommandHistoryService::kMaximumCommandBytes && ValidHistoryText(tItem.command);
 }
-struct Cipher {
-    std::array<unsigned char, kNonceBytes> nonce{};
+struct TCipher
+{
+    std::array<unsigned char, nKNonceBytes> m_arNonce{};
     std::vector<unsigned char> bytes;
 };
-Cipher
-Encrypt(std::span<const std::byte> key, std::span<const std::byte> plain, std::string_view aad) {
-    Cipher result;
-    randombytes_buf(result.nonce.data(), result.nonce.size());
-    result.bytes.resize(plain.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+TCipher Encrypt(std::span<const std::byte> arKey, std::span<const std::byte> arPlain, std::string_view sAad)
+{
+    TCipher tResult;
+    randombytes_buf(tResult.m_arNonce.data(), tResult.m_arNonce.size());
+    tResult.bytes.resize(arPlain.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
     unsigned long long length = 0;
-    if (crypto_aead_xchacha20poly1305_ietf_encrypt(
-            result.bytes.data(),
-            &length,
-            reinterpret_cast<const unsigned char*>(plain.data()),
-            plain.size(),
-            reinterpret_cast<const unsigned char*>(aad.data()),
-            aad.size(),
-            nullptr,
-            result.nonce.data(),
-            reinterpret_cast<const unsigned char*>(key.data())) != 0)
+    if (crypto_aead_xchacha20poly1305_ietf_encrypt(tResult.bytes.data(),
+                                                   &length,
+                                                   reinterpret_cast<const unsigned char *>(arPlain.data()),
+                                                   arPlain.size(),
+                                                   reinterpret_cast<const unsigned char *>(sAad.data()),
+                                                   sAad.size(),
+                                                   nullptr,
+                                                   tResult.m_arNonce.data(),
+                                                   reinterpret_cast<const unsigned char *>(arKey.data())) != 0)
+    {
         throw std::runtime_error("history encrypt");
-    result.bytes.resize(static_cast<std::size_t>(length));
-    return result;
+    }
+    tResult.bytes.resize(static_cast<std::size_t>(length));
+    return tResult;
 }
-std::optional<SecureBuffer>
-Decrypt(std::span<const std::byte> key, const Cipher& cipher, std::string_view aad) {
-    if (cipher.bytes.size() < crypto_aead_xchacha20poly1305_ietf_ABYTES ||
-        cipher.bytes.size() > kMaximumPayload + crypto_aead_xchacha20poly1305_ietf_ABYTES)
+std::optional<SecureBuffer> Decrypt(std::span<const std::byte> arKey, const TCipher &tCipher, std::string_view sAad)
+{
+    if (tCipher.bytes.size() < crypto_aead_xchacha20poly1305_ietf_ABYTES ||
+        tCipher.bytes.size() > nKMaximumPayload + crypto_aead_xchacha20poly1305_ietf_ABYTES)
+    {
         return {};
-    SecureBuffer result(cipher.bytes.size());
+    }
+    SecureBuffer tResult(tCipher.bytes.size());
     unsigned long long length = 0;
-    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
-            reinterpret_cast<unsigned char*>(result.bytes().data()),
-            &length,
-            nullptr,
-            cipher.bytes.data(),
-            cipher.bytes.size(),
-            reinterpret_cast<const unsigned char*>(aad.data()),
-            aad.size(),
-            cipher.nonce.data(),
-            reinterpret_cast<const unsigned char*>(key.data())) != 0)
+    if (crypto_aead_xchacha20poly1305_ietf_decrypt(reinterpret_cast<unsigned char *>(tResult.bytes().data()),
+                                                   &length,
+                                                   nullptr,
+                                                   tCipher.bytes.data(),
+                                                   tCipher.bytes.size(),
+                                                   reinterpret_cast<const unsigned char *>(sAad.data()),
+                                                   sAad.size(),
+                                                   tCipher.m_arNonce.data(),
+                                                   reinterpret_cast<const unsigned char *>(arKey.data())) != 0)
+    {
         return {};
+    }
     // SecureBuffer 分配大小不变，调用者只读取已验证的实际明文部分。
-    const auto plain_size = cipher.bytes.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES;
-    if (length != plain_size)
+    const auto tPlainSize = tCipher.bytes.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (length != tPlainSize)
+    {
         return {};
-    return result;
+    }
+    return tResult;
 }
 // 一次扫描复用一块有界锁页空间；每条记录离开Decode前都会清零，不跨查询缓存明文。
-std::optional<std::span<const std::byte>> DecryptScratch(std::span<const std::byte> key,
-                                                         const Cipher& cipher,
-                                                         std::string_view aad,
-                                                         SecureBuffer& scratch) {
-    if (cipher.bytes.size() < crypto_aead_xchacha20poly1305_ietf_ABYTES ||
-        cipher.bytes.size() > kMaximumPayload + crypto_aead_xchacha20poly1305_ietf_ABYTES)
+std::optional<std::span<const std::byte>>
+DecryptScratch(std::span<const std::byte> arKey, const TCipher &tCipher, std::string_view sAad, SecureBuffer &tScratch)
+{
+    if (tCipher.bytes.size() < crypto_aead_xchacha20poly1305_ietf_ABYTES ||
+        tCipher.bytes.size() > nKMaximumPayload + crypto_aead_xchacha20poly1305_ietf_ABYTES)
+    {
         return {};
-    if (scratch.size() < cipher.bytes.size()) {
-        std::size_t capacity = 4096;
-        while (capacity < cipher.bytes.size())
-            capacity *= 2;
-        capacity = std::min(capacity, kMaximumPayload + crypto_aead_xchacha20poly1305_ietf_ABYTES);
-        scratch = SecureBuffer(capacity);
+    }
+    if (tScratch.size() < tCipher.bytes.size())
+    {
+        std::size_t nCapacity = 4096;
+        while (nCapacity < tCipher.bytes.size())
+        {
+            nCapacity *= 2;
+        }
+        nCapacity = std::min(nCapacity, nKMaximumPayload + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+        tScratch = SecureBuffer(nCapacity);
     }
     unsigned long long length{};
-    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
-            reinterpret_cast<unsigned char*>(scratch.bytes().data()),
-            &length,
-            nullptr,
-            cipher.bytes.data(),
-            cipher.bytes.size(),
-            reinterpret_cast<const unsigned char*>(aad.data()),
-            aad.size(),
-            cipher.nonce.data(),
-            reinterpret_cast<const unsigned char*>(key.data())) != 0)
+    if (crypto_aead_xchacha20poly1305_ietf_decrypt(reinterpret_cast<unsigned char *>(tScratch.bytes().data()),
+                                                   &length,
+                                                   nullptr,
+                                                   tCipher.bytes.data(),
+                                                   tCipher.bytes.size(),
+                                                   reinterpret_cast<const unsigned char *>(sAad.data()),
+                                                   sAad.size(),
+                                                   tCipher.m_arNonce.data(),
+                                                   reinterpret_cast<const unsigned char *>(arKey.data())) != 0)
+    {
         return {};
-    const auto size = cipher.bytes.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES;
-    if (length != size)
+    }
+    const auto tSize = tCipher.bytes.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (length != tSize)
+    {
         return {};
-    return scratch.bytes().first(size);
+    }
+    return tScratch.bytes().first(tSize);
 }
-struct Row {
-    std::string id, ns, server;
-    std::int64_t last_used{};
-    std::uint64_t count{1};
-    Cipher cipher;
-    bool persistent{true};
-    std::string aad() const {
-        return id + ns + server + ":" + std::to_string(last_used) + ":" + std::to_string(count);
+struct Row
+{
+    std::string m_sId, m_tNs, m_tServer;
+    std::int64_t m_nLastUsed{};
+    std::uint64_t m_nCount{1};
+    TCipher m_tCipher;
+    bool m_bPersistent{true};
+    std::string Aad() const
+    {
+        return m_sId + m_tNs + m_tServer + ":" + std::to_string(m_nLastUsed) + ":" + std::to_string(m_nCount);
     }
 };
-struct Statement {
-    sqlite3_stmt* value{};
-    Statement(sqlite3* db, const char* sql) {
-        if (sqlite3_prepare_v2(db, sql, -1, &value, nullptr) != SQLITE_OK)
+struct TStatement
+{
+    sqlite3_stmt *m_pValue{};
+    TStatement(sqlite3 *pDb, const char *pSql)
+    {
+        if (sqlite3_prepare_v2(pDb, pSql, -1, &m_pValue, nullptr) != SQLITE_OK)
+        {
             throw std::runtime_error("history SQL prepare");
+        }
     }
-    ~Statement() {
-        sqlite3_finalize(value);
+    ~TStatement()
+    {
+        sqlite3_finalize(m_pValue);
     }
-    Statement(const Statement&) = delete;
-    void Text(int index, std::string_view value_text) {
-        if (sqlite3_bind_text(value,
-                              index,
-                              value_text.data(),
-                              static_cast<int>(value_text.size()),
-                              SQLITE_TRANSIENT) != SQLITE_OK)
-            throw std::runtime_error("history bind");
-    }
-    void Blob(int index, const void* data, std::size_t size) {
-        if (sqlite3_bind_blob(value, index, data, static_cast<int>(size), SQLITE_TRANSIENT) !=
+    TStatement(const TStatement &) = delete;
+    void Text(int nIndex, std::string_view sValueText)
+    {
+        if (sqlite3_bind_text(
+                m_pValue, nIndex, sValueText.data(), static_cast<int>(sValueText.size()), SQLITE_TRANSIENT) !=
             SQLITE_OK)
+        {
             throw std::runtime_error("history bind");
+        }
     }
-    void Integer(int index, std::int64_t number) {
-        sqlite3_bind_int64(value, index, number);
+    void Blob(int nIndex, const void *pData, std::size_t nSize)
+    {
+        if (sqlite3_bind_blob(m_pValue, nIndex, pData, static_cast<int>(nSize), SQLITE_TRANSIENT) != SQLITE_OK)
+        {
+            throw std::runtime_error("history bind");
+        }
     }
-    bool Next() {
-        const auto rc = sqlite3_step(value);
-        if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+    void Integer(int nIndex, std::int64_t nNumber)
+    {
+        sqlite3_bind_int64(m_pValue, nIndex, nNumber);
+    }
+    bool Next()
+    {
+        const auto tRc = sqlite3_step(m_pValue);
+        if (tRc != SQLITE_ROW && tRc != SQLITE_DONE)
+        {
             throw std::runtime_error("history SQL step");
-        return rc == SQLITE_ROW;
+        }
+        return tRc == SQLITE_ROW;
     }
-    std::string Text(int index) const {
-        const auto* data = sqlite3_column_text(value, index);
-        const auto size = sqlite3_column_bytes(value, index);
-        return data && size > 0 ? std::string(reinterpret_cast<const char*>(data), size)
-                                : std::string{};
+    std::string Text(int nIndex) const
+    {
+        const auto *pData = sqlite3_column_text(m_pValue, nIndex);
+        const auto tSize = sqlite3_column_bytes(m_pValue, nIndex);
+        return pData && tSize > 0 ? std::string(reinterpret_cast<const char *>(pData), tSize) : std::string{};
     }
 };
-void Sql(sqlite3* db, const char* text) {
-    if (sqlite3_exec(db, text, nullptr, nullptr, nullptr) != SQLITE_OK)
+void Sql(sqlite3 *pDb, const char *pText)
+{
+    if (sqlite3_exec(pDb, pText, nullptr, nullptr, nullptr) != SQLITE_OK)
+    {
         throw std::runtime_error("history SQL execution");
-}
-Row ReadRow(const Statement& statement) {
-    Row row;
-    // 三个索引值均为 256-bit 十六进制散列；损坏库不能先分配任意长度字符串。
-    for (int column = 0; column < 3; ++column)
-        if (sqlite3_column_bytes(statement.value, column) != 64)
-            return row;
-    row.id = statement.Text(0);
-    row.ns = statement.Text(1);
-    row.server = statement.Text(2);
-    row.last_used = sqlite3_column_int64(statement.value, 3);
-    row.count = static_cast<std::uint64_t>(
-        std::max<sqlite3_int64>(1, sqlite3_column_int64(statement.value, 4)));
-    const auto nonce_size = sqlite3_column_bytes(statement.value, 5);
-    const auto cipher_size = sqlite3_column_bytes(statement.value, 6);
-    if (nonce_size == kNonceBytes && cipher_size >= 16 && cipher_size <= kMaximumPayload + 16) {
-        std::memcpy(row.cipher.nonce.data(), sqlite3_column_blob(statement.value, 5), kNonceBytes);
-        const auto* begin =
-            static_cast<const unsigned char*>(sqlite3_column_blob(statement.value, 6));
-        row.cipher.bytes.assign(begin, begin + cipher_size);
     }
-    return row;
 }
-constexpr const char* kSelect =
-    "SELECT id,ns,server,last_used,use_count,nonce,payload FROM history";
-void WipeUndelivered(StorageStatus&) noexcept {}
-void WipeUndelivered(StorageResult<std::vector<CommandHistoryItem>>& result) noexcept {
-    if (result)
-        for (auto& item : result.value())
-            Wipe(item);
-}
-void WipeUndelivered(StorageResult<CommandHistoryPage>& result) noexcept {
-    if (result)
-        for (auto& item : result.value().items)
-            Wipe(item);
-}
-template <class Callback, class Value> void Deliver(Callback& callback, Value value) noexcept {
-    if (callback)
-        try {
-            callback(std::move(value));
-        } catch (...) { /* UI 回调不能终止历史线程。 */
+Row ReadRow(const TStatement &tStatement)
+{
+    Row tRow;
+    // 三个索引值均为 256-bit 十六进制散列；损坏库不能先分配任意长度字符串。
+    for (int nColumn = 0; nColumn < 3; ++nColumn)
+    {
+        if (sqlite3_column_bytes(tStatement.m_pValue, nColumn) != 64)
+        {
+            return tRow;
         }
+    }
+    tRow.m_sId = tStatement.Text(0);
+    tRow.m_tNs = tStatement.Text(1);
+    tRow.m_tServer = tStatement.Text(2);
+    tRow.m_nLastUsed = sqlite3_column_int64(tStatement.m_pValue, 3);
+    tRow.m_nCount =
+        static_cast<std::uint64_t>(std::max<sqlite3_int64>(1, sqlite3_column_int64(tStatement.m_pValue, 4)));
+    const auto tNonceSize = sqlite3_column_bytes(tStatement.m_pValue, 5);
+    const auto tCipherSize = sqlite3_column_bytes(tStatement.m_pValue, 6);
+    if (tNonceSize == nKNonceBytes && tCipherSize >= 16 && tCipherSize <= nKMaximumPayload + 16)
+    {
+        std::memcpy(tRow.m_tCipher.m_arNonce.data(), sqlite3_column_blob(tStatement.m_pValue, 5), nKNonceBytes);
+        const auto *pBegin = static_cast<const unsigned char *>(sqlite3_column_blob(tStatement.m_pValue, 6));
+        tRow.m_tCipher.bytes.assign(pBegin, pBegin + tCipherSize);
+    }
+    return tRow;
+}
+constexpr const char *pKSelect = "SELECT id,ns,server,last_used,use_count,nonce,payload FROM history";
+void WipeUndelivered(StorageStatus &) noexcept
+{
+}
+void WipeUndelivered(StorageResult<std::vector<CommandHistoryItem>> &arResult) noexcept
+{
+    if (arResult)
+    {
+        for (auto &tItem : arResult.value())
+        {
+            Wipe(tItem);
+        }
+    }
+}
+void WipeUndelivered(StorageResult<CommandHistoryPage> &tResult) noexcept
+{
+    if (tResult)
+    {
+        for (auto &tItem : tResult.value().items)
+        {
+            Wipe(tItem);
+        }
+    }
+}
+template <class Callback, class Value> void Deliver(Callback &tCallback, Value tValue) noexcept
+{
+    if (tCallback)
+    {
+        try
+        {
+            tCallback(std::move(tValue));
+        }
+        catch (...)
+        { /* UI 回调不能终止历史线程。 */
+        }
+    }
     // A missing callback must not leave the service's plaintext result buffer
     // to an ordinary free. A consumer owns any result moved into its callback.
-    WipeUndelivered(value);
+    WipeUndelivered(tValue);
 }
 } // namespace
 
-struct CommandHistoryService::Impl {
-    sqlite3* db{};
-    SecureBuffer key, queue_key;
-    KeyPersistence persist_key;
+struct CommandHistoryService::Impl
+{
+    sqlite3 *m_pDb{};
+    SecureBuffer m_tKey, m_tQueueKey;
+    KeyPersistence m_tPersistKey;
     mutable std::mutex mutex;
-    std::mutex shutdown_mutex;
+    std::mutex m_tShutdownMutex;
     std::condition_variable changed;
-    std::deque<std::function<void()>> jobs;
-    struct WorkerRecord {
-        std::jthread thread;
-        HANDLE handle{};
-        bool join_claimed{};
+    std::deque<std::function<void()>> m_arJobs;
+    struct TWorkerRecord
+    {
+        std::jthread m_tThread;
+        HANDLE m_hHandle{};
+        bool m_bJoinClaimed{};
     };
     // 平凡TLS没有析构动作，Run结束后仍供该线程的其他TLS析构识别所属服务。
     // 新线程从nullptr初始化，不会把OS复用的线程ID/HANDLE误判为历史worker。
-    static inline thread_local Impl* worker_owner{};
+    static inline thread_local Impl *pWorkerOwner{};
     // Run返回后仍可能执行线程本地析构。记录保留至真正退出，不能只依据running判断可join。
-    std::list<WorkerRecord> workers;
-    bool worker_running{}; // mutex 保护；idle退场不销毁密钥、运行期密文和数据库。
-    bool stopping{};
-    bool storage_paused{}; // 仅历史线程读写；提交结果不确定时禁止继续写入错误密钥。
-    CommandHistoryPreferences prefs;
-    StorageStatus diagnostic;
-    std::uint64_t epoch{1}, policy_epoch{1}, sequence{};
-    std::unordered_map<std::string, std::uint64_t> context_epochs;
-    std::unordered_set<std::string> removed_servers;
-    std::unordered_set<std::string> removed_persistent_servers;
-    std::unordered_set<std::string> pending_cleanup_servers;
-    std::optional<std::unordered_set<std::string>> pending_prune_allowed;
-    std::unordered_map<std::string, std::uint64_t> tombstones;
-    std::size_t queued_bytes{};
-    std::unordered_map<std::string, Row> pending, runtime;
-    std::size_t runtime_bytes{};
-    Clock::time_point deadline{Clock::time_point::max()};
-    Clock::time_point retry_not_before{Clock::time_point::min()};
-    Clock::time_point cleanup_deadline{Clock::time_point::max()};
+    std::list<TWorkerRecord> m_arWorkers;
+    bool m_bWorkerRunning{}; // mutex 保护；idle退场不销毁密钥、运行期密文和数据库。
+    bool m_bStopping{};
+    bool m_bStoragePaused{}; // 仅历史线程读写；提交结果不确定时禁止继续写入错误密钥。
+    CommandHistoryPreferences m_tPrefs;
+    StorageStatus m_tDiagnostic;
+    std::uint64_t m_nEpoch{1};
+    std::uint64_t m_nPolicyEpoch{1};
+    std::uint64_t m_tSequence{};
+    std::unordered_map<std::string, std::uint64_t> m_arContextEpochs;
+    std::unordered_set<std::string> m_arRemovedServers;
+    std::unordered_set<std::string> m_arRemovedPersistentServers;
+    std::unordered_set<std::string> m_arPendingCleanupServers;
+    std::optional<std::unordered_set<std::string>> m_arPendingPruneAllowed;
+    std::unordered_map<std::string, std::uint64_t> m_arTombstones;
+    std::size_t m_nQueuedBytes{};
+    std::unordered_map<std::string, Row> m_arPending, m_tRuntime;
+    std::size_t m_nRuntimeBytes{};
+    Clock::time_point m_tDeadline{Clock::time_point::max()};
+    Clock::time_point m_tRetryNotBefore{Clock::time_point::min()};
+    Clock::time_point m_tCleanupDeadline{Clock::time_point::max()};
     // 查询缓存仅由历史线程访问；保留原始密文行和加密前缀，不常驻命令明文。
-    struct SuggestionCache {
-        std::string scope, query;
-        Cipher prefix;
-        std::vector<Row> rows;
-        std::size_t limit{}, bytes{};
-        bool complete{};
-        std::uint64_t epoch{}, sequence{};
-        sqlite3_int64 sql_changes{};
-        Clock::time_point created;
+    struct TSuggestionCache
+    {
+        std::string m_sScope, m_tQuery;
+        TCipher m_tPrefix;
+        std::vector<Row> m_arRows;
+        std::size_t m_nLimit{};
+        std::size_t m_tBytes{};
+        bool m_bComplete{};
+        std::uint64_t m_nEpoch{};
+        std::uint64_t m_tSequence{};
+        sqlite3_int64 m_tSqlChanges{};
+        Clock::time_point m_tCreated;
     };
-    std::vector<SuggestionCache> suggestion_cache;
-    static constexpr std::size_t kSuggestionCacheBytes = 256 * 1024;
-    void ClearSuggestionCache() noexcept {
-        std::vector<SuggestionCache>{}.swap(suggestion_cache);
+    std::vector<TSuggestionCache> m_arSuggestionCache;
+    static constexpr std::size_t nKSuggestionCacheBytes = 256 * 1024;
+    void ClearSuggestionCache() noexcept
+    {
+        std::vector<TSuggestionCache>{}.swap(m_arSuggestionCache);
     }
 
-    ~Impl() {
+    ~Impl()
+    {
         // 工厂后续分配失败时，也先停止线程，再销毁数据库与密钥。
         JoinAllWorkers();
-        if (db)
-            sqlite3_close_v2(db);
+        if (m_pDb)
+        {
+            sqlite3_close_v2(m_pDb);
+        }
     }
-    void Diagnostic(StorageStatus value) {
-        std::lock_guard lock(mutex);
-        diagnostic = std::move(value);
+    void Diagnostic(StorageStatus tValue)
+    {
+        std::lock_guard tLock(mutex);
+        m_tDiagnostic = std::move(tValue);
     }
-    std::string ServerKey(std::string_view server) const {
-        return Digest(queue_key.bytes(), "server-memory-v1", {server});
+    std::string ServerKey(std::string_view sServer) const
+    {
+        return Digest(m_tQueueKey.bytes(), "server-memory-v1", {sServer});
     }
-    std::string ContextKey(const HistoryContext& context) const {
-        return Namespace(queue_key.bytes(), context);
+    std::string ContextKey(const HistoryContext &tContext) const
+    {
+        return Namespace(m_tQueueKey.bytes(), tContext);
     }
     // 调用方持有mutex。这里从不join：旧线程的TLS析构可重新进入公共API。
-    bool EnsureWorkerLocked() {
-        if (worker_running)
+    bool EnsureWorkerLocked()
+    {
+        if (m_bWorkerRunning)
+        {
             return true;
-        if (stopping)
+        }
+        if (m_bStopping)
+        {
             return false;
-        try {
-            auto& worker = workers.emplace_back();
-            try {
-                worker.thread = std::jthread([this] {
-                    worker_owner = this;
-                    Run();
+        }
+        try
+        {
+            auto &tWorker = m_arWorkers.emplace_back();
+            try
+            {
+                tWorker.m_tThread = std::jthread(
+                    [this]
+                    {
+                        pWorkerOwner = this;
+                        Run();
 #ifdef SLINK_HISTORY_TEST_EPILOGUE
-                    // 测试在Run后、OS loader-lock TLS析构前验证退出期重入。
-                    test_hooks::HistoryWorkerEpilogue();
+                        // 测试在Run后、OS loader-lock TLS析构前验证退出期重入。
+                        test_hooks::HistoryWorkerEpilogue();
 #endif
-                });
-            } catch (...) {
-                workers.pop_back();
+                    });
+            }
+            catch (...)
+            {
+                m_arWorkers.pop_back();
                 throw;
             }
-            worker.handle = worker.thread.native_handle();
-            worker_running = true;
+            tWorker.m_hHandle = tWorker.m_tThread.native_handle();
+            m_bWorkerRunning = true;
             return true;
-        } catch (...) {
-            worker_running = false;
+        }
+        catch (...)
+        {
+            m_bWorkerRunning = false;
             return false;
         }
     }
-    bool IsWorkerThreadLocked() const noexcept {
-        return worker_owner == this;
+    bool IsWorkerThreadLocked() const noexcept
+    {
+        return pWorkerOwner == this;
     }
-    void ReapFinishedWorkers() {
-        std::list<WorkerRecord> completed;
+    void ReapFinishedWorkers()
+    {
+        std::list<TWorkerRecord> arCompleted;
         {
-            std::lock_guard lock(mutex);
-            for (auto it = workers.begin(); it != workers.end();) {
-                auto current = it++;
-                if (!current->join_claimed &&
-                    WaitForSingleObject(current->handle, 0) == WAIT_OBJECT_0)
-                    completed.splice(completed.end(), workers, current);
+            std::lock_guard tLock(mutex);
+            for (auto tIt = m_arWorkers.begin(); tIt != m_arWorkers.end();)
+            {
+                auto tCurrent = tIt++;
+                if (!tCurrent->m_bJoinClaimed && WaitForSingleObject(tCurrent->m_hHandle, 0) == WAIT_OBJECT_0)
+                {
+                    arCompleted.splice(arCompleted.end(), m_arWorkers, tCurrent);
+                }
             }
         }
-        for (auto& worker : completed)
-            worker.thread.join(); // 已确认包括TLS析构都完成；仍在锁外回收线程句柄。
+        for (auto &tWorker : arCompleted)
+        {
+            tWorker.m_tThread.join(); // 已确认包括TLS析构都完成；仍在锁外回收线程句柄。
+        }
     }
-    struct WorkerReaper {
-        Impl& owner;
-        ~WorkerReaper() {
-            owner.ReapFinishedWorkers();
+    struct TWorkerReaper
+    {
+        Impl &m_tOwner;
+        ~TWorkerReaper()
+        {
+            m_tOwner.ReapFinishedWorkers();
         }
     };
-    void JoinAllWorkers() {
+    void JoinAllWorkers()
+    {
         {
-            std::lock_guard lock(mutex);
-            stopping = true;
-            for (auto& worker : workers)
-                worker.join_claimed = true;
+            std::lock_guard tLock(mutex);
+            m_bStopping = true;
+            for (auto &tWorker : m_arWorkers)
+            {
+                tWorker.m_bJoinClaimed = true;
+            }
         }
         changed.notify_one();
         // 停止后没有新节点；其他回收只处理未claim的节点。保持登记表可见，
         // 被join线程的TLS中若重入Shutdown仍能识别自己，仅请求停止而不反向等待。
-        for (auto& worker : workers)
-            if (worker.thread.joinable())
-                worker.thread.join();
-        std::lock_guard lock(mutex);
-        workers.clear();
+        for (auto &tWorker : m_arWorkers)
+        {
+            if (tWorker.m_tThread.joinable())
+            {
+                tWorker.m_tThread.join();
+            }
+        }
+        std::lock_guard tLock(mutex);
+        m_arWorkers.clear();
     }
-    void Finalize() {
+    void Finalize()
+    {
         ClearSuggestionCache();
-        if (!db)
+        if (!m_pDb)
+        {
             return;
-        SensitiveOperationScope sensitive;
-        try {
+        }
+        SensitiveOperationScope tSensitive;
+        try
+        {
             FlushRows();
-        } catch (...) {
+        }
+        catch (...)
+        {
             Diagnostic(Error(StorageErrc::io_error, L"终端历史未能全部保存。"));
         }
         // 不等待退避时间，退出时只补偿一次；未完成清理由下次启动 prune 兜底。
-        if (!pending_cleanup_servers.empty() || pending_prune_allowed) {
-            auto cleaned = CleanupOnce();
-            if (!cleaned)
-                Diagnostic(std::move(cleaned));
-        }
-        pending.clear();
-        runtime.clear();
-        runtime_bytes = 0;
-        sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
-        sqlite3_close_v2(db);
-        db = nullptr;
-        key = {};
-        queue_key = {};
-    }
-    void Run() {
-        constexpr auto idle_timeout = std::chrono::seconds(5);
-        auto idle_deadline = Clock::now() + idle_timeout;
-        for (;;) {
-            std::function<void()> job;
+        if (!m_arPendingCleanupServers.empty() || m_arPendingPruneAllowed)
+        {
+            auto tCleaned = CleanupOnce();
+            if (!tCleaned)
             {
-                std::unique_lock lock(mutex);
+                Diagnostic(std::move(tCleaned));
+            }
+        }
+        m_arPending.clear();
+        m_tRuntime.clear();
+        m_nRuntimeBytes = 0;
+        sqlite3_wal_checkpoint_v2(m_pDb, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+        sqlite3_close_v2(m_pDb);
+        m_pDb = nullptr;
+        m_tKey = {};
+        m_tQueueKey = {};
+    }
+    void Run()
+    {
+        constexpr auto tIdleTimeout = std::chrono::seconds(5);
+        auto tIdleDeadline = Clock::now() + tIdleTimeout;
+        for (;;)
+        {
+            std::function<void()> tJob;
+            {
+                std::unique_lock tLock(mutex);
                 // 新批次的 500 ms deadline 可能早于先前故障的退避截止时间；
                 // 等待较晚者，不能在 deadline 已过而尚不可重试时空转。
-                const auto work_deadline =
-                    std::min(std::max(deadline, retry_not_before), cleanup_deadline);
-                const bool can_retire =
-                    pending.empty() && cleanup_deadline == Clock::time_point::max();
-                const auto wake =
-                    can_retire ? std::min(work_deadline, idle_deadline) : work_deadline;
-                changed.wait_until(lock, wake, [this] {
-                    return stopping || !jobs.empty();
-                });
-                if (!jobs.empty()) {
-                    job = std::move(jobs.front());
-                    jobs.pop_front();
-                } else if (stopping)
+                const auto tWorkDeadline = std::min(std::max(m_tDeadline, m_tRetryNotBefore), m_tCleanupDeadline);
+                const bool bCanRetire = m_arPending.empty() && m_tCleanupDeadline == Clock::time_point::max();
+                const auto tWake = bCanRetire ? std::min(tWorkDeadline, tIdleDeadline) : tWorkDeadline;
+                changed.wait_until(tLock,
+                                   tWake,
+                                   [this]
+                                   {
+                                       return m_bStopping || !m_arJobs.empty();
+                                   });
+                if (!m_arJobs.empty())
+                {
+                    tJob = std::move(m_arJobs.front());
+                    m_arJobs.pop_front();
+                }
+                else if (m_bStopping)
+                {
                     break;
-                else if (can_retire && Clock::now() >= idle_deadline) {
+                }
+                else if (bCanRetire && Clock::now() >= tIdleDeadline)
+                {
                     // 只在SQLite唯一所有者线程回收pager；释放之后重新检查队列，
                     // 与同时到来的请求形成屏障，绝不遗失已接受的工作。
-                    lock.unlock();
+                    tLock.unlock();
                     ClearSuggestionCache();
-                    sqlite3_exec(db, "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
-                    sqlite3_db_release_memory(db);
-                    lock.lock();
-                    if (!jobs.empty() || stopping)
+                    sqlite3_exec(m_pDb, "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
+                    sqlite3_db_release_memory(m_pDb);
+                    tLock.lock();
+                    if (!m_arJobs.empty() || m_bStopping)
+                    {
                         continue;
-                    worker_running = false;
+                    }
+                    m_bWorkerRunning = false;
                     return;
                 }
             }
-            SensitiveOperationScope sensitive;
-            try {
-                if (job)
-                    job();
-                const auto now = Clock::now();
-                if (now >= retry_not_before && (pending.size() >= 20 || now >= deadline))
-                    FlushRows();
-                if (now >= cleanup_deadline) {
-                    auto cleaned = CleanupOnce();
-                    if (!cleaned)
-                        Diagnostic(std::move(cleaned));
+            SensitiveOperationScope tSensitive;
+            try
+            {
+                if (tJob)
+                {
+                    tJob();
                 }
-            } catch (...) {
-                Diagnostic(
-                    Error(StorageErrc::backend_error, L"终端历史操作失败，终端连接不受影响。"));
-                // 磁盘异常后延迟重试，避免过期 deadline 令后台线程空转。
-                retry_not_before = Clock::now() + std::chrono::seconds(5);
-                deadline = retry_not_before;
+                const auto tNow = Clock::now();
+                if (tNow >= m_tRetryNotBefore && (m_arPending.size() >= 20 || tNow >= m_tDeadline))
+                {
+                    FlushRows();
+                }
+                if (tNow >= m_tCleanupDeadline)
+                {
+                    auto tCleaned = CleanupOnce();
+                    if (!tCleaned)
+                    {
+                        Diagnostic(std::move(tCleaned));
+                    }
+                }
             }
-            idle_deadline = Clock::now() + idle_timeout;
+            catch (...)
+            {
+                Diagnostic(Error(StorageErrc::backend_error, L"终端历史操作失败，终端连接不受影响。"));
+                // 磁盘异常后延迟重试，避免过期 deadline 令后台线程空转。
+                m_tRetryNotBefore = Clock::now() + std::chrono::seconds(5);
+                m_tDeadline = m_tRetryNotBefore;
+            }
+            tIdleDeadline = Clock::now() + tIdleTimeout;
         }
         Finalize();
-        std::lock_guard lock(mutex);
-        worker_running = false;
+        std::lock_guard tLock(mutex);
+        m_bWorkerRunning = false;
     }
-    bool Enqueue(std::function<void()> job, std::function<void()> crowded = {}) {
-        WorkerReaper reap{*this};
+    bool Enqueue(std::function<void()> tJob, std::function<void()> tCrowded = {})
+    {
+        TWorkerReaper tReap{*this};
         {
-            std::lock_guard lock(mutex);
+            std::lock_guard tLock(mutex);
             // 读取任务捕获少量查询文本；限制数量，避免大量迟到查询占满明文内存。
-            if (stopping || jobs.size() >= 4096 || !EnsureWorkerLocked())
+            if (m_bStopping || m_arJobs.size() >= 4096 || !EnsureWorkerLocked())
+            {
                 return false;
-            if (crowded && jobs.size() >= 64)
-                jobs.push_back(std::move(crowded));
+            }
+            if (tCrowded && m_arJobs.size() >= 64)
+            {
+                m_arJobs.push_back(std::move(tCrowded));
+            }
             else
-                jobs.push_back(std::move(job));
+            {
+                m_arJobs.push_back(std::move(tJob));
+            }
         }
         changed.notify_one();
         return true;
     }
-    void Write(const Row& row) {
-        Statement statement(db,
-                            "INSERT INTO history(id,ns,server,last_used,use_count,nonce,payload) "
-                            "VALUES(?,?,?,?,?,?,?) "
-                            "ON CONFLICT(id) DO UPDATE SET "
-                            "last_used=excluded.last_used,use_count=excluded.use_count,"
-                            "nonce=excluded.nonce,payload=excluded.payload");
-        statement.Text(1, row.id);
-        statement.Text(2, row.ns);
-        statement.Text(3, row.server);
-        statement.Integer(4, row.last_used);
-        statement.Integer(5, static_cast<std::int64_t>(row.count));
-        statement.Blob(6, row.cipher.nonce.data(), row.cipher.nonce.size());
-        statement.Blob(7, row.cipher.bytes.data(), row.cipher.bytes.size());
-        statement.Next();
+    void Write(const Row &tRow)
+    {
+        TStatement tStatement(m_pDb,
+                              "INSERT INTO history(id,ns,server,last_used,use_count,nonce,payload) "
+                              "VALUES(?,?,?,?,?,?,?) "
+                              "ON CONFLICT(id) DO UPDATE SET "
+                              "last_used=excluded.last_used,use_count=excluded.use_count,"
+                              "nonce=excluded.nonce,payload=excluded.payload");
+        tStatement.Text(1, tRow.m_sId);
+        tStatement.Text(2, tRow.m_tNs);
+        tStatement.Text(3, tRow.m_tServer);
+        tStatement.Integer(4, tRow.m_nLastUsed);
+        tStatement.Integer(5, static_cast<std::int64_t>(tRow.m_nCount));
+        tStatement.Blob(6, tRow.m_tCipher.m_arNonce.data(), tRow.m_tCipher.m_arNonce.size());
+        tStatement.Blob(7, tRow.m_tCipher.bytes.data(), tRow.m_tCipher.bytes.size());
+        tStatement.Next();
     }
-    bool Removed(const Row& row) const {
-        return removed_persistent_servers.contains(row.server) ||
-               (pending_prune_allowed && !pending_prune_allowed->contains(row.server));
+    bool Removed(const Row &tRow) const
+    {
+        return m_arRemovedPersistentServers.contains(tRow.m_tServer) ||
+               (m_arPendingPruneAllowed && !m_arPendingPruneAllowed->contains(tRow.m_tServer));
     }
-    void PurgeRemovedCaches() {
-        std::erase_if(pending, [this](const auto& pair) {
-            return Removed(pair.second);
-        });
-        std::erase_if(runtime, [this](const auto& pair) {
-            if (!Removed(pair.second))
-                return false;
-            runtime_bytes -= pair.second.cipher.bytes.size();
-            return true;
-        });
+    void PurgeRemovedCaches()
+    {
+        std::erase_if(m_arPending,
+                      [this](const auto &tPair)
+                      {
+                          return Removed(tPair.second);
+                      });
+        std::erase_if(m_tRuntime,
+                      [this](const auto &tPair)
+                      {
+                          if (!Removed(tPair.second))
+                          {
+                              return false;
+                          }
+                          m_nRuntimeBytes -= tPair.second.m_tCipher.bytes.size();
+                          return true;
+                      });
     }
-    StorageStatus CleanupOnce() {
-        if (pending_cleanup_servers.empty() && !pending_prune_allowed) {
-            cleanup_deadline = Clock::time_point::max();
+    StorageStatus CleanupOnce()
+    {
+        if (m_arPendingCleanupServers.empty() && !m_arPendingPruneAllowed)
+        {
+            m_tCleanupDeadline = Clock::time_point::max();
             return StorageStatus::Ok();
         }
-        try {
-            if (pending_prune_allowed) {
+        try
+        {
+            if (m_arPendingPruneAllowed)
+            {
                 // 只读取加密服务器索引，不为清理而解密命令/目录。允许集合只留到扫描完成，
                 // 后续新建配置仍可正常记录；已发现孤儿的散列则在本运行内保持墓碑。
-                Statement servers(db, "SELECT DISTINCT server FROM history");
-                while (servers.Next()) {
-                    if (sqlite3_column_bytes(servers.value, 0) != 64)
+                TStatement tServers(m_pDb, "SELECT DISTINCT server FROM history");
+                while (tServers.Next())
+                {
+                    if (sqlite3_column_bytes(tServers.m_pValue, 0) != 64)
+                    {
                         continue;
-                    auto hash = servers.Text(0);
-                    if (!pending_prune_allowed->contains(hash)) {
-                        removed_persistent_servers.insert(hash);
-                        pending_cleanup_servers.insert(std::move(hash));
+                    }
+                    auto tHash = tServers.Text(0);
+                    if (!m_arPendingPruneAllowed->contains(tHash))
+                    {
+                        m_arRemovedPersistentServers.insert(tHash);
+                        m_arPendingCleanupServers.insert(std::move(tHash));
                     }
                 }
-                for (const auto* cache : {&pending, &runtime})
-                    for (const auto& [id, row] : *cache)
-                        if (!pending_prune_allowed->contains(row.server)) {
-                            removed_persistent_servers.insert(row.server);
-                            pending_cleanup_servers.insert(row.server);
+                for (const auto *pCache : {&m_arPending, &m_tRuntime})
+                {
+                    for (const auto &[id, row] : *pCache)
+                    {
+                        if (!m_arPendingPruneAllowed->contains(row.m_tServer))
+                        {
+                            m_arRemovedPersistentServers.insert(row.m_tServer);
+                            m_arPendingCleanupServers.insert(row.m_tServer);
                         }
-                PurgeRemovedCaches();
-                pending_prune_allowed.reset();
-            }
-            if (!pending_cleanup_servers.empty()) {
-                Sql(db, "BEGIN IMMEDIATE");
-                try {
-                    for (const auto& hash : pending_cleanup_servers) {
-                        Statement remove(db, "DELETE FROM history WHERE server=?");
-                        remove.Text(1, hash);
-                        remove.Next();
                     }
-                    Sql(db, "COMMIT");
-                } catch (...) {
-                    sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+                }
+                PurgeRemovedCaches();
+                m_arPendingPruneAllowed.reset();
+            }
+            if (!m_arPendingCleanupServers.empty())
+            {
+                Sql(m_pDb, "BEGIN IMMEDIATE");
+                try
+                {
+                    for (const auto &tHash : m_arPendingCleanupServers)
+                    {
+                        TStatement tRemove(m_pDb, "DELETE FROM history WHERE server=?");
+                        tRemove.Text(1, tHash);
+                        tRemove.Next();
+                    }
+                    Sql(m_pDb, "COMMIT");
+                }
+                catch (...)
+                {
+                    sqlite3_exec(m_pDb, "ROLLBACK", nullptr, nullptr, nullptr);
                     throw;
                 }
-                pending_cleanup_servers.clear();
+                m_arPendingCleanupServers.clear();
             }
-            cleanup_deadline = Clock::time_point::max();
+            m_tCleanupDeadline = Clock::time_point::max();
             return StorageStatus::Ok();
-        } catch (...) {
-            cleanup_deadline = Clock::now() + std::chrono::seconds(5);
+        }
+        catch (...)
+        {
+            m_tCleanupDeadline = Clock::now() + std::chrono::seconds(5);
             return Error(StorageErrc::io_error, L"清理服务器终端历史失败，后台将重试。");
         }
     }
-    void FlushRows() {
+    void FlushRows()
+    {
         PurgeRemovedCaches();
-        if (pending.empty()) {
-            deadline = Clock::time_point::max();
+        if (m_arPending.empty())
+        {
+            m_tDeadline = Clock::time_point::max();
             return;
         }
-        if (storage_paused)
+        if (m_bStoragePaused)
+        {
             throw std::runtime_error("history storage paused");
-        Sql(db, "BEGIN IMMEDIATE");
-        try {
-            std::unordered_set<std::string> namespaces;
-            for (const auto& [id, row] : pending) {
+        }
+        Sql(m_pDb, "BEGIN IMMEDIATE");
+        try
+        {
+            std::unordered_set<std::string> arNamespaces;
+            for (const auto &[id, row] : m_arPending)
+            {
                 Write(row);
-                namespaces.insert(row.ns);
+                arNamespaces.insert(row.m_tNs);
             }
-            for (const auto& ns : namespaces) {
-                Statement prune(db,
-                                "DELETE FROM history WHERE id IN (SELECT id FROM history "
-                                "WHERE ns=? ORDER BY last_used DESC,id DESC LIMIT -1 OFFSET 2000)");
-                prune.Text(1, ns);
-                prune.Next();
+            for (const auto &tNs : arNamespaces)
+            {
+                TStatement tPrune(m_pDb,
+                                  "DELETE FROM history WHERE id IN (SELECT id FROM history "
+                                  "WHERE ns=? ORDER BY last_used DESC,id DESC LIMIT -1 OFFSET 2000)");
+                tPrune.Text(1, tNs);
+                tPrune.Next();
             }
             // 单独 COUNT(*) 可直接计数 B-tree；未超配额时不遍历前 20,000 条。
             // 超限时按覆盖索引从最旧端取少量待删 id，同毫秒仍保留较大的 id。
             {
-                Statement count(db, "SELECT COUNT(*) FROM history");
-                if (!count.Next())
+                TStatement tCount(m_pDb, "SELECT COUNT(*) FROM history");
+                if (!tCount.Next())
+                {
                     throw std::runtime_error("history count failed");
-                const auto excess =
-                    sqlite3_column_int64(count.value, 0) - static_cast<std::int64_t>(kMaximumItems);
-                if (excess > 0) {
-                    Statement prune(db,
-                                    "DELETE FROM history WHERE id IN (SELECT id FROM history "
-                                    "ORDER BY last_used,id LIMIT ?)");
-                    prune.Integer(1, excess);
-                    prune.Next();
+                }
+                const auto tExcess =
+                    sqlite3_column_int64(tCount.m_pValue, 0) - static_cast<std::int64_t>(kMaximumItems);
+                if (tExcess > 0)
+                {
+                    TStatement tPrune(m_pDb,
+                                      "DELETE FROM history WHERE id IN (SELECT id FROM history "
+                                      "ORDER BY last_used,id LIMIT ?)");
+                    tPrune.Integer(1, tExcess);
+                    tPrune.Next();
                 }
             }
-            Sql(db, "COMMIT");
-            pending.clear();
-            deadline = Clock::time_point::max();
-            retry_not_before = Clock::time_point::min();
-            if (!runtime.empty())
+            Sql(m_pDb, "COMMIT");
+            m_arPending.clear();
+            m_tDeadline = Clock::time_point::max();
+            m_tRetryNotBefore = Clock::time_point::min();
+            if (!m_tRuntime.empty())
+            {
                 BoundRuntime();
-        } catch (...) {
-            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            }
+        }
+        catch (...)
+        {
+            sqlite3_exec(m_pDb, "ROLLBACK", nullptr, nullptr, nullptr);
             throw;
         }
     }
-    std::optional<Row> Get(std::string_view id) {
-        if (auto found = pending.find(std::string(id)); found != pending.end())
-            return found->second;
-        Statement statement(
-            db, "SELECT id,ns,server,last_used,use_count,nonce,payload FROM history WHERE id=?");
-        statement.Text(1, id);
-        if (statement.Next())
-            return ReadRow(statement);
+    std::optional<Row> Get(std::string_view sId)
+    {
+        if (auto tFound = m_arPending.find(std::string(sId)); tFound != m_arPending.end())
+        {
+            return tFound->second;
+        }
+        TStatement tStatement(m_pDb, "SELECT id,ns,server,last_used,use_count,nonce,payload FROM history WHERE id=?");
+        tStatement.Text(1, sId);
+        if (tStatement.Next())
+        {
+            return ReadRow(tStatement);
+        }
         return {};
     }
-    std::optional<CommandHistoryItem> Decode(const Row& row, SecureBuffer& scratch) {
-        struct ClearScratch {
-            SecureBuffer& value;
-            std::size_t written{};
-            ~ClearScratch() {
-                storage::SecureZero(value.bytes().first(std::min(written, value.size())));
+    std::optional<CommandHistoryItem> Decode(const Row &tRow, SecureBuffer &tScratch)
+    {
+        struct TClearScratch
+        {
+            SecureBuffer &m_tValue;
+            std::size_t m_nWritten{};
+            ~TClearScratch()
+            {
+                storage::SecureZero(m_tValue.bytes().first(std::min(m_nWritten, m_tValue.size())));
             }
-        } clear{scratch, row.cipher.bytes.size()};
-        auto decoded = DecryptScratch(key.bytes(), row.cipher, row.aad(), scratch);
-        if (!decoded) {
+        } tClear{tScratch, tRow.m_tCipher.bytes.size()};
+        auto tDecoded = DecryptScratch(m_tKey.bytes(), tRow.m_tCipher, tRow.Aad(), tScratch);
+        if (!tDecoded)
+        {
             Diagnostic(Error(StorageErrc::corrupt_data, L"部分终端历史无法验证，已忽略。"));
             return {};
         }
-        CommandHistoryItem item;
-        ItemWiper item_wiper{item};
-        const auto plain_size = row.cipher.bytes.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES;
-        if (!Deserialize(decoded->first(plain_size), item) || Dedup(key.bytes(), item) != row.id ||
-            Namespace(key.bytes(), item.context) != row.ns ||
-            Digest(key.bytes(), "server-v1", {item.context.server_id}) != row.server) {
-            Wipe(item);
+        CommandHistoryItem tItem;
+        TItemWiper tItemWiper{tItem};
+        const auto tPlainSize = tRow.m_tCipher.bytes.size() - crypto_aead_xchacha20poly1305_ietf_ABYTES;
+        if (!Deserialize(tDecoded->first(tPlainSize), tItem) || Dedup(m_tKey.bytes(), tItem) != tRow.m_sId ||
+            Namespace(m_tKey.bytes(), tItem.context) != tRow.m_tNs ||
+            Digest(m_tKey.bytes(), "server-v1", {tItem.context.server_id}) != tRow.m_tServer)
+        {
+            Wipe(tItem);
             Diagnostic(Error(StorageErrc::corrupt_data, L"部分终端历史无法验证，已忽略。"));
             return {};
         }
-        item.id = row.id;
-        item.last_used = row.last_used;
-        item.use_count = row.count;
-        item.persistent = row.persistent;
-        return item;
+        tItem.id = tRow.m_sId;
+        tItem.last_used = tRow.m_nLastUsed;
+        tItem.use_count = tRow.m_nCount;
+        tItem.persistent = tRow.m_bPersistent;
+        return tItem;
     }
-    void BoundRuntime() {
+    void BoundRuntime()
+    {
         // 运行期历史也只保存密文；超过字节/条数/分区限额按最旧记录回收。
-        std::unordered_map<std::string, std::size_t> counts;
-        for (const auto& [id, row] : runtime)
-            ++counts[row.ns];
-        for (;;) {
-            auto victim = runtime.end();
-            for (auto it = runtime.begin(); it != runtime.end(); ++it) {
-                const bool overflow = counts[it->second.ns] > kMaximumContextItems;
-                if (!overflow && runtime.size() <= kMaximumItems &&
-                    runtime_bytes <= kMaximumCacheBytes)
+        std::unordered_map<std::string, std::size_t> arCounts;
+        for (const auto &[id, row] : m_tRuntime)
+        {
+            ++arCounts[row.m_tNs];
+        }
+        for (;;)
+        {
+            auto tVictim = m_tRuntime.end();
+            for (auto tIt = m_tRuntime.begin(); tIt != m_tRuntime.end(); ++tIt)
+            {
+                const bool bOverflow = arCounts[tIt->second.m_tNs] > kMaximumContextItems;
+                if (!bOverflow && m_tRuntime.size() <= kMaximumItems && m_nRuntimeBytes <= kMaximumCacheBytes)
+                {
                     continue;
-                if (victim == runtime.end() || it->second.last_used < victim->second.last_used)
-                    victim = it;
+                }
+                if (tVictim == m_tRuntime.end() || tIt->second.m_nLastUsed < tVictim->second.m_nLastUsed)
+                {
+                    tVictim = tIt;
+                }
             }
-            if (victim == runtime.end())
+            if (tVictim == m_tRuntime.end())
+            {
                 break;
-            runtime_bytes -= victim->second.cipher.bytes.size();
-            --counts[victim->second.ns];
-            runtime.erase(victim);
+            }
+            m_nRuntimeBytes -= tVictim->second.m_tCipher.bytes.size();
+            --arCounts[tVictim->second.m_tNs];
+            m_tRuntime.erase(tVictim);
         }
         // 两种保存模式共享配额，不能因为运行期间切换开关而让分区限额翻倍。
-        bool overflow = false;
+        bool bOverflow = false;
         {
-            Statement count(db, "SELECT COUNT(*) FROM history");
-            overflow =
-                count.Next() && static_cast<std::size_t>(sqlite3_column_int64(count.value, 0)) +
-                                        runtime.size() + pending.size() >
-                                    kMaximumItems;
+            TStatement tCount(m_pDb, "SELECT COUNT(*) FROM history");
+            bOverflow = tCount.Next() && static_cast<std::size_t>(sqlite3_column_int64(tCount.m_pValue, 0)) +
+                                                 m_tRuntime.size() + m_arPending.size() >
+                                             kMaximumItems;
         }
-        for (const auto& [ns, count] : counts) {
-            Statement stored(db, "SELECT COUNT(*) FROM history WHERE ns=?");
-            stored.Text(1, ns);
-            if (stored.Next() && static_cast<std::size_t>(sqlite3_column_int64(stored.value, 0)) +
-                                         count + pending.size() >
-                                     kMaximumContextItems)
-                overflow = true;
+        for (const auto &[ns, count] : arCounts)
+        {
+            TStatement tStored(m_pDb, "SELECT COUNT(*) FROM history WHERE ns=?");
+            tStored.Text(1, ns);
+            if (tStored.Next() &&
+                static_cast<std::size_t>(sqlite3_column_int64(tStored.m_pValue, 0)) + count + m_arPending.size() >
+                    kMaximumContextItems)
+            {
+                bOverflow = true;
+            }
         }
-        if (!overflow)
+        if (!bOverflow)
+        {
             return;
-        struct Metadata {
-            std::string id, ns;
-            std::int64_t time{};
+        }
+        struct Metadata
+        {
+            std::string m_sId, m_tNs;
+            std::int64_t m_nTime{};
         };
-        std::unordered_map<std::string, Metadata> combined;
+        std::unordered_map<std::string, Metadata> arCombined;
         {
-            Statement stored(db, "SELECT id,ns,last_used FROM history");
-            while (stored.Next()) {
-                auto id = stored.Text(0);
-                combined.insert_or_assign(
-                    id, Metadata{id, stored.Text(1), sqlite3_column_int64(stored.value, 2)});
+            TStatement tStored(m_pDb, "SELECT id,ns,last_used FROM history");
+            while (tStored.Next())
+            {
+                auto tId = tStored.Text(0);
+                arCombined.insert_or_assign(tId,
+                                            Metadata{tId, tStored.Text(1), sqlite3_column_int64(tStored.m_pValue, 2)});
             }
         }
-        for (const auto* cache : {&pending, &runtime})
-            for (const auto& [id, row] : *cache)
-                combined.insert_or_assign(id, Metadata{id, row.ns, row.last_used});
-        std::vector<Metadata> ordered;
-        ordered.reserve(combined.size());
-        for (auto& [id, metadata] : combined)
-            ordered.push_back(std::move(metadata));
-        std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
-            return a.time != b.time ? a.time > b.time : a.id > b.id;
-        });
-        counts.clear();
-        std::size_t kept = 0;
-        std::vector<std::string> evicted;
-        for (const auto& metadata : ordered) {
-            if (kept < kMaximumItems && counts[metadata.ns] < kMaximumContextItems) {
-                ++kept;
-                ++counts[metadata.ns];
-            } else
-                evicted.push_back(metadata.id);
+        for (const auto *pCache : {&m_arPending, &m_tRuntime})
+        {
+            for (const auto &[id, row] : *pCache)
+            {
+                arCombined.insert_or_assign(id, Metadata{id, row.m_tNs, row.m_nLastUsed});
+            }
         }
-        if (evicted.empty())
+        std::vector<Metadata> arOrdered;
+        arOrdered.reserve(arCombined.size());
+        for (auto &[id, metadata] : arCombined)
+        {
+            arOrdered.push_back(std::move(metadata));
+        }
+        std::sort(arOrdered.begin(),
+                  arOrdered.end(),
+                  [](const auto &tA, const auto &tB)
+                  {
+                      return tA.m_nTime != tB.m_nTime ? tA.m_nTime > tB.m_nTime : tA.m_sId > tB.m_sId;
+                  });
+        arCounts.clear();
+        std::size_t nKept = 0;
+        std::vector<std::string> arEvicted;
+        for (const auto &tMetadata : arOrdered)
+        {
+            if (nKept < kMaximumItems && arCounts[tMetadata.m_tNs] < kMaximumContextItems)
+            {
+                ++nKept;
+                ++arCounts[tMetadata.m_tNs];
+            }
+            else
+            {
+                arEvicted.push_back(tMetadata.m_sId);
+            }
+        }
+        if (arEvicted.empty())
+        {
             return;
-        Sql(db, "BEGIN IMMEDIATE");
-        try {
-            for (const auto& id : evicted) {
-                Statement remove(db, "DELETE FROM history WHERE id=?");
-                remove.Text(1, id);
-                remove.Next();
+        }
+        Sql(m_pDb, "BEGIN IMMEDIATE");
+        try
+        {
+            for (const auto &tId : arEvicted)
+            {
+                TStatement tRemove(m_pDb, "DELETE FROM history WHERE id=?");
+                tRemove.Text(1, tId);
+                tRemove.Next();
             }
-            Sql(db, "COMMIT");
-        } catch (...) {
-            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            Sql(m_pDb, "COMMIT");
+        }
+        catch (...)
+        {
+            sqlite3_exec(m_pDb, "ROLLBACK", nullptr, nullptr, nullptr);
             throw;
         }
-        for (const auto& id : evicted) {
-            pending.erase(id);
-            if (auto found = runtime.find(id); found != runtime.end()) {
-                runtime_bytes -= found->second.cipher.bytes.size();
-                runtime.erase(found);
+        for (const auto &tId : arEvicted)
+        {
+            m_arPending.erase(tId);
+            if (auto tFound = m_tRuntime.find(tId); tFound != m_tRuntime.end())
+            {
+                m_nRuntimeBytes -= tFound->second.m_tCipher.bytes.size();
+                m_tRuntime.erase(tFound);
             }
         }
     }
-    void Accept(CommandHistoryItem item, bool persistent) {
+    void Accept(CommandHistoryItem tItem, bool bPersistent)
+    {
         ClearSuggestionCache(); // 入队sequence可先于FIFO中的本次写入变化；写入边界仍须撤销。
-        ItemWiper item_wiper{item};
-        if (storage_paused)
+        TItemWiper tItemWiper{tItem};
+        if (m_bStoragePaused)
+        {
             throw std::runtime_error("history storage paused");
-        const auto id = Dedup(key.bytes(), item);
-        Row row;
-        row.id = id;
-        row.ns = Namespace(key.bytes(), item.context);
-        row.server = Digest(key.bytes(), "server-v1", {item.context.server_id});
-        if (Removed(row))
+        }
+        const auto tId = Dedup(m_tKey.bytes(), tItem);
+        Row tRow;
+        tRow.m_sId = tId;
+        tRow.m_tNs = Namespace(m_tKey.bytes(), tItem.context);
+        tRow.m_tServer = Digest(m_tKey.bytes(), "server-v1", {tItem.context.server_id});
+        if (Removed(tRow))
+        {
             return;
-        row.last_used = item.last_used;
-        row.persistent = persistent;
-        if (auto prior = Get(id))
-            row.count = std::min<std::uint64_t>(prior->count + 1, INT64_MAX);
-        if (auto found = runtime.find(id); found != runtime.end())
-            row.count = std::min<std::uint64_t>(found->second.count + 1, INT64_MAX);
-        auto plain = Serialize(item);
-        row.cipher = Encrypt(key.bytes(), plain.bytes(), row.aad());
-        Wipe(item);
-        if (persistent) {
+        }
+        tRow.m_nLastUsed = tItem.last_used;
+        tRow.m_bPersistent = bPersistent;
+        if (auto tPrior = Get(tId))
+        {
+            tRow.m_nCount = std::min<std::uint64_t>(tPrior->m_nCount + 1, INT64_MAX);
+        }
+        if (auto tFound = m_tRuntime.find(tId); tFound != m_tRuntime.end())
+        {
+            tRow.m_nCount = std::min<std::uint64_t>(tFound->second.m_nCount + 1, INT64_MAX);
+        }
+        auto tPlain = Serialize(tItem);
+        tRow.m_tCipher = Encrypt(m_tKey.bytes(), tPlain.bytes(), tRow.Aad());
+        Wipe(tItem);
+        if (bPersistent)
+        {
             // 磁盘不可写时仍保持内存有界；不会为历史功能无限缓存新命令。
-            if (pending.size() >= 128 && !pending.contains(id))
+            if (m_arPending.size() >= 128 && !m_arPending.contains(tId))
+            {
                 throw std::runtime_error("history pending limit");
-            pending.insert_or_assign(id, std::move(row));
-            if (auto found = runtime.find(id); found != runtime.end()) {
-                runtime_bytes -= found->second.cipher.bytes.size();
-                runtime.erase(found);
             }
-            if (deadline == Clock::time_point::max())
-                deadline = Clock::now() + std::chrono::milliseconds(500);
-        } else {
-            if (auto found = runtime.find(id); found != runtime.end())
-                runtime_bytes -= found->second.cipher.bytes.size();
-            runtime_bytes += row.cipher.bytes.size();
-            runtime.insert_or_assign(id, std::move(row));
+            m_arPending.insert_or_assign(tId, std::move(tRow));
+            if (auto tFound = m_tRuntime.find(tId); tFound != m_tRuntime.end())
+            {
+                m_nRuntimeBytes -= tFound->second.m_tCipher.bytes.size();
+                m_tRuntime.erase(tFound);
+            }
+            if (m_tDeadline == Clock::time_point::max())
+            {
+                m_tDeadline = Clock::now() + std::chrono::milliseconds(500);
+            }
+        }
+        else
+        {
+            if (auto tFound = m_tRuntime.find(tId); tFound != m_tRuntime.end())
+            {
+                m_nRuntimeBytes -= tFound->second.m_tCipher.bytes.size();
+            }
+            m_nRuntimeBytes += tRow.m_tCipher.bytes.size();
+            m_tRuntime.insert_or_assign(tId, std::move(tRow));
             BoundRuntime();
         }
     }
     template <class Visit>
-    bool
-    Each(Visit visit, std::string_view ns = {}, const SuggestionCancellation& cancellation = {}) {
-        if (IsCancelled(cancellation))
+    bool Each(Visit tVisit, std::string_view sNs = {}, const SuggestionCancellation &tCancellation = {})
+    {
+        if (IsCancelled(tCancellation))
+        {
             return false;
-        if (storage_paused)
+        }
+        if (m_bStoragePaused)
+        {
             throw std::runtime_error("history storage paused");
+        }
         // 逐行验证/解密，仅保留一条临时明文，绝不在启动时缓存整个历史库。
-        Statement statement(
-            db,
-            ns.empty()
-                ? kSelect
-                : "SELECT id,ns,server,last_used,use_count,nonce,payload FROM history WHERE ns=?");
-        if (!ns.empty())
-            statement.Text(1, ns);
-        while (!IsCancelled(cancellation) && statement.Next()) {
+        TStatement tStatement(
+            m_pDb,
+            sNs.empty() ? pKSelect : "SELECT id,ns,server,last_used,use_count,nonce,payload FROM history WHERE ns=?");
+        if (!sNs.empty())
+        {
+            tStatement.Text(1, sNs);
+        }
+        while (!IsCancelled(tCancellation) && tStatement.Next())
+        {
             // SQLite 单次 step 和单条解密有界；取消后不再读取/解密下一条记录。
-            if (IsCancelled(cancellation))
+            if (IsCancelled(tCancellation))
+            {
                 return false;
-            auto row = ReadRow(statement);
-            if (Removed(row) || pending.contains(row.id) || runtime.contains(row.id))
+            }
+            auto tRow = ReadRow(tStatement);
+            if (Removed(tRow) || m_arPending.contains(tRow.m_sId) || m_tRuntime.contains(tRow.m_sId))
+            {
                 continue;
-            visit(row);
+            }
+            tVisit(tRow);
         }
-        for (const auto& [id, row] : pending) {
-            if (IsCancelled(cancellation))
+        for (const auto &[id, row] : m_arPending)
+        {
+            if (IsCancelled(tCancellation))
+            {
                 return false;
-            if (!Removed(row) && !runtime.contains(id))
-                visit(row);
+            }
+            if (!Removed(row) && !m_tRuntime.contains(id))
+            {
+                tVisit(row);
+            }
         }
-        for (const auto& [id, row] : runtime) {
-            if (IsCancelled(cancellation))
+        for (const auto &[id, row] : m_tRuntime)
+        {
+            if (IsCancelled(tCancellation))
+            {
                 return false;
+            }
             if (!Removed(row))
-                visit(row);
+            {
+                tVisit(row);
+            }
         }
-        return !IsCancelled(cancellation);
+        return !IsCancelled(tCancellation);
     }
-    bool Current(std::uint64_t value) const {
-        std::lock_guard lock(mutex);
-        return value == epoch && !stopping;
+    bool Current(std::uint64_t nValue) const
+    {
+        std::lock_guard tLock(mutex);
+        return nValue == m_nEpoch && !m_bStopping;
     }
-    std::vector<CommandHistoryItem> Suggestions(const std::vector<HistoryContext>& contexts,
-                                                const std::string& cwd,
-                                                const std::string& prefix,
-                                                std::size_t limit,
-                                                const SuggestionCancellation& cancellation) {
-        if (storage_paused)
+    std::vector<CommandHistoryItem> Suggestions(const std::vector<HistoryContext> &arContexts,
+                                                const std::string &sCwd,
+                                                const std::string &sPrefix,
+                                                std::size_t nLimit,
+                                                const SuggestionCancellation &tCancellation)
+    {
+        if (m_bStoragePaused)
+        {
             throw std::runtime_error("history storage paused");
-        std::vector<CommandHistoryItem> results;
-        ItemsWiper result_wiper{results};
-        SecureBuffer scratch;
-        std::vector<std::string> namespaces;
-        std::string scope;
-        for (const auto& context : contexts) {
-            namespaces.push_back(Namespace(key.bytes(), context));
-            scope += namespaces.back(); // 每项固定64字符，分区顺序也属于查询身份。
         }
-        scope = Digest(queue_key.bytes(), "suggestion-scope-v1", {scope, cwd});
-        const auto query = Digest(queue_key.bytes(), "suggestion-query-v1", {scope, prefix});
+        std::vector<CommandHistoryItem> arResults;
+        TItemsWiper tResultWiper{arResults};
+        SecureBuffer tScratch;
+        std::vector<std::string> arNamespaces;
+        std::string sScope;
+        for (const auto &tContext : arContexts)
+        {
+            arNamespaces.push_back(Namespace(m_tKey.bytes(), tContext));
+            sScope += arNamespaces.back(); // 每项固定64字符，分区顺序也属于查询身份。
+        }
+        sScope = Digest(m_tQueueKey.bytes(), "suggestion-scope-v1", {sScope, sCwd});
+        const auto tQuery = Digest(m_tQueueKey.bytes(), "suggestion-query-v1", {sScope, sPrefix});
         std::uint64_t current_epoch{}, current_sequence{};
         {
-            std::lock_guard lock(mutex);
-            current_epoch = epoch;
-            current_sequence = sequence;
+            std::lock_guard tLock(mutex);
+            current_epoch = m_nEpoch;
+            current_sequence = m_tSequence;
         }
-        std::erase_if(suggestion_cache, [&](const auto& cached) {
-            return cached.epoch != current_epoch || cached.sequence != current_sequence ||
-                   cached.sql_changes != sqlite3_total_changes64(db) ||
-                   Clock::now() - cached.created >= std::chrono::seconds(5);
-        });
-        for (const auto& cached : suggestion_cache) {
-            if (cached.scope != scope || cached.limit < limit)
+        std::erase_if(m_arSuggestionCache,
+                      [&](const auto &tCached)
+                      {
+                          return tCached.m_nEpoch != current_epoch || tCached.m_tSequence != current_sequence ||
+                                 tCached.m_tSqlChanges != sqlite3_total_changes64(m_pDb) ||
+                                 Clock::now() - tCached.m_tCreated >= std::chrono::seconds(5);
+                      });
+        for (const auto &tCached : m_arSuggestionCache)
+        {
+            if (tCached.m_sScope != sScope || tCached.m_nLimit < nLimit)
+            {
                 continue;
-            bool reusable = cached.query == query;
-            if (!reusable && cached.complete) {
-                auto prior = Decrypt(queue_key.bytes(), cached.prefix, "suggestion-prefix-v1");
-                reusable = prior && prefix.starts_with(std::string_view(
-                                        reinterpret_cast<const char*>(prior->bytes().data()),
-                                        cached.prefix.bytes.size() - 16));
             }
-            if (!reusable)
+            bool bReusable = tCached.m_tQuery == tQuery;
+            if (!bReusable && tCached.m_bComplete)
+            {
+                auto tPrior = Decrypt(m_tQueueKey.bytes(), tCached.m_tPrefix, "suggestion-prefix-v1");
+                bReusable = tPrior &&
+                            sPrefix.starts_with(std::string_view(reinterpret_cast<const char *>(tPrior->bytes().data()),
+                                                                 tCached.m_tPrefix.bytes.size() - 16));
+            }
+            if (!bReusable)
+            {
                 continue;
-            for (const auto& row : cached.rows) {
-                if (IsCancelled(cancellation))
+            }
+            for (const auto &tRow : tCached.m_arRows)
+            {
+                if (IsCancelled(tCancellation))
+                {
                     return {};
-                auto item = Decode(row, scratch);
-                if (!item)
+                }
+                auto tItem = Decode(tRow, tScratch);
+                if (!tItem)
+                {
                     continue;
-                ItemWiper wipe{*item};
-                if (item->command.starts_with(prefix) && item->command != prefix &&
-                    results.size() < limit)
-                    results.push_back(std::move(*item));
+                }
+                TItemWiper tWipe{*tItem};
+                if (tItem->command.starts_with(sPrefix) && tItem->command != sPrefix && arResults.size() < nLimit)
+                {
+                    arResults.push_back(std::move(*tItem));
+                }
             }
 #ifdef SLINK_HISTORY_TEST_EPILOGUE
             test_hooks::HistorySuggestionCacheHit();
 #endif
-            result_wiper.active = false;
-            return results;
+            tResultWiper.m_bActive = false;
+            return arResults;
         }
 #ifdef SLINK_HISTORY_TEST_EPILOGUE
         test_hooks::HistorySuggestionScanned();
 #endif
-        bool truncated{};
-        const auto better = [&cwd](const CommandHistoryItem& a, const CommandHistoryItem& b) {
-            if (!cwd.empty() && (a.cwd == cwd) != (b.cwd == cwd))
-                return a.cwd == cwd;
-            const auto a_frequency = CompletionFrequencyWeight(a.use_count);
-            const auto b_frequency = CompletionFrequencyWeight(b.use_count);
-            if (a_frequency != b_frequency)
-                return a_frequency > b_frequency;
-            if (a.last_used != b.last_used)
-                return a.last_used > b.last_used;
-            if (a.use_count != b.use_count)
-                return a.use_count > b.use_count;
-            return a.id < b.id;
+        bool bTruncated{};
+        const auto tBetter = [&sCwd](const CommandHistoryItem &tA, const CommandHistoryItem &tB)
+        {
+            if (!sCwd.empty() && (tA.cwd == sCwd) != (tB.cwd == sCwd))
+            {
+                return tA.cwd == sCwd;
+            }
+            const auto tAFrequency = CompletionFrequencyWeight(tA.use_count);
+            const auto tBFrequency = CompletionFrequencyWeight(tB.use_count);
+            if (tAFrequency != tBFrequency)
+            {
+                return tAFrequency > tBFrequency;
+            }
+            if (tA.last_used != tB.last_used)
+            {
+                return tA.last_used > tB.last_used;
+            }
+            if (tA.use_count != tB.use_count)
+            {
+                return tA.use_count > tB.use_count;
+            }
+            return tA.id < tB.id;
         };
-        for (const auto& context : contexts) {
-            if (IsCancelled(cancellation))
+        for (const auto &tContext : arContexts)
+        {
+            if (IsCancelled(tCancellation))
+            {
                 return {};
-            const auto ns = Namespace(key.bytes(), context);
-            const bool completed = Each(
-                [&](const Row& row) {
-                    if (row.ns != ns || IsCancelled(cancellation))
-                        return;
-                    auto item = Decode(row, scratch);
-                    if (!item)
-                        return;
-                    ItemWiper item_wiper{*item};
-                    if (IsCancelled(cancellation))
-                        return;
-                    if (!item->command.starts_with(prefix) || item->command == prefix ||
-                        IsRoutineShellCommand(item->command)) {
-                        Wipe(*item);
+            }
+            const auto tNs = Namespace(m_tKey.bytes(), tContext);
+            const bool bCompleted = Each(
+                [&](const Row &tRow)
+                {
+                    if (tRow.m_tNs != tNs || IsCancelled(tCancellation))
+                    {
                         return;
                     }
-                    const auto duplicate =
-                        contexts.size() > 1
-                            ? std::find_if(results.begin(),
-                                           results.end(),
-                                           [&](const auto& existing) {
-                                               return existing.command == item->command;
-                                           })
-                            : results.end();
-                    const bool replaced = duplicate != results.end();
-                    if (replaced) {
-                        if (!better(*item, *duplicate))
+                    auto tItem = Decode(tRow, tScratch);
+                    if (!tItem)
+                    {
+                        return;
+                    }
+                    TItemWiper tItemWiper{*tItem};
+                    if (IsCancelled(tCancellation))
+                    {
+                        return;
+                    }
+                    if (!tItem->command.starts_with(sPrefix) || tItem->command == sPrefix ||
+                        IsRoutineShellCommand(tItem->command))
+                    {
+                        Wipe(*tItem);
+                        return;
+                    }
+                    const auto tDuplicate = arContexts.size() > 1
+                                                ? std::find_if(arResults.begin(),
+                                                               arResults.end(),
+                                                               [&](const auto &tExisting)
+                                                               {
+                                                                   return tExisting.command == tItem->command;
+                                                               })
+                                                : arResults.end();
+                    const bool bReplaced = tDuplicate != arResults.end();
+                    if (bReplaced)
+                    {
+                        if (!tBetter(*tItem, *tDuplicate))
+                        {
                             return;
-                        Wipe(*duplicate);
-                        *duplicate = std::move(*item);
-                    } else
-                        results.push_back(std::move(*item));
+                        }
+                        Wipe(*tDuplicate);
+                        *tDuplicate = std::move(*tItem);
+                    }
+                    else
+                    {
+                        arResults.push_back(std::move(*tItem));
+                    }
                     // 固定小候选集按插入顺序调整，不为每条命中重新全排序。
-                    for (std::size_t i = results.size();
-                         i > 1 && better(results[i - 1], results[i - 2]);
-                         --i)
-                        std::swap(results[i - 1], results[i - 2]);
+                    for (std::size_t nI = arResults.size(); nI > 1 && tBetter(arResults[nI - 1], arResults[nI - 2]);
+                         --nI)
+                    {
+                        std::swap(arResults[nI - 1], arResults[nI - 2]);
+                    }
                     // 替换跨分区重复项可能改变中间位置；只有这条路径需要完整排序。
-                    if (replaced)
-                        std::sort(results.begin(), results.end(), better);
-                    if (results.size() > limit) {
-                        truncated = true;
-                        Wipe(results.back());
-                        results.pop_back();
+                    if (bReplaced)
+                    {
+                        std::sort(arResults.begin(), arResults.end(), tBetter);
+                    }
+                    if (arResults.size() > nLimit)
+                    {
+                        bTruncated = true;
+                        Wipe(arResults.back());
+                        arResults.pop_back();
                     }
                 },
-                ns,
-                cancellation);
-            if (!completed)
+                tNs,
+                tCancellation);
+            if (!bCompleted)
+            {
                 return {}; // result_wiper 擦除取消前已收集的有界候选。
+            }
         }
         // 缓存失败只降级本轮复用，不能丢弃已经找到的建议。
-        try {
-            SuggestionCache cached;
-            cached.scope = scope;
-            cached.query = query;
-            cached.limit = limit;
-            cached.complete = !truncated;
-            cached.epoch = current_epoch;
-            cached.sequence = current_sequence;
-            cached.sql_changes = sqlite3_total_changes64(db);
-            cached.created = Clock::now();
-            cached.prefix = Encrypt(queue_key.bytes(),
-                                    std::as_bytes(std::span(prefix.data(), prefix.size())),
-                                    "suggestion-prefix-v1");
-            cached.rows.reserve(results.size());
-            cached.bytes = sizeof(SuggestionCache) + cached.scope.capacity() +
-                           cached.query.capacity() + cached.prefix.bytes.capacity() +
-                           cached.rows.capacity() * sizeof(Row);
-            for (const auto& item : results) {
-                auto row = runtime.find(item.id);
-                auto saved = row != runtime.end() ? std::optional<Row>(row->second) : Get(item.id);
-                if (!saved)
+        try
+        {
+            TSuggestionCache tCached;
+            tCached.m_sScope = sScope;
+            tCached.m_tQuery = tQuery;
+            tCached.m_nLimit = nLimit;
+            tCached.m_bComplete = !bTruncated;
+            tCached.m_nEpoch = current_epoch;
+            tCached.m_tSequence = current_sequence;
+            tCached.m_tSqlChanges = sqlite3_total_changes64(m_pDb);
+            tCached.m_tCreated = Clock::now();
+            tCached.m_tPrefix = Encrypt(
+                m_tQueueKey.bytes(), std::as_bytes(std::span(sPrefix.data(), sPrefix.size())), "suggestion-prefix-v1");
+            tCached.m_arRows.reserve(arResults.size());
+            tCached.m_tBytes = sizeof(TSuggestionCache) + tCached.m_sScope.capacity() + tCached.m_tQuery.capacity() +
+                               tCached.m_tPrefix.bytes.capacity() + tCached.m_arRows.capacity() * sizeof(Row);
+            for (const auto &tItem : arResults)
+            {
+                auto tRow = m_tRuntime.find(tItem.id);
+                auto tSaved = tRow != m_tRuntime.end() ? std::optional<Row>(tRow->second) : Get(tItem.id);
+                if (!tSaved)
+                {
                     throw std::runtime_error("history cache row unavailable");
-                cached.bytes += saved->cipher.bytes.capacity() + saved->id.capacity() +
-                                saved->ns.capacity() + saved->server.capacity() + 3;
-                if (cached.bytes > kSuggestionCacheBytes)
+                }
+                tCached.m_tBytes += tSaved->m_tCipher.bytes.capacity() + tSaved->m_sId.capacity() +
+                                    tSaved->m_tNs.capacity() + tSaved->m_tServer.capacity() + 3;
+                if (tCached.m_tBytes > nKSuggestionCacheBytes)
+                {
                     throw std::length_error("history query cache budget");
-                cached.rows.push_back(std::move(*saved));
+                }
+                tCached.m_arRows.push_back(std::move(*tSaved));
             }
-            std::size_t bytes = cached.bytes;
-            for (const auto& old : suggestion_cache)
-                bytes += old.bytes;
-            while (!suggestion_cache.empty() &&
-                   (suggestion_cache.size() >= 4 || bytes > kSuggestionCacheBytes)) {
-                bytes -= suggestion_cache.front().bytes;
-                suggestion_cache.erase(suggestion_cache.begin());
+            std::size_t nBytes = tCached.m_tBytes;
+            for (const auto &tOld : m_arSuggestionCache)
+            {
+                nBytes += tOld.m_tBytes;
             }
-            suggestion_cache.push_back(std::move(cached));
-        } catch (...) {}
-        result_wiper.active = false;
-        return results;
+            while (!m_arSuggestionCache.empty() && (m_arSuggestionCache.size() >= 4 || nBytes > nKSuggestionCacheBytes))
+            {
+                nBytes -= m_arSuggestionCache.front().m_tBytes;
+                m_arSuggestionCache.erase(m_arSuggestionCache.begin());
+            }
+            m_arSuggestionCache.push_back(std::move(tCached));
+        }
+        catch (...)
+        {
+        }
+        tResultWiper.m_bActive = false;
+        return arResults;
     }
-    CommandHistoryPage Page(const CommandHistoryFilter& filter,
-                            const std::vector<HistoryContext>& contexts,
-                            const std::string& search,
-                            std::size_t offset,
-                            std::size_t limit) {
+    CommandHistoryPage Page(const CommandHistoryFilter &tFilter,
+                            const std::vector<HistoryContext> &arContexts,
+                            const std::string &sSearch,
+                            std::size_t nOffset,
+                            std::size_t nLimit)
+    {
         // 管理查询是低频操作；先提交有界批次，使分页总数严格遵守持久化配额。
         FlushRows();
-        struct Match {
-            std::string id;
-            std::int64_t time;
-            std::uint64_t count;
+        struct Match
+        {
+            std::string m_sId;
+            std::int64_t m_nTime;
+            std::uint64_t m_nCount;
         };
-        std::vector<Match> matches;
-        SecureBuffer scratch;
-        Each([&](const Row& row) {
-            auto item = Decode(row, scratch);
-            if (!item)
-                return;
-            ItemWiper item_wiper{*item};
-            const bool match =
-                (contexts.empty() ||
-                 std::find(contexts.begin(), contexts.end(), item->context) != contexts.end()) &&
-                (filter.server_id.empty() || item->context.server_id == filter.server_id) &&
-                (filter.username.empty() || item->context.username == filter.username) &&
-                (filter.shell.empty() || item->context.shell == filter.shell) &&
-                (search.empty() || item->command.find(search) != std::string::npos);
-            if (match)
-                matches.push_back({row.id, row.last_used, row.count});
-            Wipe(*item);
-        });
-        std::sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
-            if (a.time != b.time)
-                return a.time > b.time;
-            if (a.count != b.count)
-                return a.count > b.count;
-            return a.id < b.id;
-        });
-        CommandHistoryPage result;
-        ItemsWiper result_wiper{result.items};
-        result.total = matches.size();
-        const auto start = std::min(offset, matches.size());
-        const auto end =
-            start + std::min(matches.size() - start, std::min<std::size_t>(limit, 100));
-        for (auto i = start; i < end; ++i) {
-            std::optional<Row> row;
-            if (auto found = runtime.find(matches[i].id); found != runtime.end())
-                row = found->second;
+        std::vector<Match> arMatches;
+        SecureBuffer tScratch;
+        Each(
+            [&](const Row &tRow)
+            {
+                auto tItem = Decode(tRow, tScratch);
+                if (!tItem)
+                {
+                    return;
+                }
+                TItemWiper tItemWiper{*tItem};
+                const bool bMatch =
+                    (arContexts.empty() ||
+                     std::find(arContexts.begin(), arContexts.end(), tItem->context) != arContexts.end()) &&
+                    (tFilter.server_id.empty() || tItem->context.server_id == tFilter.server_id) &&
+                    (tFilter.username.empty() || tItem->context.username == tFilter.username) &&
+                    (tFilter.shell.empty() || tItem->context.shell == tFilter.shell) &&
+                    (sSearch.empty() || tItem->command.find(sSearch) != std::string::npos);
+                if (bMatch)
+                {
+                    arMatches.push_back({tRow.m_sId, tRow.m_nLastUsed, tRow.m_nCount});
+                }
+                Wipe(*tItem);
+            });
+        std::sort(arMatches.begin(),
+                  arMatches.end(),
+                  [](const Match &tA, const Match &tB)
+                  {
+                      if (tA.m_nTime != tB.m_nTime)
+                      {
+                          return tA.m_nTime > tB.m_nTime;
+                      }
+                      if (tA.m_nCount != tB.m_nCount)
+                      {
+                          return tA.m_nCount > tB.m_nCount;
+                      }
+                      return tA.m_sId < tB.m_sId;
+                  });
+        CommandHistoryPage tResult;
+        TItemsWiper tResultWiper{tResult.items};
+        tResult.total = arMatches.size();
+        const auto tStart = std::min(nOffset, arMatches.size());
+        const auto tEnd = tStart + std::min(arMatches.size() - tStart, std::min<std::size_t>(nLimit, 100));
+        for (auto tI = tStart; tI < tEnd; ++tI)
+        {
+            std::optional<Row> tRow;
+            if (auto tFound = m_tRuntime.find(arMatches[tI].m_sId); tFound != m_tRuntime.end())
+            {
+                tRow = tFound->second;
+            }
             else
-                row = Get(matches[i].id);
-            if (row)
-                if (auto item = Decode(*row, scratch))
-                    result.items.push_back(std::move(*item));
+            {
+                tRow = Get(arMatches[tI].m_sId);
+            }
+            if (tRow)
+            {
+                if (auto tItem = Decode(*tRow, tScratch))
+                {
+                    tResult.items.push_back(std::move(*tItem));
+                }
+            }
         }
-        result_wiper.active = false;
-        return result;
+        tResultWiper.m_bActive = false;
+        return tResult;
     }
-    StorageStatus Rotate() {
-        if (storage_paused)
+    StorageStatus Rotate()
+    {
+        if (m_bStoragePaused)
+        {
             return Error(StorageErrc::io_error, L"历史存储提交结果不确定，请重启后重试。");
-        if (!persist_key)
-            return Error(StorageErrc::unsupported,
-                         L"未配置历史密钥保存接口，无法安全清空全部历史。");
+        }
+        if (!m_tPersistKey)
+        {
+            return Error(StorageErrc::unsupported, L"未配置历史密钥保存接口，无法安全清空全部历史。");
+        }
         SecureBuffer next(kKeyBytes), ring(kKeyBytes * 2);
         randombytes_buf(next.bytes().data(), next.size());
-        std::memcpy(ring.bytes().data(), key.bytes().data(), kKeyBytes);
+        std::memcpy(ring.bytes().data(), m_tKey.bytes().data(), kKeyBytes);
         std::memcpy(ring.bytes().data() + kKeyBytes, next.bytes().data(), kKeyBytes);
         // 两槽临时密钥环与库内 active_key_id 配合，使任意崩溃点均可选择正确密钥。
-        auto saved = persist_key(std::string(kVaultKeyName), ring.bytes());
-        if (!saved)
-            return saved;
-        bool committing = false;
-        try {
-            Sql(db, "BEGIN IMMEDIATE");
-            Sql(db, "DELETE FROM history");
-            Statement active(db,
-                             "INSERT OR REPLACE INTO meta(key,value) VALUES('active_key_id',?)");
-            active.Text(1, Digest(next.bytes(), "key-id-v1", {}));
-            active.Next();
-            committing = true;
-            Sql(db, "COMMIT");
-        } catch (...) {
-            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        auto tSaved = m_tPersistKey(std::string(kVaultKeyName), ring.bytes());
+        if (!tSaved)
+        {
+            return tSaved;
+        }
+        bool bCommitting = false;
+        try
+        {
+            Sql(m_pDb, "BEGIN IMMEDIATE");
+            Sql(m_pDb, "DELETE FROM history");
+            TStatement tActive(m_pDb, "INSERT OR REPLACE INTO meta(key,value) VALUES('active_key_id',?)");
+            tActive.Text(1, Digest(next.bytes(), "key-id-v1", {}));
+            tActive.Next();
+            bCommitting = true;
+            Sql(m_pDb, "COMMIT");
+        }
+        catch (...)
+        {
+            sqlite3_exec(m_pDb, "ROLLBACK", nullptr, nullptr, nullptr);
             // I/O 错误可能使 COMMIT 结果不确定，不能擅自删掉新槽。重开时由库内
             // active_key_id 选择 old/new；当前实例宁可停用历史，也不带错密钥继续写。
-            storage_paused = committing;
+            m_bStoragePaused = bCommitting;
             throw;
         }
-        pending.clear();
-        runtime.clear();
-        runtime_bytes = 0;
-        pending_cleanup_servers.clear();
-        pending_prune_allowed.reset();
-        removed_persistent_servers.clear();
-        cleanup_deadline = Clock::time_point::max();
-        deadline = Clock::time_point::max();
-        retry_not_before = Clock::time_point::min();
-        key = std::move(next);
-        saved = persist_key(std::string(kVaultKeyName), key.bytes());
-        if (!saved)
-            return saved; // 已逻辑清空，但旧槽未能移除；明确报错，不假称已完成密钥销毁。
-        sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+        m_arPending.clear();
+        m_tRuntime.clear();
+        m_nRuntimeBytes = 0;
+        m_arPendingCleanupServers.clear();
+        m_arPendingPruneAllowed.reset();
+        m_arRemovedPersistentServers.clear();
+        m_tCleanupDeadline = Clock::time_point::max();
+        m_tDeadline = Clock::time_point::max();
+        m_tRetryNotBefore = Clock::time_point::min();
+        m_tKey = std::move(next);
+        tSaved = m_tPersistKey(std::string(kVaultKeyName), m_tKey.bytes());
+        if (!tSaved)
+        {
+            return tSaved; // 已逻辑清空，但旧槽未能移除；明确报错，不假称已完成密钥销毁。
+        }
+        sqlite3_wal_checkpoint_v2(m_pDb, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
         return StorageStatus::Ok();
     }
 };
 
-CommandHistoryService::CommandHistoryService(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-CommandHistoryService::~CommandHistoryService() {
+CommandHistoryService::CommandHistoryService(std::unique_ptr<Impl> pImpl) : m_pImpl(std::move(pImpl))
+{
+}
+CommandHistoryService::~CommandHistoryService()
+{
     Shutdown();
 }
 
-StorageResult<std::shared_ptr<CommandHistoryService>> CommandHistoryService::Open(
-    const std::filesystem::path& path, storage::Vault& vault, KeyPersistence persist_key) {
+StorageResult<std::shared_ptr<CommandHistoryService>>
+CommandHistoryService::Open(const std::filesystem::path &sPath, storage::Vault &tVault, KeyPersistence tPersistKey)
+{
     using Result = StorageResult<std::shared_ptr<CommandHistoryService>>;
-    SensitiveOperationScope sensitive;
-    try {
+    SensitiveOperationScope tSensitive;
+    try
+    {
         if (sodium_init() < 0)
+        {
             return Result::Failure(Error(StorageErrc::backend_error, L"历史加密初始化失败。"));
-        if (path.empty())
+        }
+        if (sPath.empty())
+        {
             return Result::Failure(Error(StorageErrc::invalid_argument, L"历史数据库路径为空。"));
-        if (!path.parent_path().empty())
-            std::filesystem::create_directories(path.parent_path());
-        auto impl = std::make_unique<Impl>();
-        if (sqlite3_open16(path.c_str(), &impl->db) != SQLITE_OK)
+        }
+        if (!sPath.parent_path().empty())
+        {
+            std::filesystem::create_directories(sPath.parent_path());
+        }
+        auto tImpl = std::make_unique<Impl>();
+        if (sqlite3_open16(sPath.c_str(), &tImpl->m_pDb) != SQLITE_OK)
+        {
             return Result::Failure(Error(StorageErrc::io_error, L"无法打开终端历史数据库。"));
+        }
         // 正常加密行不超过 48 KiB；损坏数据库的超长记录应返回错误而不是占尽内存。
-        sqlite3_limit(impl->db, SQLITE_LIMIT_LENGTH, 128 * 1024);
-        sqlite3_limit(impl->db, SQLITE_LIMIT_SQL_LENGTH, 16 * 1024);
-        sqlite3_busy_timeout(impl->db, 500);
-        Sql(impl->db,
+        sqlite3_limit(tImpl->m_pDb, SQLITE_LIMIT_LENGTH, 128 * 1024);
+        sqlite3_limit(tImpl->m_pDb, SQLITE_LIMIT_SQL_LENGTH, 16 * 1024);
+        sqlite3_busy_timeout(tImpl->m_pDb, 500);
+        Sql(tImpl->m_pDb,
             "PRAGMA trusted_schema=OFF;PRAGMA secure_delete=ON;PRAGMA journal_mode=WAL;"
             "PRAGMA synchronous=FULL;PRAGMA cache_size=-256;PRAGMA mmap_size=0;"
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value "
@@ -1422,699 +1890,896 @@ StorageResult<std::shared_ptr<CommandHistoryService>> CommandHistoryService::Ope
             "CREATE INDEX IF NOT EXISTS history_ns ON history(ns,last_used);"
             "CREATE INDEX IF NOT EXISTS history_recency ON history(last_used,id);"
             "CREATE INDEX IF NOT EXISTS history_server ON history(server)");
-        std::string active_id;
+        std::string sActiveId;
         {
-            Statement active(impl->db, "SELECT value FROM meta WHERE key='active_key_id'");
-            if (active.Next())
-                active_id = active.Text(0);
-        }
-        bool has_rows = false;
-        {
-            Statement rows(impl->db, "SELECT 1 FROM history LIMIT 1");
-            has_rows = rows.Next();
-        }
-        if (has_rows && active_id.empty())
-            return Result::Failure(Error(StorageErrc::corrupt_data, L"终端历史缺少密钥标识。"));
-        auto stored = vault.Get(std::string(kVaultKeyName));
-        if (!stored) {
-            if (stored.status().code != StorageErrc::not_found || has_rows || !active_id.empty())
-                return Result::Failure(
-                    Error(StorageErrc::locked, L"终端历史密钥缺失或保险库未解锁。"));
-            SecureBuffer created(kKeyBytes);
-            randombytes_buf(created.bytes().data(), created.size());
-            auto saved = persist_key ? persist_key(std::string(kVaultKeyName), created.bytes())
-                                     : vault.Put(std::string(kVaultKeyName), created.bytes());
-            if (!saved)
-                return Result::Failure(std::move(saved));
-            impl->key = std::move(created);
-        } else {
-            auto secret = std::move(stored).value();
-            if (secret.size() != kKeyBytes && secret.size() != kKeyBytes * 2)
-                return Result::Failure(Error(StorageErrc::corrupt_data, L"终端历史密钥格式无效。"));
-            std::optional<std::size_t> chosen;
-            for (std::size_t offset = 0; offset < secret.size(); offset += kKeyBytes)
-                if (active_id.empty() ||
-                    Digest(secret.bytes().subspan(offset, kKeyBytes), "key-id-v1", {}) == active_id)
-                    chosen = offset;
-            if (!chosen)
-                return Result::Failure(
-                    Error(StorageErrc::authentication_failed, L"终端历史密钥与数据库不匹配。"));
-            impl->key = SecureBuffer(kKeyBytes);
-            std::memcpy(impl->key.bytes().data(), secret.bytes().data() + *chosen, kKeyBytes);
-            if (secret.size() == kKeyBytes * 2 && persist_key) {
-                auto saved = persist_key(std::string(kVaultKeyName), impl->key.bytes());
-                if (!saved)
-                    impl->diagnostic = saved;
+            TStatement tActive(tImpl->m_pDb, "SELECT value FROM meta WHERE key='active_key_id'");
+            if (tActive.Next())
+            {
+                sActiveId = tActive.Text(0);
             }
         }
-        if (active_id.empty()) {
-            if (has_rows)
-                return Result::Failure(Error(StorageErrc::corrupt_data, L"终端历史缺少密钥标识。"));
-            Statement active(impl->db, "INSERT INTO meta(key,value) VALUES('active_key_id',?)");
-            active.Text(1, Digest(impl->key.bytes(), "key-id-v1", {}));
-            active.Next();
+        bool bHasRows = false;
+        {
+            TStatement tRows(tImpl->m_pDb, "SELECT 1 FROM history LIMIT 1");
+            bHasRows = tRows.Next();
         }
-        impl->persist_key = std::move(persist_key);
-        impl->queue_key = SecureBuffer(kKeyBytes);
-        randombytes_buf(impl->queue_key.bytes().data(), impl->queue_key.size());
-        auto service =
-            std::shared_ptr<CommandHistoryService>(new CommandHistoryService(std::move(impl)));
+        if (bHasRows && sActiveId.empty())
+        {
+            return Result::Failure(Error(StorageErrc::corrupt_data, L"终端历史缺少密钥标识。"));
+        }
+        auto tStored = tVault.Get(std::string(kVaultKeyName));
+        if (!tStored)
+        {
+            if (tStored.status().code != StorageErrc::not_found || bHasRows || !sActiveId.empty())
+            {
+                return Result::Failure(Error(StorageErrc::locked, L"终端历史密钥缺失或保险库未解锁。"));
+            }
+            SecureBuffer tCreated(kKeyBytes);
+            randombytes_buf(tCreated.bytes().data(), tCreated.size());
+            auto tSaved = tPersistKey ? tPersistKey(std::string(kVaultKeyName), tCreated.bytes())
+                                      : tVault.Put(std::string(kVaultKeyName), tCreated.bytes());
+            if (!tSaved)
+            {
+                return Result::Failure(std::move(tSaved));
+            }
+            tImpl->m_tKey = std::move(tCreated);
+        }
+        else
+        {
+            auto tSecret = std::move(tStored).value();
+            if (tSecret.size() != kKeyBytes && tSecret.size() != kKeyBytes * 2)
+            {
+                return Result::Failure(Error(StorageErrc::corrupt_data, L"终端历史密钥格式无效。"));
+            }
+            std::optional<std::size_t> nChosen;
+            for (std::size_t nOffset = 0; nOffset < tSecret.size(); nOffset += kKeyBytes)
+            {
+                if (sActiveId.empty() ||
+                    Digest(tSecret.bytes().subspan(nOffset, kKeyBytes), "key-id-v1", {}) == sActiveId)
+                {
+                    nChosen = nOffset;
+                }
+            }
+            if (!nChosen)
+            {
+                return Result::Failure(Error(StorageErrc::authentication_failed, L"终端历史密钥与数据库不匹配。"));
+            }
+            tImpl->m_tKey = SecureBuffer(kKeyBytes);
+            std::memcpy(tImpl->m_tKey.bytes().data(), tSecret.bytes().data() + *nChosen, kKeyBytes);
+            if (tSecret.size() == kKeyBytes * 2 && tPersistKey)
+            {
+                auto tSaved = tPersistKey(std::string(kVaultKeyName), tImpl->m_tKey.bytes());
+                if (!tSaved)
+                {
+                    tImpl->m_tDiagnostic = tSaved;
+                }
+            }
+        }
+        if (sActiveId.empty())
+        {
+            if (bHasRows)
+            {
+                return Result::Failure(Error(StorageErrc::corrupt_data, L"终端历史缺少密钥标识。"));
+            }
+            TStatement tActive(tImpl->m_pDb, "INSERT INTO meta(key,value) VALUES('active_key_id',?)");
+            tActive.Text(1, Digest(tImpl->m_tKey.bytes(), "key-id-v1", {}));
+            tActive.Next();
+        }
+        tImpl->m_tPersistKey = std::move(tPersistKey);
+        tImpl->m_tQueueKey = SecureBuffer(kKeyBytes);
+        randombytes_buf(tImpl->m_tQueueKey.bytes().data(), tImpl->m_tQueueKey.size());
+        auto tService = std::shared_ptr<CommandHistoryService>(new CommandHistoryService(std::move(tImpl)));
         // 打开/校验密钥本身不占用常驻线程；第一次真正入队才创建历史worker。
-        sqlite3_db_release_memory(service->impl_->db);
-        return Result::Success(std::move(service));
-    } catch (...) {
+        sqlite3_db_release_memory(tService->m_pImpl->m_pDb);
+        return Result::Success(std::move(tService));
+    }
+    catch (...)
+    {
         return Result::Failure(Error(StorageErrc::io_error, L"终端历史不可用，终端连接不受影响。"));
     }
 }
 
-void CommandHistoryService::SetPreferences(CommandHistoryPreferences preferences) {
+void CommandHistoryService::SetPreferences(CommandHistoryPreferences tPreferences)
+{
     {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping || (impl_->prefs.enabled == preferences.enabled &&
-                                impl_->prefs.persist == preferences.persist))
+        std::lock_guard tLock(m_pImpl->mutex);
+        if (m_pImpl->m_bStopping ||
+            (m_pImpl->m_tPrefs.enabled == tPreferences.enabled && m_pImpl->m_tPrefs.persist == tPreferences.persist))
+        {
             return;
-        impl_->prefs = preferences;
-        ++impl_->epoch;
+        }
+        m_pImpl->m_tPrefs = tPreferences;
+        ++m_pImpl->m_nEpoch;
         // 已退场说明没有待落盘批次；关闭功能不应反而创建一个空闲工作线程。
-        if (impl_->worker_running && impl_->jobs.size() < 4096)
-            impl_->jobs.emplace_back([impl = impl_.get()] {
-                // 设置只影响之后接收的命令。此前已经确认的命令按原 persist 快照落盘，
-                // 运行期历史也保留；只有显式删除/清空才销毁已有历史。
-                impl->FlushRows();
+        if (m_pImpl->m_bWorkerRunning && m_pImpl->m_arJobs.size() < 4096)
+        {
+            m_pImpl->m_arJobs.emplace_back(
+                [tImpl = m_pImpl.get()]
+                {
+                    // 设置只影响之后接收的命令。此前已经确认的命令按原 persist 快照落盘，
+                    // 运行期历史也保留；只有显式删除/清空才销毁已有历史。
+                    tImpl->FlushRows();
+                });
+        }
+    }
+    m_pImpl->changed.notify_one();
+}
+CommandHistoryPreferences CommandHistoryService::preferences() const
+{
+    std::lock_guard tLock(m_pImpl->mutex);
+    return m_pImpl->m_tPrefs;
+}
+StorageStatus CommandHistoryService::status() const
+{
+    std::lock_guard tLock(m_pImpl->mutex);
+    return m_pImpl->m_tDiagnostic;
+}
+std::uint64_t CommandHistoryService::revision() const
+{
+    std::lock_guard tLock(m_pImpl->mutex);
+    return m_pImpl->m_nEpoch;
+}
+
+bool CommandHistoryService::IsRecordable(std::string_view sCommand) noexcept
+{
+    // 内容按用户原文保留；前导空白是显式“不收集”手势，不猜测参数是否敏感。
+    return !sCommand.empty() && sCommand.size() <= kMaximumCommandBytes && ValidHistoryText(sCommand, true) &&
+           !IsRoutineShellCommand(sCommand);
+}
+
+bool CommandHistoryService::Record(HistoryContext tContext, std::string cwd, std::string command, StatusCallback tDone)
+{
+    Impl::TWorkerReaper tReap{*m_pImpl};
+    SensitiveOperationScope tSensitive;
+    TextWiper cwd_wiper{cwd}, command_wiper{command};
+    if (!ValidContext(tContext) || cwd.size() > 32768 || !ValidHistoryText(cwd) || !IsRecordable(command))
+    {
+        Wipe(command);
+        Wipe(cwd);
+        if (!tDone)
+        {
+            std::lock_guard tLock(m_pImpl->mutex);
+            return !m_pImpl->m_bStopping; // 被过滤的导航命令没有回调，也没有理由唤醒历史worker。
+        }
+        return m_pImpl->Enqueue(
+            [tDone = std::move(tDone)]() mutable
+            {
+                Deliver(tDone, StorageStatus::Ok());
             });
     }
-    impl_->changed.notify_one();
-}
-CommandHistoryPreferences CommandHistoryService::preferences() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->prefs;
-}
-StorageStatus CommandHistoryService::status() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->diagnostic;
-}
-std::uint64_t CommandHistoryService::revision() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->epoch;
-}
-
-bool CommandHistoryService::IsRecordable(std::string_view command) noexcept {
-    // 内容按用户原文保留；前导空白是显式“不收集”手势，不猜测参数是否敏感。
-    return !command.empty() && command.size() <= kMaximumCommandBytes &&
-           ValidHistoryText(command, true) && !IsRoutineShellCommand(command);
-}
-
-bool CommandHistoryService::Record(HistoryContext context,
-                                   std::string cwd,
-                                   std::string command,
-                                   StatusCallback done) {
-    Impl::WorkerReaper reap{*impl_};
-    SensitiveOperationScope sensitive;
-    TextWiper cwd_wiper{cwd}, command_wiper{command};
-    if (!ValidContext(context) || cwd.size() > 32768 || !ValidHistoryText(cwd) ||
-        !IsRecordable(command)) {
-        Wipe(command);
-        Wipe(cwd);
-        if (!done) {
-            std::lock_guard lock(impl_->mutex);
-            return !impl_->stopping; // 被过滤的导航命令没有回调，也没有理由唤醒历史worker。
-        }
-        return impl_->Enqueue([done = std::move(done)]() mutable {
-            Deliver(done, StorageStatus::Ok());
-        });
-    }
-    try {
-        struct Packet {
-            Cipher cipher;
-            std::string context, server;
-            std::uint64_t policy{}, generation{}, sequence{};
-            std::int64_t time{};
-            bool persistent{};
+    try
+    {
+        struct TPacket
+        {
+            TCipher m_tCipher;
+            std::string m_sContext, m_tServer;
+            std::uint64_t m_nPolicy{};
+            std::uint64_t m_tGeneration{};
+            std::uint64_t m_tSequence{};
+            std::int64_t m_nTime{};
+            bool m_bPersistent{};
         };
-        auto packet = std::make_shared<Packet>();
-        CommandHistoryItem item;
-        ItemWiper item_wiper{item};
-        item.context = std::move(context);
+        auto tPacket = std::make_shared<TPacket>();
+        CommandHistoryItem tItem;
+        TItemWiper tItemWiper{tItem};
+        tItem.context = std::move(tContext);
         // Copy before wiping the parameter, including its SSO bytes; a move
         // leaves the source size zero without proving its inline bytes erased.
-        item.cwd = cwd;
-        item.command = command;
+        tItem.cwd = cwd;
+        tItem.command = command;
         Wipe(cwd);
         Wipe(command);
-        auto plain = Serialize(item);
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping || !impl_->prefs.enabled ||
-            impl_->removed_servers.contains(impl_->ServerKey(item.context.server_id))) {
-            Wipe(item);
-            if (impl_->stopping || (done && impl_->jobs.size() >= 4096))
+        auto tPlain = Serialize(tItem);
+        std::lock_guard tLock(m_pImpl->mutex);
+        if (m_pImpl->m_bStopping || !m_pImpl->m_tPrefs.enabled ||
+            m_pImpl->m_arRemovedServers.contains(m_pImpl->ServerKey(tItem.context.server_id)))
+        {
+            Wipe(tItem);
+            if (m_pImpl->m_bStopping || (tDone && m_pImpl->m_arJobs.size() >= 4096))
+            {
                 return false;
-            if (done) {
-                if (!impl_->EnsureWorkerLocked())
+            }
+            if (tDone)
+            {
+                if (!m_pImpl->EnsureWorkerLocked())
+                {
                     return false;
-                impl_->jobs.emplace_back([done = std::move(done)]() mutable {
-                    Deliver(done, StorageStatus::Ok());
-                });
-                impl_->changed.notify_one();
+                }
+                m_pImpl->m_arJobs.emplace_back(
+                    [tDone = std::move(tDone)]() mutable
+                    {
+                        Deliver(tDone, StorageStatus::Ok());
+                    });
+                m_pImpl->changed.notify_one();
             }
             return true;
         }
-        packet->context = impl_->ContextKey(item.context);
-        packet->server = impl_->ServerKey(item.context.server_id);
-        packet->policy = impl_->policy_epoch;
-        packet->generation = impl_->context_epochs[packet->context];
-        packet->sequence = ++impl_->sequence;
-        packet->time = Now();
-        packet->persistent = impl_->prefs.persist;
-        packet->cipher = Encrypt(impl_->queue_key.bytes(), plain.bytes(), "queued-history-v1");
-        Wipe(item);
-        const auto bytes = packet->cipher.bytes.size();
-        if (impl_->jobs.size() >= 4096 || impl_->queued_bytes + bytes > kMaximumCacheBytes ||
-            !impl_->EnsureWorkerLocked()) {
-            impl_->diagnostic =
-                Error(StorageErrc::backend_error, L"终端历史队列已满，已跳过本条记录。");
+        tPacket->m_sContext = m_pImpl->ContextKey(tItem.context);
+        tPacket->m_tServer = m_pImpl->ServerKey(tItem.context.server_id);
+        tPacket->m_nPolicy = m_pImpl->m_nPolicyEpoch;
+        tPacket->m_tGeneration = m_pImpl->m_arContextEpochs[tPacket->m_sContext];
+        tPacket->m_tSequence = ++m_pImpl->m_tSequence;
+        tPacket->m_nTime = Now();
+        tPacket->m_bPersistent = m_pImpl->m_tPrefs.persist;
+        tPacket->m_tCipher = Encrypt(m_pImpl->m_tQueueKey.bytes(), tPlain.bytes(), "queued-history-v1");
+        Wipe(tItem);
+        const auto tBytes = tPacket->m_tCipher.bytes.size();
+        if (m_pImpl->m_arJobs.size() >= 4096 || m_pImpl->m_nQueuedBytes + tBytes > kMaximumCacheBytes ||
+            !m_pImpl->EnsureWorkerLocked())
+        {
+            m_pImpl->m_tDiagnostic = Error(StorageErrc::backend_error, L"终端历史队列已满，已跳过本条记录。");
             return false;
         }
-        impl_->jobs.emplace_back(
-            [impl = impl_.get(), packet, done = std::move(done), bytes]() mutable {
-                StorageStatus result;
-                try {
-                    std::unique_lock guard(impl->mutex);
-                    impl->queued_bytes -= bytes;
-                    const bool current =
-                        packet->policy == impl->policy_epoch &&
-                        packet->generation == impl->context_epochs[packet->context] &&
-                        !impl->removed_servers.contains(packet->server);
-                    if (!current) {
-                        guard.unlock();
-                        Deliver(done, StorageStatus::Ok());
+        m_pImpl->m_arJobs.emplace_back(
+            [tImpl = m_pImpl.get(), tPacket, tDone = std::move(tDone), tBytes]() mutable
+            {
+                StorageStatus tResult;
+                try
+                {
+                    std::unique_lock tGuard(tImpl->mutex);
+                    tImpl->m_nQueuedBytes -= tBytes;
+                    const bool bCurrent = tPacket->m_nPolicy == tImpl->m_nPolicyEpoch &&
+                                          tPacket->m_tGeneration == tImpl->m_arContextEpochs[tPacket->m_sContext] &&
+                                          !tImpl->m_arRemovedServers.contains(tPacket->m_tServer);
+                    if (!bCurrent)
+                    {
+                        tGuard.unlock();
+                        Deliver(tDone, StorageStatus::Ok());
                         return;
                     }
-                    auto decoded =
-                        Decrypt(impl->queue_key.bytes(), packet->cipher, "queued-history-v1");
-                    CommandHistoryItem decoded_item;
-                    ItemWiper decoded_wiper{decoded_item};
-                    if (!decoded ||
-                        !Deserialize(decoded->bytes().first(packet->cipher.bytes.size() - 16),
-                                     decoded_item))
+                    auto tDecoded = Decrypt(tImpl->m_tQueueKey.bytes(), tPacket->m_tCipher, "queued-history-v1");
+                    CommandHistoryItem tDecodedItem;
+                    TItemWiper tDecodedWiper{tDecodedItem};
+                    if (!tDecoded ||
+                        !Deserialize(tDecoded->bytes().first(tPacket->m_tCipher.bytes.size() - 16), tDecodedItem))
+                    {
                         throw std::runtime_error("history queue decode");
-                    decoded_item.last_used = packet->time;
-                    const auto id = Dedup(impl->key.bytes(), decoded_item);
-                    const auto tombstone = impl->tombstones.find(id);
-                    const bool deleted = tombstone != impl->tombstones.end() &&
-                                         packet->sequence <= tombstone->second;
-                    guard.unlock();
-                    if (!deleted)
-                        impl->Accept(std::move(decoded_item), packet->persistent);
+                    }
+                    tDecodedItem.last_used = tPacket->m_nTime;
+                    const auto tId = Dedup(tImpl->m_tKey.bytes(), tDecodedItem);
+                    const auto tTombstone = tImpl->m_arTombstones.find(tId);
+                    const bool bDeleted =
+                        tTombstone != tImpl->m_arTombstones.end() && tPacket->m_tSequence <= tTombstone->second;
+                    tGuard.unlock();
+                    if (!bDeleted)
+                    {
+                        tImpl->Accept(std::move(tDecodedItem), tPacket->m_bPersistent);
+                    }
                     else
-                        Wipe(decoded_item);
-                } catch (...) {
-                    result =
-                        Error(StorageErrc::io_error, L"未能保存终端历史，本次终端操作不受影响。");
-                    impl->Diagnostic(result);
+                    {
+                        Wipe(tDecodedItem);
+                    }
                 }
-                Deliver(done, std::move(result));
+                catch (...)
+                {
+                    tResult = Error(StorageErrc::io_error, L"未能保存终端历史，本次终端操作不受影响。");
+                    tImpl->Diagnostic(tResult);
+                }
+                Deliver(tDone, std::move(tResult));
             });
-        impl_->queued_bytes += bytes;
-        impl_->changed.notify_one();
+        m_pImpl->m_nQueuedBytes += tBytes;
+        m_pImpl->changed.notify_one();
         return true;
-    } catch (...) {
+    }
+    catch (...)
+    {
         Wipe(command);
         Wipe(cwd);
-        impl_->Diagnostic(Error(StorageErrc::backend_error, L"终端历史采集失败。"));
+        m_pImpl->Diagnostic(Error(StorageErrc::backend_error, L"终端历史采集失败。"));
         return false;
     }
 }
 
-bool CommandHistoryService::Suggest(HistoryContext context,
+bool CommandHistoryService::Suggest(HistoryContext tContext,
                                     std::string cwd,
                                     std::string prefix,
-                                    ItemsCallback done,
-                                    std::size_t limit,
-                                    SuggestionCancellation cancellation) {
+                                    ItemsCallback tDone,
+                                    std::size_t nLimit,
+                                    SuggestionCancellation tCancellation)
+{
+    TextWiper cwd_wiper{cwd}, prefix_wiper{prefix};
+    return SuggestContexts({std::move(tContext)}, cwd, prefix, std::move(tDone), nLimit, std::move(tCancellation));
+}
+bool CommandHistoryService::Suggest(HistorySuggestionScope tScope,
+                                    std::string cwd,
+                                    std::string prefix,
+                                    ItemsCallback tDone,
+                                    std::size_t nLimit,
+                                    SuggestionCancellation tCancellation)
+{
     TextWiper cwd_wiper{cwd}, prefix_wiper{prefix};
     return SuggestContexts(
-        {std::move(context)}, cwd, prefix, std::move(done), limit, std::move(cancellation));
+        ScopeContexts(std::move(tScope)), cwd, prefix, std::move(tDone), nLimit, std::move(tCancellation));
 }
-bool CommandHistoryService::Suggest(HistorySuggestionScope scope,
-                                    std::string cwd,
-                                    std::string prefix,
-                                    ItemsCallback done,
-                                    std::size_t limit,
-                                    SuggestionCancellation cancellation) {
-    TextWiper cwd_wiper{cwd}, prefix_wiper{prefix};
-    return SuggestContexts(ScopeContexts(std::move(scope)),
-                           cwd,
-                           prefix,
-                           std::move(done),
-                           limit,
-                           std::move(cancellation));
-}
-bool CommandHistoryService::SuggestContexts(std::vector<HistoryContext> contexts,
-                                            const std::string& cwd,
-                                            const std::string& prefix,
-                                            ItemsCallback done,
-                                            std::size_t limit,
-                                            SuggestionCancellation cancellation) {
-    if (IsCancelled(cancellation) || contexts.empty() ||
-        !std::all_of(contexts.begin(), contexts.end(), ValidContext) || cwd.size() > 32768 ||
-        prefix.size() > kMaximumCommandBytes) {
-        return impl_->Enqueue(
-            [done = std::move(done), cancellation = std::move(cancellation)]() mutable {
-                if (IsCancelled(cancellation))
-                    Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+bool CommandHistoryService::SuggestContexts(std::vector<HistoryContext> arContexts,
+                                            const std::string &sCwd,
+                                            const std::string &sPrefix,
+                                            ItemsCallback tDone,
+                                            std::size_t nLimit,
+                                            SuggestionCancellation tCancellation)
+{
+    if (IsCancelled(tCancellation) || arContexts.empty() ||
+        !std::all_of(arContexts.begin(), arContexts.end(), ValidContext) || sCwd.size() > 32768 ||
+        sPrefix.size() > kMaximumCommandBytes)
+    {
+        return m_pImpl->Enqueue(
+            [tDone = std::move(tDone), tCancellation = std::move(tCancellation)]() mutable
+            {
+                if (IsCancelled(tCancellation))
+                {
+                    Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
+                }
                 else
-                    Deliver(done, StorageResult<std::vector<CommandHistoryItem>>::Success({}));
+                {
+                    Deliver(tDone, StorageResult<std::vector<CommandHistoryItem>>::Success({}));
+                }
             });
     }
-    std::uint64_t epoch;
+    std::uint64_t nEpoch;
     {
-        std::lock_guard lock(impl_->mutex);
-        epoch = impl_->epoch;
+        std::lock_guard tLock(m_pImpl->mutex);
+        nEpoch = m_pImpl->m_nEpoch;
     }
-    auto crowded = [impl = impl_.get(), done, epoch, cancellation]() mutable {
-        if (!IsCancelled(cancellation) && impl->Current(epoch))
-            Deliver(done, StorageResult<std::vector<CommandHistoryItem>>::Success({}));
+    auto tCrowded = [tImpl = m_pImpl.get(), tDone, nEpoch, tCancellation]() mutable
+    {
+        if (!IsCancelled(tCancellation) && tImpl->Current(nEpoch))
+        {
+            Deliver(tDone, StorageResult<std::vector<CommandHistoryItem>>::Success({}));
+        }
         else
-            Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+        {
+            Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
+        }
     };
-    auto query = std::make_shared<QueryText>();
-    query->cwd = cwd;
-    query->text = prefix;
-    return impl_->Enqueue(
-        [impl = impl_.get(),
-         contexts = std::move(contexts),
-         query = std::move(query),
-         done = std::move(done),
-         cancellation = std::move(cancellation),
-         epoch,
-         limit]() mutable {
+    auto tQuery = std::make_shared<TQueryText>();
+    tQuery->m_sCwd = sCwd;
+    tQuery->text = sPrefix;
+    return m_pImpl->Enqueue(
+        [tImpl = m_pImpl.get(),
+         tContexts = std::move(arContexts),
+         tQuery = std::move(tQuery),
+         tDone = std::move(tDone),
+         tCancellation = std::move(tCancellation),
+         nEpoch,
+         nLimit]() mutable
+        {
             using Result = StorageResult<std::vector<CommandHistoryItem>>;
-            try {
-                if (IsCancelled(cancellation) || !impl->Current(epoch)) {
-                    query->Clear();
-                    Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
-                    return;
-                }
-                bool allowed;
+            try
+            {
+                if (IsCancelled(tCancellation) || !tImpl->Current(nEpoch))
                 {
-                    std::lock_guard lock(impl->mutex);
-                    allowed =
-                        impl->prefs.enabled && !impl->removed_servers.contains(
-                                                   impl->ServerKey(contexts.front().server_id));
-                }
-                std::vector<CommandHistoryItem> items;
-                ItemsWiper items_wiper{items};
-                if (allowed && !query->text.empty() && query->text.size() <= kMaximumCommandBytes)
-                    items = impl->Suggestions(
-                        contexts,
-                        query->cwd,
-                        query->text,
-                        std::clamp<std::size_t>(limit, 1, kMaximumSuggestionCandidates),
-                        cancellation);
-                query->Clear();
-                if (IsCancelled(cancellation) || !impl->Current(epoch)) {
-                    for (auto& item : items)
-                        Wipe(item);
-                    Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+                    tQuery->Clear();
+                    Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
                     return;
                 }
-                Deliver(done, Result::Success(std::move(items)));
-            } catch (...) {
-                query->Clear();
-                if (!IsCancelled(cancellation) && impl->Current(epoch))
-                    Deliver(done,
-                            Result::Failure(
-                                Error(StorageErrc::backend_error, L"终端历史建议不可用。")));
+                bool bAllowed;
+                {
+                    std::lock_guard tLock(tImpl->mutex);
+                    bAllowed = tImpl->m_tPrefs.enabled &&
+                               !tImpl->m_arRemovedServers.contains(tImpl->ServerKey(tContexts.front().server_id));
+                }
+                std::vector<CommandHistoryItem> arItems;
+                TItemsWiper tItemsWiper{arItems};
+                if (bAllowed && !tQuery->text.empty() && tQuery->text.size() <= kMaximumCommandBytes)
+                {
+                    arItems = tImpl->Suggestions(tContexts,
+                                                 tQuery->m_sCwd,
+                                                 tQuery->text,
+                                                 std::clamp<std::size_t>(nLimit, 1, kMaximumSuggestionCandidates),
+                                                 tCancellation);
+                }
+                tQuery->Clear();
+                if (IsCancelled(tCancellation) || !tImpl->Current(nEpoch))
+                {
+                    for (auto &tItem : arItems)
+                    {
+                        Wipe(tItem);
+                    }
+                    Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
+                    return;
+                }
+                Deliver(tDone, Result::Success(std::move(arItems)));
+            }
+            catch (...)
+            {
+                tQuery->Clear();
+                if (!IsCancelled(tCancellation) && tImpl->Current(nEpoch))
+                {
+                    Deliver(tDone, Result::Failure(Error(StorageErrc::backend_error, L"终端历史建议不可用。")));
+                }
                 else
-                    Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+                {
+                    Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
+                }
             }
         },
-        std::move(crowded));
+        std::move(tCrowded));
 }
-bool CommandHistoryService::List(std::optional<HistoryContext> context,
-                                 std::string search,
-                                 ItemsCallback done,
-                                 std::size_t limit) {
-    TextWiper search_wiper{search};
-    std::vector<HistoryContext> contexts;
-    if (context)
-        contexts.push_back(std::move(*context));
-    return ListContexts(std::move(contexts), search, std::move(done), limit);
-}
-bool CommandHistoryService::List(HistorySuggestionScope scope,
-                                 std::string search,
-                                 ItemsCallback done,
-                                 std::size_t limit) {
-    TextWiper search_wiper{search};
-    return ListContexts(ScopeContexts(std::move(scope)), search, std::move(done), limit);
-}
-bool CommandHistoryService::ListContexts(std::vector<HistoryContext> contexts,
-                                         const std::string& search,
-                                         ItemsCallback done,
-                                         std::size_t limit) {
-    if (search.size() > kMaximumCommandBytes ||
-        !std::all_of(contexts.begin(), contexts.end(), ValidContext)) {
-        return impl_->Enqueue([done = std::move(done)]() mutable {
-            Deliver(done,
-                    StorageResult<std::vector<CommandHistoryItem>>::Failure(
-                        Error(StorageErrc::invalid_argument, L"终端历史筛选条件无效。")));
-        });
+bool CommandHistoryService::List(std::optional<HistoryContext> tContext,
+                                 std::string sSearch,
+                                 ItemsCallback tDone,
+                                 std::size_t nLimit)
+{
+    TextWiper tSearchWiper{sSearch};
+    std::vector<HistoryContext> arContexts;
+    if (tContext)
+    {
+        arContexts.push_back(std::move(*tContext));
     }
-    const auto epoch = revision();
-    auto crowded = [impl = impl_.get(), done, epoch]() mutable {
-        if (impl->Current(epoch))
-            Deliver(done,
+    return ListContexts(std::move(arContexts), sSearch, std::move(tDone), nLimit);
+}
+bool CommandHistoryService::List(HistorySuggestionScope tScope,
+                                 std::string sSearch,
+                                 ItemsCallback tDone,
+                                 std::size_t nLimit)
+{
+    TextWiper tSearchWiper{sSearch};
+    return ListContexts(ScopeContexts(std::move(tScope)), sSearch, std::move(tDone), nLimit);
+}
+bool CommandHistoryService::ListContexts(std::vector<HistoryContext> arContexts,
+                                         const std::string &sSearch,
+                                         ItemsCallback tDone,
+                                         std::size_t nLimit)
+{
+    if (sSearch.size() > kMaximumCommandBytes || !std::all_of(arContexts.begin(), arContexts.end(), ValidContext))
+    {
+        return m_pImpl->Enqueue(
+            [tDone = std::move(tDone)]() mutable
+            {
+                Deliver(tDone,
+                        StorageResult<std::vector<CommandHistoryItem>>::Failure(
+                            Error(StorageErrc::invalid_argument, L"终端历史筛选条件无效。")));
+            });
+    }
+    const auto tEpoch = revision();
+    auto tCrowded = [tImpl = m_pImpl.get(), tDone, tEpoch]() mutable
+    {
+        if (tImpl->Current(tEpoch))
+        {
+            Deliver(tDone,
                     StorageResult<std::vector<CommandHistoryItem>>::Failure(
                         Error(StorageErrc::backend_error, L"终端历史正在处理记录，请稍后重试。")));
+        }
         else
-            Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+        {
+            Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
+        }
     };
-    auto query = std::make_shared<QueryText>();
-    query->text = search;
-    return impl_->Enqueue(
-        [impl = impl_.get(),
-         contexts = std::move(contexts),
-         query = std::move(query),
-         done = std::move(done),
-         limit,
-         epoch]() mutable {
+    auto tQuery = std::make_shared<TQueryText>();
+    tQuery->text = sSearch;
+    return m_pImpl->Enqueue(
+        [tImpl = m_pImpl.get(),
+         tContexts = std::move(arContexts),
+         tQuery = std::move(tQuery),
+         tDone = std::move(tDone),
+         nLimit,
+         tEpoch]() mutable
+        {
             using Result = StorageResult<std::vector<CommandHistoryItem>>;
-            try {
-                if (!impl->Current(epoch)) {
-                    query->Clear();
-                    Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+            try
+            {
+                if (!tImpl->Current(tEpoch))
+                {
+                    tQuery->Clear();
+                    Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
                     return;
                 }
-                auto page =
-                    impl->Page({}, contexts, query->text, 0, std::min<std::size_t>(limit, 100));
-                ItemsWiper items_wiper{page.items};
-                query->Clear();
-                if (!impl->Current(epoch)) {
-                    for (auto& item : page.items)
-                        Wipe(item);
-                    Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+                auto tPage = tImpl->Page({}, tContexts, tQuery->text, 0, std::min<std::size_t>(nLimit, 100));
+                TItemsWiper tItemsWiper{tPage.items};
+                tQuery->Clear();
+                if (!tImpl->Current(tEpoch))
+                {
+                    for (auto &tItem : tPage.items)
+                    {
+                        Wipe(tItem);
+                    }
+                    Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
                     return;
                 }
-                Deliver(done, Result::Success(std::move(page.items)));
-            } catch (...) {
-                query->Clear();
-                if (impl->Current(epoch))
-                    Deliver(
-                        done,
-                        Result::Failure(Error(StorageErrc::backend_error, L"无法读取终端历史。")));
+                Deliver(tDone, Result::Success(std::move(tPage.items)));
+            }
+            catch (...)
+            {
+                tQuery->Clear();
+                if (tImpl->Current(tEpoch))
+                {
+                    Deliver(tDone, Result::Failure(Error(StorageErrc::backend_error, L"无法读取终端历史。")));
+                }
                 else
-                    Deliver(done, CancelledQuery<std::vector<CommandHistoryItem>>());
+                {
+                    Deliver(tDone, CancelledQuery<std::vector<CommandHistoryItem>>());
+                }
             }
         },
-        std::move(crowded));
+        std::move(tCrowded));
 }
-bool CommandHistoryService::ListPage(CommandHistoryFilter filter,
-                                     std::string search,
-                                     std::size_t offset,
-                                     std::size_t limit,
-                                     PageCallback done) {
-    TextWiper search_wiper{search};
-    if (search.size() > kMaximumCommandBytes || filter.server_id.size() > 256 ||
-        filter.username.size() > 256 || filter.shell.size() > 64) {
-        Wipe(search);
-        return impl_->Enqueue([done = std::move(done)]() mutable {
-            Deliver(done,
-                    StorageResult<CommandHistoryPage>::Failure(
-                        Error(StorageErrc::invalid_argument, L"终端历史筛选条件无效。")));
-        });
+bool CommandHistoryService::ListPage(
+    CommandHistoryFilter tFilter, std::string sSearch, std::size_t nOffset, std::size_t nLimit, PageCallback tDone)
+{
+    TextWiper tSearchWiper{sSearch};
+    if (sSearch.size() > kMaximumCommandBytes || tFilter.server_id.size() > 256 || tFilter.username.size() > 256 ||
+        tFilter.shell.size() > 64)
+    {
+        Wipe(sSearch);
+        return m_pImpl->Enqueue(
+            [tDone = std::move(tDone)]() mutable
+            {
+                Deliver(tDone,
+                        StorageResult<CommandHistoryPage>::Failure(
+                            Error(StorageErrc::invalid_argument, L"终端历史筛选条件无效。")));
+            });
     }
-    const auto epoch = revision();
-    auto crowded = [impl = impl_.get(), done, epoch]() mutable {
-        if (impl->Current(epoch))
-            Deliver(done,
+    const auto tEpoch = revision();
+    auto tCrowded = [tImpl = m_pImpl.get(), tDone, tEpoch]() mutable
+    {
+        if (tImpl->Current(tEpoch))
+        {
+            Deliver(tDone,
                     StorageResult<CommandHistoryPage>::Failure(
                         Error(StorageErrc::backend_error, L"终端历史正在处理记录，请稍后重试。")));
+        }
         else
-            Deliver(done, CancelledQuery<CommandHistoryPage>());
+        {
+            Deliver(tDone, CancelledQuery<CommandHistoryPage>());
+        }
     };
-    auto query = std::make_shared<QueryText>();
-    query->text = search;
-    return impl_->Enqueue(
-        [impl = impl_.get(),
-         filter = std::move(filter),
-         query = std::move(query),
-         offset,
-         limit,
-         done = std::move(done),
-         epoch]() mutable {
+    auto tQuery = std::make_shared<TQueryText>();
+    tQuery->text = sSearch;
+    return m_pImpl->Enqueue(
+        [tImpl = m_pImpl.get(),
+         tFilter = std::move(tFilter),
+         tQuery = std::move(tQuery),
+         nOffset,
+         nLimit,
+         tDone = std::move(tDone),
+         tEpoch]() mutable
+        {
             using Result = StorageResult<CommandHistoryPage>;
-            try {
-                if (!impl->Current(epoch)) {
-                    query->Clear();
-                    Deliver(done, CancelledQuery<CommandHistoryPage>());
+            try
+            {
+                if (!tImpl->Current(tEpoch))
+                {
+                    tQuery->Clear();
+                    Deliver(tDone, CancelledQuery<CommandHistoryPage>());
                     return;
                 }
-                auto page = impl->Page(
-                    filter, {}, query->text, offset, std::clamp<std::size_t>(limit, 1, 100));
-                ItemsWiper items_wiper{page.items};
-                query->Clear();
-                if (!impl->Current(epoch)) {
-                    for (auto& item : page.items)
-                        Wipe(item);
-                    Deliver(done, CancelledQuery<CommandHistoryPage>());
+                auto tPage = tImpl->Page(tFilter, {}, tQuery->text, nOffset, std::clamp<std::size_t>(nLimit, 1, 100));
+                TItemsWiper tItemsWiper{tPage.items};
+                tQuery->Clear();
+                if (!tImpl->Current(tEpoch))
+                {
+                    for (auto &tItem : tPage.items)
+                    {
+                        Wipe(tItem);
+                    }
+                    Deliver(tDone, CancelledQuery<CommandHistoryPage>());
                     return;
                 }
-                Deliver(done, Result::Success(std::move(page)));
-            } catch (...) {
-                query->Clear();
-                if (impl->Current(epoch))
-                    Deliver(
-                        done,
-                        Result::Failure(Error(StorageErrc::backend_error, L"无法读取终端历史。")));
+                Deliver(tDone, Result::Success(std::move(tPage)));
+            }
+            catch (...)
+            {
+                tQuery->Clear();
+                if (tImpl->Current(tEpoch))
+                {
+                    Deliver(tDone, Result::Failure(Error(StorageErrc::backend_error, L"无法读取终端历史。")));
+                }
                 else
-                    Deliver(done, CancelledQuery<CommandHistoryPage>());
+                {
+                    Deliver(tDone, CancelledQuery<CommandHistoryPage>());
+                }
             }
         },
-        std::move(crowded));
+        std::move(tCrowded));
 }
 
-bool CommandHistoryService::Delete(std::vector<std::string> ids, StatusCallback done) {
-    Impl::WorkerReaper reap{*impl_};
+bool CommandHistoryService::Delete(std::vector<std::string> arIds, StatusCallback tDone)
+{
+    Impl::TWorkerReaper tReap{*m_pImpl};
     {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping || impl_->jobs.size() >= 4096 || !impl_->EnsureWorkerLocked())
+        std::lock_guard tLock(m_pImpl->mutex);
+        if (m_pImpl->m_bStopping || m_pImpl->m_arJobs.size() >= 4096 || !m_pImpl->EnsureWorkerLocked())
+        {
             return false;
-        ++impl_->epoch;
-        for (const auto& id : ids)
-            impl_->tombstones[id] = impl_->sequence;
-        impl_->jobs.emplace_back(
-            [impl = impl_.get(), ids = std::move(ids), done = std::move(done)]() mutable {
-                impl->ClearSuggestionCache();
-                StorageStatus status;
-                try {
-                    Sql(impl->db, "BEGIN IMMEDIATE");
-                    for (const auto& id : ids) {
-                        Statement remove(impl->db, "DELETE FROM history WHERE id=?");
-                        remove.Text(1, id);
-                        remove.Next();
+        }
+        ++m_pImpl->m_nEpoch;
+        for (const auto &tId : arIds)
+        {
+            m_pImpl->m_arTombstones[tId] = m_pImpl->m_tSequence;
+        }
+        m_pImpl->m_arJobs.emplace_back(
+            [tImpl = m_pImpl.get(), tIds = std::move(arIds), tDone = std::move(tDone)]() mutable
+            {
+                tImpl->ClearSuggestionCache();
+                StorageStatus tStatus;
+                try
+                {
+                    Sql(tImpl->m_pDb, "BEGIN IMMEDIATE");
+                    for (const auto &tId : tIds)
+                    {
+                        TStatement tRemove(tImpl->m_pDb, "DELETE FROM history WHERE id=?");
+                        tRemove.Text(1, tId);
+                        tRemove.Next();
                     }
-                    Sql(impl->db, "COMMIT");
-                    for (const auto& id : ids) {
-                        impl->pending.erase(id);
-                        if (auto found = impl->runtime.find(id); found != impl->runtime.end()) {
-                            impl->runtime_bytes -= found->second.cipher.bytes.size();
-                            impl->runtime.erase(found);
+                    Sql(tImpl->m_pDb, "COMMIT");
+                    for (const auto &tId : tIds)
+                    {
+                        tImpl->m_arPending.erase(tId);
+                        if (auto tFound = tImpl->m_tRuntime.find(tId); tFound != tImpl->m_tRuntime.end())
+                        {
+                            tImpl->m_nRuntimeBytes -= tFound->second.m_tCipher.bytes.size();
+                            tImpl->m_tRuntime.erase(tFound);
                         }
                     }
                     // FIFO 屏障之前的采集此时已全部处理；无需永久积累逐记录墓碑。
                     {
-                        std::lock_guard lock(impl->mutex);
-                        for (const auto& id : ids)
-                            impl->tombstones.erase(id);
+                        std::lock_guard tLock(tImpl->mutex);
+                        for (const auto &tId : tIds)
+                        {
+                            tImpl->m_arTombstones.erase(tId);
+                        }
                     }
-                } catch (...) {
-                    sqlite3_exec(impl->db, "ROLLBACK", nullptr, nullptr, nullptr);
-                    status = Error(StorageErrc::io_error, L"删除终端历史失败。");
-                    impl->Diagnostic(status);
                 }
-                Deliver(done, std::move(status));
+                catch (...)
+                {
+                    sqlite3_exec(tImpl->m_pDb, "ROLLBACK", nullptr, nullptr, nullptr);
+                    tStatus = Error(StorageErrc::io_error, L"删除终端历史失败。");
+                    tImpl->Diagnostic(tStatus);
+                }
+                Deliver(tDone, std::move(tStatus));
             });
     }
-    impl_->changed.notify_one();
+    m_pImpl->changed.notify_one();
     return true;
 }
-bool CommandHistoryService::Clear(std::optional<HistoryContext> context, StatusCallback done) {
-    std::optional<std::vector<HistoryContext>> contexts;
-    if (context)
-        contexts = std::vector<HistoryContext>{std::move(*context)};
-    return ClearContexts(std::move(contexts), std::move(done));
-}
-bool CommandHistoryService::Clear(HistorySuggestionScope scope, StatusCallback done) {
-    return ClearContexts(ScopeContexts(std::move(scope)), std::move(done));
-}
-bool CommandHistoryService::ClearContexts(std::optional<std::vector<HistoryContext>> contexts,
-                                          StatusCallback done) {
-    Impl::WorkerReaper reap{*impl_};
+bool CommandHistoryService::Clear(std::optional<HistoryContext> tContext, StatusCallback tDone)
+{
+    std::optional<std::vector<HistoryContext>> arContexts;
+    if (tContext)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping || impl_->jobs.size() >= 4096 || !impl_->EnsureWorkerLocked())
+        arContexts = std::vector<HistoryContext>{std::move(*tContext)};
+    }
+    return ClearContexts(std::move(arContexts), std::move(tDone));
+}
+bool CommandHistoryService::Clear(HistorySuggestionScope tScope, StatusCallback tDone)
+{
+    return ClearContexts(ScopeContexts(std::move(tScope)), std::move(tDone));
+}
+bool CommandHistoryService::ClearContexts(std::optional<std::vector<HistoryContext>> arContexts, StatusCallback tDone)
+{
+    Impl::TWorkerReaper tReap{*m_pImpl};
+    {
+        std::lock_guard tLock(m_pImpl->mutex);
+        if (m_pImpl->m_bStopping || m_pImpl->m_arJobs.size() >= 4096 || !m_pImpl->EnsureWorkerLocked())
+        {
             return false;
-        ++impl_->epoch;
-        if (contexts)
-            for (const auto& context : *contexts)
-                ++impl_->context_epochs[impl_->ContextKey(context)];
+        }
+        ++m_pImpl->m_nEpoch;
+        if (arContexts)
+        {
+            for (const auto &tContext : *arContexts)
+            {
+                ++m_pImpl->m_arContextEpochs[m_pImpl->ContextKey(tContext)];
+            }
+        }
         else
-            ++impl_->policy_epoch;
-        impl_->jobs.emplace_back(
-            [impl = impl_.get(), contexts = std::move(contexts), done = std::move(done)]() mutable {
-                impl->ClearSuggestionCache();
-                StorageStatus status;
-                try {
-                    if (!contexts)
-                        status = impl->Rotate();
-                    else {
-                        std::vector<std::string> namespaces;
-                        for (const auto& context : *contexts)
-                            namespaces.push_back(Namespace(impl->key.bytes(), context));
-                        Sql(impl->db, "BEGIN IMMEDIATE");
-                        try {
-                            for (const auto& ns : namespaces) {
-                                Statement remove(impl->db, "DELETE FROM history WHERE ns=?");
-                                remove.Text(1, ns);
-                                remove.Next();
+        {
+            ++m_pImpl->m_nPolicyEpoch;
+        }
+        m_pImpl->m_arJobs.emplace_back(
+            [tImpl = m_pImpl.get(), tContexts = std::move(arContexts), tDone = std::move(tDone)]() mutable
+            {
+                tImpl->ClearSuggestionCache();
+                StorageStatus tStatus;
+                try
+                {
+                    if (!tContexts)
+                    {
+                        tStatus = tImpl->Rotate();
+                    }
+                    else
+                    {
+                        std::vector<std::string> arNamespaces;
+                        for (const auto &tContext : *tContexts)
+                        {
+                            arNamespaces.push_back(Namespace(tImpl->m_tKey.bytes(), tContext));
+                        }
+                        Sql(tImpl->m_pDb, "BEGIN IMMEDIATE");
+                        try
+                        {
+                            for (const auto &tNs : arNamespaces)
+                            {
+                                TStatement tRemove(tImpl->m_pDb, "DELETE FROM history WHERE ns=?");
+                                tRemove.Text(1, tNs);
+                                tRemove.Next();
                             }
-                            Sql(impl->db, "COMMIT");
-                        } catch (...) {
-                            try {
-                                Sql(impl->db, "ROLLBACK");
-                            } catch (...) {}
+                            Sql(tImpl->m_pDb, "COMMIT");
+                        }
+                        catch (...)
+                        {
+                            try
+                            {
+                                Sql(tImpl->m_pDb, "ROLLBACK");
+                            }
+                            catch (...)
+                            {
+                            }
                             throw;
                         }
-                        const auto includes = [&](const auto& pair) {
-                            return std::find(namespaces.begin(),
-                                             namespaces.end(),
-                                             pair.second.ns) != namespaces.end();
+                        const auto tIncludes = [&](const auto &tPair)
+                        {
+                            return std::find(arNamespaces.begin(), arNamespaces.end(), tPair.second.m_tNs) !=
+                                   arNamespaces.end();
                         };
-                        std::erase_if(impl->pending, includes);
-                        std::erase_if(impl->runtime, [&](const auto& pair) {
-                            if (!includes(pair))
-                                return false;
-                            impl->runtime_bytes -= pair.second.cipher.bytes.size();
-                            return true;
-                        });
+                        std::erase_if(tImpl->m_arPending, tIncludes);
+                        std::erase_if(tImpl->m_tRuntime,
+                                      [&](const auto &tPair)
+                                      {
+                                          if (!tIncludes(tPair))
+                                          {
+                                              return false;
+                                          }
+                                          tImpl->m_nRuntimeBytes -= tPair.second.m_tCipher.bytes.size();
+                                          return true;
+                                      });
                     }
-                } catch (...) {
-                    status = Error(StorageErrc::io_error, L"清空终端历史失败。");
                 }
-                if (!status)
-                    impl->Diagnostic(status);
-                Deliver(done, std::move(status));
+                catch (...)
+                {
+                    tStatus = Error(StorageErrc::io_error, L"清空终端历史失败。");
+                }
+                if (!tStatus)
+                {
+                    tImpl->Diagnostic(tStatus);
+                }
+                Deliver(tDone, std::move(tStatus));
             });
     }
-    impl_->changed.notify_one();
+    m_pImpl->changed.notify_one();
     return true;
 }
-bool CommandHistoryService::RemoveServer(std::string server_id, StatusCallback done) {
-    Impl::WorkerReaper reap{*impl_};
+bool CommandHistoryService::RemoveServer(std::string sServerId, StatusCallback tDone)
+{
+    Impl::TWorkerReaper tReap{*m_pImpl};
     {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping)
+        std::lock_guard tLock(m_pImpl->mutex);
+        if (m_pImpl->m_bStopping)
+        {
             return false;
+        }
         // 即使队列拒绝清理请求，已删除配置的旧终端也不能继续产生历史；调用方可重试
         // 被拒绝的清理，下一次启动 PruneServers 仍会按配置集合补偿。
-        impl_->removed_servers.insert(impl_->ServerKey(server_id));
-        ++impl_->epoch;
-        if (impl_->jobs.size() >= 4096 || !impl_->EnsureWorkerLocked())
+        m_pImpl->m_arRemovedServers.insert(m_pImpl->ServerKey(sServerId));
+        ++m_pImpl->m_nEpoch;
+        if (m_pImpl->m_arJobs.size() >= 4096 || !m_pImpl->EnsureWorkerLocked())
+        {
             return false;
-        impl_->jobs.emplace_back([impl = impl_.get(),
-                                  server_id = std::move(server_id),
-                                  done = std::move(done)]() mutable {
-            StorageStatus status;
-            try {
-                const auto server = Digest(impl->key.bytes(), "server-v1", {server_id});
-                impl->removed_persistent_servers.insert(server);
-                impl->pending_cleanup_servers.insert(server);
-                impl->PurgeRemovedCaches();
-                status = impl->CleanupOnce();
-            } catch (...) {
-                impl->cleanup_deadline = Clock::now() + std::chrono::seconds(5);
-                status = Error(StorageErrc::io_error, L"清理服务器终端历史失败，后台将重试。");
-            }
-            if (!status)
-                impl->Diagnostic(status);
-            Deliver(done, std::move(status));
-        });
-    }
-    impl_->changed.notify_one();
-    return true;
-}
-bool CommandHistoryService::PruneServers(std::vector<std::string> valid_server_ids,
-                                         StatusCallback done) {
-    Impl::WorkerReaper reap{*impl_};
-    for (const auto& id : valid_server_ids)
-        if (id.empty() || id.size() > 256 || !ValidUtf8(id)) {
-            return impl_->Enqueue([done = std::move(done)]() mutable {
-                Deliver(done, Error(StorageErrc::invalid_argument, L"服务器历史清理集合无效。"));
+        }
+        m_pImpl->m_arJobs.emplace_back(
+            [tImpl = m_pImpl.get(), tServerId = std::move(sServerId), tDone = std::move(tDone)]() mutable
+            {
+                StorageStatus tStatus;
+                try
+                {
+                    const auto tServer = Digest(tImpl->m_tKey.bytes(), "server-v1", {tServerId});
+                    tImpl->m_arRemovedPersistentServers.insert(tServer);
+                    tImpl->m_arPendingCleanupServers.insert(tServer);
+                    tImpl->PurgeRemovedCaches();
+                    tStatus = tImpl->CleanupOnce();
+                }
+                catch (...)
+                {
+                    tImpl->m_tCleanupDeadline = Clock::now() + std::chrono::seconds(5);
+                    tStatus = Error(StorageErrc::io_error, L"清理服务器终端历史失败，后台将重试。");
+                }
+                if (!tStatus)
+                {
+                    tImpl->Diagnostic(tStatus);
+                }
+                Deliver(tDone, std::move(tStatus));
             });
-        }
-    {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->stopping || impl_->jobs.size() >= 4096 || !impl_->EnsureWorkerLocked())
-            return false;
-        ++impl_->epoch;
-        impl_->jobs.emplace_back([impl = impl_.get(),
-                                  ids = std::move(valid_server_ids),
-                                  done = std::move(done)]() mutable {
-            StorageStatus status;
-            try {
-                std::unordered_set<std::string> allowed;
-                allowed.reserve(ids.size());
-                for (const auto& id : ids)
-                    allowed.insert(Digest(impl->key.bytes(), "server-v1", {id}));
-                impl->pending_prune_allowed = std::move(allowed);
-                status = impl->CleanupOnce();
-            } catch (...) {
-                impl->cleanup_deadline = Clock::now() + std::chrono::seconds(5);
-                status = Error(StorageErrc::io_error, L"清理服务器终端历史失败，后台将重试。");
-            }
-            if (!status)
-                impl->Diagnostic(status);
-            Deliver(done, std::move(status));
-        });
     }
-    impl_->changed.notify_one();
+    m_pImpl->changed.notify_one();
     return true;
 }
-bool CommandHistoryService::Flush(StatusCallback done) {
-    return impl_->Enqueue([impl = impl_.get(), done = std::move(done)]() mutable {
-        StorageStatus status;
-        try {
-            impl->FlushRows();
-            status = impl->CleanupOnce();
-            if (!status)
-                impl->Diagnostic(status);
-        } catch (...) {
-            status = Error(StorageErrc::io_error, L"保存终端历史失败。");
-            impl->Diagnostic(status);
-        }
-        Deliver(done, std::move(status));
-    });
-}
-void CommandHistoryService::Shutdown() {
-    if (!impl_)
-        return;
+bool CommandHistoryService::PruneServers(std::vector<std::string> arValidServerIds, StatusCallback tDone)
+{
+    Impl::TWorkerReaper tReap{*m_pImpl};
+    for (const auto &tId : arValidServerIds)
     {
-        std::lock_guard lock(impl_->mutex);
-        if (impl_->IsWorkerThreadLocked()) {
-            impl_->stopping = true;
-            ++impl_->epoch;
-            impl_->changed.notify_one();
+        if (tId.empty() || tId.size() > 256 || !ValidUtf8(tId))
+        {
+            return m_pImpl->Enqueue(
+                [tDone = std::move(tDone)]() mutable
+                {
+                    Deliver(tDone, Error(StorageErrc::invalid_argument, L"服务器历史清理集合无效。"));
+                });
+        }
+    }
+    {
+        std::lock_guard tLock(m_pImpl->mutex);
+        if (m_pImpl->m_bStopping || m_pImpl->m_arJobs.size() >= 4096 || !m_pImpl->EnsureWorkerLocked())
+        {
+            return false;
+        }
+        ++m_pImpl->m_nEpoch;
+        m_pImpl->m_arJobs.emplace_back(
+            [tImpl = m_pImpl.get(), tIds = std::move(arValidServerIds), tDone = std::move(tDone)]() mutable
+            {
+                StorageStatus tStatus;
+                try
+                {
+                    std::unordered_set<std::string> arAllowed;
+                    arAllowed.reserve(tIds.size());
+                    for (const auto &tId : tIds)
+                    {
+                        arAllowed.insert(Digest(tImpl->m_tKey.bytes(), "server-v1", {tId}));
+                    }
+                    tImpl->m_arPendingPruneAllowed = std::move(arAllowed);
+                    tStatus = tImpl->CleanupOnce();
+                }
+                catch (...)
+                {
+                    tImpl->m_tCleanupDeadline = Clock::now() + std::chrono::seconds(5);
+                    tStatus = Error(StorageErrc::io_error, L"清理服务器终端历史失败，后台将重试。");
+                }
+                if (!tStatus)
+                {
+                    tImpl->Diagnostic(tStatus);
+                }
+                Deliver(tDone, std::move(tStatus));
+            });
+    }
+    m_pImpl->changed.notify_one();
+    return true;
+}
+bool CommandHistoryService::Flush(StatusCallback tDone)
+{
+    return m_pImpl->Enqueue(
+        [tImpl = m_pImpl.get(), tDone = std::move(tDone)]() mutable
+        {
+            StorageStatus tStatus;
+            try
+            {
+                tImpl->FlushRows();
+                tStatus = tImpl->CleanupOnce();
+                if (!tStatus)
+                {
+                    tImpl->Diagnostic(tStatus);
+                }
+            }
+            catch (...)
+            {
+                tStatus = Error(StorageErrc::io_error, L"保存终端历史失败。");
+                tImpl->Diagnostic(tStatus);
+            }
+            Deliver(tDone, std::move(tStatus));
+        });
+}
+void CommandHistoryService::Shutdown()
+{
+    if (!m_pImpl)
+    {
+        return;
+    }
+    {
+        std::lock_guard tLock(m_pImpl->mutex);
+        if (m_pImpl->IsWorkerThreadLocked())
+        {
+            m_pImpl->m_bStopping = true;
+            ++m_pImpl->m_nEpoch;
+            m_pImpl->changed.notify_one();
             return; // worker/TLS只请求停止，不能等待正在join自己的所有者线程。
         }
     }
-    std::lock_guard shutdown_lock(impl_->shutdown_mutex);
+    std::lock_guard tShutdownLock(m_pImpl->m_tShutdownMutex);
     {
-        std::lock_guard lock(impl_->mutex);
-        impl_->stopping = true;
-        ++impl_->epoch;
+        std::lock_guard tLock(m_pImpl->mutex);
+        m_pImpl->m_bStopping = true;
+        ++m_pImpl->m_nEpoch;
     }
-    impl_->JoinAllWorkers();
+    m_pImpl->JoinAllWorkers();
     // 从未创建worker，或worker已因空闲退场时，也必须完成数据库/密钥的最终销毁。
-    impl_->Finalize();
+    m_pImpl->Finalize();
 }
 } // namespace SLink::terminal

@@ -12,18 +12,21 @@
 #include <string_view>
 #include <vector>
 
-namespace SLink::ui {
+namespace SLink::ui
+{
 
 using EditorDocumentId = std::uint64_t;
 
-enum class EditorTextEncoding {
+enum class EditorTextEncoding
+{
     Utf8,
     Utf8Bom,
     Legacy8Bit,
     Gb2312,
 };
 
-enum class EditorEolStyle {
+enum class EditorEolStyle
+{
     None,
     Lf,
     CrLf,
@@ -31,7 +34,8 @@ enum class EditorEolStyle {
     Mixed,
 };
 
-enum class EditorDocumentKind {
+enum class EditorDocumentKind
+{
     Text,
     ReadOnlyLarge,
     Binary,
@@ -39,7 +43,8 @@ enum class EditorDocumentKind {
 
 // 仅供 UI 使用的文档描述。应用层可由 editor::RemoteDocument 直接映射，Win32 页面
 // 不持有远程端点、网络会话或恢复缓存的所有权。
-struct EditorDocumentDescriptor {
+struct EditorDocumentDescriptor
+{
     // 传 0 时由 EditorPage 分配仅在本次进程内有效的标识。
     EditorDocumentId id{};
     std::wstring title;
@@ -58,14 +63,16 @@ struct EditorDocumentDescriptor {
     std::function<bool()> release_clean_content;
 };
 
-struct EditorSaveRequest {
+struct EditorSaveRequest
+{
     EditorDocumentId id{};
     std::string content;
     EditorTextEncoding encoding{EditorTextEncoding::Utf8};
     EditorEolStyle eol{EditorEolStyle::None};
 };
 
-struct EditorFileEntry {
+struct EditorFileEntry
+{
     std::wstring name;
     std::wstring size;
     std::wstring modified;
@@ -78,19 +85,22 @@ struct EditorFileEntry {
     bool placeholder{};
 };
 
-struct EditorServerOption {
+struct EditorServerOption
+{
     std::string id;
     std::wstring label;
     bool fixed_first{};
 };
 
-struct EditorFileActivation {
+struct EditorFileActivation
+{
     std::string server_id;
     std::wstring directory;
     EditorFileEntry entry;
 };
 
-class EditorPage final {
+class EditorPage final
+{
 public:
     using SaveRequestCallback = std::function<void(EditorSaveRequest)>;
     using DocumentActionCallback = std::function<void(EditorDocumentId)>;
@@ -106,8 +116,8 @@ public:
     EditorPage();
     ~EditorPage();
 
-    EditorPage(const EditorPage&) = delete;
-    EditorPage& operator=(const EditorPage&) = delete;
+    EditorPage(const EditorPage &) = delete;
+    EditorPage &operator=(const EditorPage &) = delete;
 
     bool Create(HWND parent, HINSTANCE instance);
     [[nodiscard]] std::size_t resident_document_bytes() const noexcept;
@@ -134,11 +144,10 @@ public:
     EditorDocumentId OpenDocument(EditorDocumentDescriptor document);
 
     // 打开只读十六进制预览。UI 只物化有界前缀，调用方无需传入整个二进制文件。
-    EditorDocumentId OpenBinaryDocument(EditorDocumentDescriptor document,
-                                        std::span<const std::byte> bytes);
+    EditorDocumentId OpenBinaryDocument(EditorDocumentDescriptor document, std::span<const std::byte> bytes);
 
     // Compatibility overload used by the initial shell.
-    bool OpenDocument(std::wstring tab_title, const std::string& utf8_text, bool read_only);
+    bool OpenDocument(std::wstring tab_title, const std::string &utf8_text, bool read_only);
 
     bool ActivateDocument(EditorDocumentId id);
     // 请求关闭会经过未保存确认和控制器缓存流程；CloseDocument 只移除 UI。
@@ -155,10 +164,7 @@ public:
     // 缓存关闭快照期间暂时只读，成功才移除标签；失败后恢复原编辑状态。
     void SetDocumentClosing(EditorDocumentId id, bool closing);
     // 保存/另存为完成时只更新文件身份，不重载正文或切换当前标签。
-    void SetDocumentLocation(EditorDocumentId id,
-                             std::wstring title,
-                             std::string server_id,
-                             std::wstring path);
+    void SetDocumentLocation(EditorDocumentId id, std::wstring title, std::string server_id, std::wstring path);
     void MarkDocumentSaved(EditorDocumentId id);
     void SetDocumentConflict(EditorDocumentId id, std::wstring message);
     void ClearDocumentConflict(EditorDocumentId id);
@@ -195,10 +201,7 @@ public:
 
     void RequestSave();
     void ShowFindBar(bool replace = false);
-    bool FindText(std::wstring_view query,
-                  bool backwards = false,
-                  bool match_case = false,
-                  bool regex = false);
+    bool FindText(std::wstring_view query, bool backwards = false, bool match_case = false, bool regex = false);
     // 只修改当前文档，不自动保存；全部替换作为一次可撤销操作。
     std::size_t ReplaceText(std::wstring_view query,
                             std::wstring_view replacement,
@@ -217,7 +220,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::ui

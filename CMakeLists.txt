@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(SLink
-    VERSION 1.2.8
+    VERSION 1.2.9
     DESCRIPTION "SLink"
     LANGUAGES C CXX RC)
 
@@ -125,6 +125,10 @@ if(SLINK_ENABLE_ADDRESS_SANITIZER)
     target_compile_options(swb_libvterm PRIVATE /fsanitize=address)
 endif()
 
+add_library(swb_logging STATIC src/core/logging.cpp)
+target_include_directories(swb_logging PUBLIC include)
+target_link_libraries(swb_logging PRIVATE swb_options)
+
 add_library(swb_storage STATIC
     src/storage/application_repository.cpp
     src/storage/app_paths.cpp
@@ -144,7 +148,7 @@ target_compile_definitions(swb_storage PRIVATE
     SLINK_USE_SQLITE=1
     SLINK_USE_LIBSODIUM=1)
 target_link_libraries(swb_storage
-    PUBLIC swb_options
+    PUBLIC swb_options swb_logging
     PRIVATE
         "${SWB_LIBSQLITE}"
         "${SWB_LIBSODIUM}"
@@ -166,7 +170,7 @@ target_include_directories(swb_transfer
 target_compile_definitions(swb_transfer PRIVATE
     SLINK_USE_OPENSSL=1)
 target_link_libraries(swb_transfer
-    PUBLIC swb_options
+    PUBLIC swb_options swb_logging
     PRIVATE "${SWB_LIBCRYPTO}" crypt32 advapi32)
 
 add_library(swb_terminal STATIC
@@ -175,8 +179,8 @@ add_library(swb_terminal STATIC
     src/terminal/terminal_buffer.cpp
     src/terminal/terminal_input.cpp
     src/terminal/terminal_input_queue.cpp
-    src/terminal/terminal_session_codec.cpp
     src/terminal/terminal_output_queue.cpp
+    src/terminal/terminal_session_codec.cpp
     src/terminal/libvterm_adapter.cpp)
 target_include_directories(swb_terminal
     PUBLIC include
@@ -184,7 +188,7 @@ target_include_directories(swb_terminal
 target_compile_definitions(swb_terminal PUBLIC
     SLINK_USE_LIBVTERM=1)
 target_link_libraries(swb_terminal
-    PUBLIC swb_options
+    PUBLIC swb_options swb_logging
     PRIVATE swb_libvterm)
 
 add_library(swb_ui STATIC

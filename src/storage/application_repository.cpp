@@ -15,85 +15,115 @@
 #include <string_view>
 #include <type_traits>
 
-namespace SLink::storage {
-namespace {
+namespace SLink::storage
+{
+namespace
+{
 
-constexpr std::string_view kSchemaNamespace = "schema";
-constexpr std::string_view kSchemaVersionKey = "application";
-constexpr std::string_view kServerGroupsNamespace = "server_groups";
-constexpr std::string_view kServerProfilesNamespace = "server_profiles";
-constexpr std::string_view kSettingsNamespace = "settings";
-constexpr std::string_view kEditorRecoveryNamespace = "editor_recovery";
-constexpr std::string_view kTransferRecoveryNamespace = "transfer_recovery";
-constexpr std::string_view kPortForwardsNamespace = "port_forwards";
-constexpr std::string_view kFirewallRulesNamespace = "firewall_rules";
-constexpr std::size_t kMaximumIdBytes = 128;
-constexpr std::size_t kMaximumTextBytes = 64 * 1024;
-constexpr std::size_t kMaximumRecordBytes = 256 * 1024;
+constexpr std::string_view sKSchemaNamespace = "schema";
+constexpr std::string_view sKSchemaVersionKey = "application";
+constexpr std::string_view sKServerGroupsNamespace = "server_groups";
+constexpr std::string_view sKServerProfilesNamespace = "server_profiles";
+constexpr std::string_view sKSettingsNamespace = "settings";
+constexpr std::string_view sKEditorRecoveryNamespace = "editor_recovery";
+constexpr std::string_view sKTransferRecoveryNamespace = "transfer_recovery";
+constexpr std::string_view sKPortForwardsNamespace = "port_forwards";
+constexpr std::string_view sKFirewallRulesNamespace = "firewall_rules";
+constexpr std::size_t nKMaximumIdBytes = 128;
+constexpr std::size_t nKMaximumTextBytes = 64 * 1024;
+constexpr std::size_t nKMaximumRecordBytes = 256 * 1024;
 
-StorageStatus Invalid(std::wstring message) {
-    return StorageStatus::Error(StorageErrc::invalid_argument, std::move(message));
+StorageStatus Invalid(std::wstring sMessage)
+{
+    return StorageStatus::Error(StorageErrc::invalid_argument, std::move(sMessage));
 }
 
-bool IsValidId(std::string_view id) {
-    if (id.empty() || id.size() > kMaximumIdBytes)
+bool IsValidId(std::string_view sId)
+{
+    if (sId.empty() || sId.size() > nKMaximumIdBytes)
+    {
         return false;
-    return std::ranges::all_of(id, [](unsigned char value) {
-        return std::isalnum(value) || value == '-' || value == '_' || value == '.';
-    });
-}
-
-bool IsValidText(std::string_view value, bool allow_empty = true) {
-    return (allow_empty || !value.empty()) && value.size() <= kMaximumTextBytes &&
-           value.find('\0') == std::string_view::npos;
-}
-
-bool IsSafeRelativeCachePath(std::string_view value) {
-    if (!IsValidText(value, false))
-        return false;
-    std::filesystem::path path{std::string(value)};
-    if (path.is_absolute() || path.has_root_path())
-        return false;
-    for (const auto& part : path) {
-        if (part == ".." || part == ".")
-            return false;
     }
-    return path.filename() == path && !path.filename().empty();
+    return std::ranges::all_of(sId,
+                               [](unsigned char nValue)
+                               {
+                                   return std::isalnum(nValue) || nValue == '-' || nValue == '_' || nValue == '.';
+                               });
 }
 
-bool LooksSensitiveSettingKey(std::string_view key) {
-    std::string lowered(key);
-    std::ranges::transform(lowered, lowered.begin(), [](unsigned char value) {
-        return static_cast<char>(std::tolower(value));
-    });
-    constexpr std::array sensitive{
-        "password", "passphrase", "private_key", "private-key", "secret", "token", "credential"};
-    return std::ranges::any_of(sensitive, [&](std::string_view marker) {
-        return lowered.find(marker) != std::string::npos;
-    });
+bool IsValidText(std::string_view sValue, bool bAllowEmpty = true)
+{
+    return (bAllowEmpty || !sValue.empty()) && sValue.size() <= nKMaximumTextBytes &&
+           sValue.find('\0') == std::string_view::npos;
 }
 
-class Encoder {
-public:
-    template <typename UInt> void unsigned_value(UInt value) {
-        static_assert(std::is_unsigned_v<UInt>);
-        for (std::size_t index = 0; index < sizeof(UInt); ++index) {
-            bytes_.push_back(static_cast<std::byte>((value >> (index * 8)) & 0xff));
+bool IsSafeRelativeCachePath(std::string_view sValue)
+{
+    if (!IsValidText(sValue, false))
+    {
+        return false;
+    }
+    std::filesystem::path sPath{std::string(sValue)};
+    if (sPath.is_absolute() || sPath.has_root_path())
+    {
+        return false;
+    }
+    for (const auto &tPart : sPath)
+    {
+        if (tPart == ".." || tPart == ".")
+        {
+            return false;
         }
     }
-    void signed32(std::int32_t value) {
-        unsigned_value(std::bit_cast<std::uint32_t>(value));
+    return sPath.filename() == sPath && !sPath.filename().empty();
+}
+
+bool LooksSensitiveSettingKey(std::string_view sKey)
+{
+    std::string sLowered(sKey);
+    std::ranges::transform(sLowered,
+                           sLowered.begin(),
+                           [](unsigned char nValue)
+                           {
+                               return static_cast<char>(std::tolower(nValue));
+                           });
+    constexpr std::array arSensitive{
+        "password", "passphrase", "private_key", "private-key", "secret", "token", "credential"};
+    return std::ranges::any_of(arSensitive,
+                               [&](std::string_view sMarker)
+                               {
+                                   return sLowered.find(sMarker) != std::string::npos;
+                               });
+}
+
+class CEncoder
+{
+public:
+    template <typename UInt> void UnsignedValue(UInt tValue)
+    {
+        static_assert(std::is_unsigned_v<UInt>);
+        for (std::size_t nIndex = 0; nIndex < sizeof(UInt); ++nIndex)
+        {
+            bytes_.push_back(static_cast<std::byte>((tValue >> (nIndex * 8)) & 0xff));
+        }
     }
-    void boolean(bool value) {
-        unsigned_value<std::uint8_t>(value ? 1 : 0);
+    void Signed32(std::int32_t nValue)
+    {
+        UnsignedValue(std::bit_cast<std::uint32_t>(nValue));
     }
-    void string(std::string_view value) {
-        unsigned_value<std::uint32_t>(static_cast<std::uint32_t>(value.size()));
+    void Boolean(bool bValue)
+    {
+        UnsignedValue<std::uint8_t>(bValue ? 1 : 0);
+    }
+    void string(std::string_view sValue)
+    {
+        UnsignedValue<std::uint32_t>(static_cast<std::uint32_t>(sValue.size()));
         bytes_.insert(bytes_.end(),
-                      reinterpret_cast<const std::byte*>(value.data()),
-                      reinterpret_cast<const std::byte*>(value.data() + value.size()));
+                      reinterpret_cast<const std::byte *>(sValue.data()),
+                      reinterpret_cast<const std::byte *>(sValue.data() + sValue.size()));
     }
-    std::vector<std::byte> finish() && {
+    std::vector<std::byte> Finish() &&
+    {
         return std::move(bytes_);
     }
 
@@ -101,587 +131,676 @@ private:
     std::vector<std::byte> bytes_;
 };
 
-class Decoder {
+class CDecoder
+{
 public:
-    explicit Decoder(std::span<const std::byte> bytes) : bytes_(bytes) {}
+    explicit CDecoder(std::span<const std::byte> arBytes) : bytes_(arBytes)
+    {
+    }
 
-    template <typename UInt> bool unsigned_value(UInt& value) {
+    template <typename UInt> bool UnsignedValue(UInt &tValue)
+    {
         static_assert(std::is_unsigned_v<UInt>);
-        if (cursor_ > bytes_.size() || bytes_.size() - cursor_ < sizeof(UInt))
-            return false;
-        value = 0;
-        for (std::size_t index = 0; index < sizeof(UInt); ++index) {
-            value |= static_cast<UInt>(std::to_integer<unsigned char>(bytes_[cursor_ + index]))
-                     << (index * 8);
-        }
-        cursor_ += sizeof(UInt);
-        return true;
-    }
-    bool signed32(std::int32_t& value) {
-        std::uint32_t bits = 0;
-        if (!unsigned_value(bits))
-            return false;
-        value = std::bit_cast<std::int32_t>(bits);
-        return true;
-    }
-    bool boolean(bool& value) {
-        std::uint8_t raw = 0;
-        if (!unsigned_value(raw) || raw > 1)
-            return false;
-        value = raw != 0;
-        return true;
-    }
-    bool string(std::string& value) {
-        std::uint32_t size = 0;
-        if (!unsigned_value(size) || size > kMaximumTextBytes || cursor_ > bytes_.size() ||
-            bytes_.size() - cursor_ < size) {
+        if (m_nCursor > bytes_.size() || bytes_.size() - m_nCursor < sizeof(UInt))
+        {
             return false;
         }
-        value.assign(reinterpret_cast<const char*>(bytes_.data() + cursor_), size);
-        cursor_ += size;
+        tValue = 0;
+        for (std::size_t nIndex = 0; nIndex < sizeof(UInt); ++nIndex)
+        {
+            tValue |= static_cast<UInt>(std::to_integer<unsigned char>(bytes_[m_nCursor + nIndex])) << (nIndex * 8);
+        }
+        m_nCursor += sizeof(UInt);
         return true;
     }
-    [[nodiscard]] bool finished() const noexcept {
-        return cursor_ == bytes_.size();
+    bool Signed32(std::int32_t &nValue)
+    {
+        std::uint32_t nBits = 0;
+        if (!UnsignedValue(nBits))
+        {
+            return false;
+        }
+        nValue = std::bit_cast<std::int32_t>(nBits);
+        return true;
+    }
+    bool Boolean(bool &bValue)
+    {
+        std::uint8_t nRaw = 0;
+        if (!UnsignedValue(nRaw) || nRaw > 1)
+        {
+            return false;
+        }
+        bValue = nRaw != 0;
+        return true;
+    }
+    bool string(std::string &sValue)
+    {
+        std::uint32_t nSize = 0;
+        if (!UnsignedValue(nSize) || nSize > nKMaximumTextBytes || m_nCursor > bytes_.size() ||
+            bytes_.size() - m_nCursor < nSize)
+        {
+            return false;
+        }
+        sValue.assign(reinterpret_cast<const char *>(bytes_.data() + m_nCursor), nSize);
+        m_nCursor += nSize;
+        return true;
+    }
+    [[nodiscard]] bool Finished() const noexcept
+    {
+        return m_nCursor == bytes_.size();
     }
 
 private:
     std::span<const std::byte> bytes_;
-    std::size_t cursor_{};
+    std::size_t m_nCursor{};
 };
 
-StorageStatus PutAndFlush(StateStore& store,
-                          std::string_view name_space,
-                          std::string key,
-                          std::span<const std::byte> value) {
-    auto status = store.Set(std::string(name_space), std::move(key), value);
-    return status ? store.Flush() : status;
-}
-
 StorageStatus
-RemoveAndFlush(StateStore& store, std::string_view name_space, const std::string& key) {
-    auto status = store.Remove(std::string(name_space), key);
-    return status ? store.Flush() : status;
+PutAndFlush(StateStore &tStore, std::string_view sNameSpace, std::string sKey, std::span<const std::byte> arValue)
+{
+    auto tStatus = tStore.Set(std::string(sNameSpace), std::move(sKey), arValue);
+    return tStatus ? tStore.Flush() : tStatus;
 }
 
-std::vector<std::byte> Encode(const ServerGroup& group) {
-    Encoder encoder;
-    encoder.unsigned_value<std::uint32_t>(1);
-    encoder.string(group.id);
-    encoder.string(group.name);
-    encoder.signed32(group.sort_order);
-    return std::move(encoder).finish();
+StorageStatus RemoveAndFlush(StateStore &tStore, std::string_view sNameSpace, const std::string &sKey)
+{
+    auto tStatus = tStore.Remove(std::string(sNameSpace), sKey);
+    return tStatus ? tStore.Flush() : tStatus;
 }
 
-StorageResult<ServerGroup> DecodeGroup(std::span<const std::byte> bytes) {
-    Decoder decoder(bytes);
-    std::uint32_t version = 0;
-    ServerGroup value;
-    if (bytes.size() > kMaximumRecordBytes || !decoder.unsigned_value(version) || version != 1 ||
-        !decoder.string(value.id) || !decoder.string(value.name) ||
-        !decoder.signed32(value.sort_order) || !decoder.finished() || !IsValidId(value.id) ||
-        !IsValidText(value.name, false)) {
+std::vector<std::byte> Encode(const ServerGroup &tGroup)
+{
+    CEncoder tEncoder;
+    tEncoder.UnsignedValue<std::uint32_t>(1);
+    tEncoder.string(tGroup.id);
+    tEncoder.string(tGroup.name);
+    tEncoder.Signed32(tGroup.sort_order);
+    return std::move(tEncoder).Finish();
+}
+
+StorageResult<ServerGroup> DecodeGroup(std::span<const std::byte> arBytes)
+{
+    CDecoder tDecoder(arBytes);
+    std::uint32_t nVersion = 0;
+    ServerGroup tValue;
+    if (arBytes.size() > nKMaximumRecordBytes || !tDecoder.UnsignedValue(nVersion) || nVersion != 1 ||
+        !tDecoder.string(tValue.id) || !tDecoder.string(tValue.name) || !tDecoder.Signed32(tValue.sort_order) ||
+        !tDecoder.Finished() || !IsValidId(tValue.id) || !IsValidText(tValue.name, false))
+    {
         return StorageResult<ServerGroup>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid server group record"));
     }
-    return StorageResult<ServerGroup>::Success(std::move(value));
+    return StorageResult<ServerGroup>::Success(std::move(tValue));
 }
 
-std::vector<std::byte> Encode(const ServerProfile& profile) {
-    Encoder encoder;
-    encoder.unsigned_value<std::uint32_t>(2);
-    encoder.string(profile.id);
-    encoder.boolean(profile.group_id.has_value());
-    if (profile.group_id)
-        encoder.string(*profile.group_id);
-    encoder.string(profile.name);
-    encoder.string(profile.host);
-    encoder.unsigned_value(profile.port);
-    encoder.string(profile.username);
-    encoder.string(profile.initial_directory);
-    encoder.unsigned_value<std::uint8_t>(static_cast<std::uint8_t>(profile.authentication));
-    encoder.boolean(profile.credential_ref.has_value());
-    if (profile.credential_ref)
-        encoder.string(*profile.credential_ref);
-    return std::move(encoder).finish();
+std::vector<std::byte> Encode(const ServerProfile &tProfile)
+{
+    CEncoder tEncoder;
+    tEncoder.UnsignedValue<std::uint32_t>(2);
+    tEncoder.string(tProfile.id);
+    tEncoder.Boolean(tProfile.group_id.has_value());
+    if (tProfile.group_id)
+    {
+        tEncoder.string(*tProfile.group_id);
+    }
+    tEncoder.string(tProfile.name);
+    tEncoder.string(tProfile.host);
+    tEncoder.UnsignedValue(tProfile.port);
+    tEncoder.string(tProfile.username);
+    tEncoder.string(tProfile.initial_directory);
+    tEncoder.UnsignedValue<std::uint8_t>(static_cast<std::uint8_t>(tProfile.authentication));
+    tEncoder.Boolean(tProfile.credential_ref.has_value());
+    if (tProfile.credential_ref)
+    {
+        tEncoder.string(*tProfile.credential_ref);
+    }
+    return std::move(tEncoder).Finish();
 }
 
-StorageResult<ServerProfile> DecodeProfile(std::span<const std::byte> bytes) {
-    Decoder decoder(bytes);
-    std::uint32_t version = 0;
-    std::uint8_t authentication = 0;
-    bool has_group = false;
-    bool has_credential = false;
-    ServerProfile value;
-    std::string group_id;
-    std::string credential_ref;
-    if (bytes.size() > kMaximumRecordBytes || !decoder.unsigned_value(version) ||
-        (version != 1 && version != 2) || !decoder.string(value.id) ||
-        !decoder.boolean(has_group) || (has_group && !decoder.string(group_id)) ||
-        !decoder.string(value.name) || !decoder.string(value.host) ||
-        !decoder.unsigned_value(value.port) || !decoder.string(value.username) ||
-        (version >= 2 && !decoder.string(value.initial_directory)) ||
-        !decoder.unsigned_value(authentication) ||
-        authentication > static_cast<std::uint8_t>(AuthenticationKind::KeyboardInteractive) ||
-        !decoder.boolean(has_credential) || (has_credential && !decoder.string(credential_ref)) ||
-        !decoder.finished()) {
+StorageResult<ServerProfile> DecodeProfile(std::span<const std::byte> arBytes)
+{
+    CDecoder tDecoder(arBytes);
+    std::uint32_t nVersion = 0;
+    std::uint8_t nAuthentication = 0;
+    bool bHasGroup = false;
+    bool bHasCredential = false;
+    ServerProfile tValue;
+    std::string sGroupId;
+    std::string sCredentialRef;
+    if (arBytes.size() > nKMaximumRecordBytes || !tDecoder.UnsignedValue(nVersion) ||
+        (nVersion != 1 && nVersion != 2) || !tDecoder.string(tValue.id) || !tDecoder.Boolean(bHasGroup) ||
+        (bHasGroup && !tDecoder.string(sGroupId)) || !tDecoder.string(tValue.name) || !tDecoder.string(tValue.host) ||
+        !tDecoder.UnsignedValue(tValue.port) || !tDecoder.string(tValue.username) ||
+        (nVersion >= 2 && !tDecoder.string(tValue.initial_directory)) || !tDecoder.UnsignedValue(nAuthentication) ||
+        nAuthentication > static_cast<std::uint8_t>(AuthenticationKind::KeyboardInteractive) ||
+        !tDecoder.Boolean(bHasCredential) || (bHasCredential && !tDecoder.string(sCredentialRef)) ||
+        !tDecoder.Finished())
+    {
         return StorageResult<ServerProfile>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid server profile record"));
     }
-    if (has_group)
-        value.group_id = std::move(group_id);
-    if (has_credential)
-        value.credential_ref = std::move(credential_ref);
-    value.authentication = static_cast<AuthenticationKind>(authentication);
-    if (!IsValidId(value.id) || (value.group_id && !IsValidId(*value.group_id)) ||
-        !IsValidText(value.name, false) || !IsValidText(value.host, false) ||
-        !IsValidText(value.username) || !IsValidText(value.initial_directory) || value.port == 0 ||
-        (value.credential_ref && !IsValidText(*value.credential_ref, false))) {
+    if (bHasGroup)
+    {
+        tValue.group_id = std::move(sGroupId);
+    }
+    if (bHasCredential)
+    {
+        tValue.credential_ref = std::move(sCredentialRef);
+    }
+    tValue.authentication = static_cast<AuthenticationKind>(nAuthentication);
+    if (!IsValidId(tValue.id) || (tValue.group_id && !IsValidId(*tValue.group_id)) ||
+        !IsValidText(tValue.name, false) || !IsValidText(tValue.host, false) || !IsValidText(tValue.username) ||
+        !IsValidText(tValue.initial_directory) || tValue.port == 0 ||
+        (tValue.credential_ref && !IsValidText(*tValue.credential_ref, false)))
+    {
         return StorageResult<ServerProfile>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid server profile fields"));
     }
-    return StorageResult<ServerProfile>::Success(std::move(value));
+    return StorageResult<ServerProfile>::Success(std::move(tValue));
 }
 
-std::vector<std::byte> Encode(const EditorRecoveryState& state) {
-    Encoder encoder;
-    encoder.unsigned_value<std::uint32_t>(1);
-    encoder.string(state.document_id);
-    encoder.string(state.remote_uri);
-    encoder.string(state.content_relative_path);
-    encoder.string(state.metadata_relative_path);
-    encoder.boolean(state.dirty);
-    return std::move(encoder).finish();
+std::vector<std::byte> Encode(const EditorRecoveryState &tState)
+{
+    CEncoder tEncoder;
+    tEncoder.UnsignedValue<std::uint32_t>(1);
+    tEncoder.string(tState.document_id);
+    tEncoder.string(tState.remote_uri);
+    tEncoder.string(tState.content_relative_path);
+    tEncoder.string(tState.metadata_relative_path);
+    tEncoder.Boolean(tState.dirty);
+    return std::move(tEncoder).Finish();
 }
 
-StorageResult<EditorRecoveryState> DecodeEditorRecovery(std::span<const std::byte> bytes) {
-    Decoder decoder(bytes);
-    std::uint32_t version = 0;
-    EditorRecoveryState value;
-    if (bytes.size() > kMaximumRecordBytes || !decoder.unsigned_value(version) || version != 1 ||
-        !decoder.string(value.document_id) || !decoder.string(value.remote_uri) ||
-        !decoder.string(value.content_relative_path) ||
-        !decoder.string(value.metadata_relative_path) || !decoder.boolean(value.dirty) ||
-        !decoder.finished() || !IsValidId(value.document_id) ||
-        !IsValidText(value.remote_uri, false) ||
-        !IsSafeRelativeCachePath(value.content_relative_path) ||
-        !IsSafeRelativeCachePath(value.metadata_relative_path)) {
+StorageResult<EditorRecoveryState> DecodeEditorRecovery(std::span<const std::byte> arBytes)
+{
+    CDecoder tDecoder(arBytes);
+    std::uint32_t nVersion = 0;
+    EditorRecoveryState tValue;
+    if (arBytes.size() > nKMaximumRecordBytes || !tDecoder.UnsignedValue(nVersion) || nVersion != 1 ||
+        !tDecoder.string(tValue.document_id) || !tDecoder.string(tValue.remote_uri) ||
+        !tDecoder.string(tValue.content_relative_path) || !tDecoder.string(tValue.metadata_relative_path) ||
+        !tDecoder.Boolean(tValue.dirty) || !tDecoder.Finished() || !IsValidId(tValue.document_id) ||
+        !IsValidText(tValue.remote_uri, false) || !IsSafeRelativeCachePath(tValue.content_relative_path) ||
+        !IsSafeRelativeCachePath(tValue.metadata_relative_path))
+    {
         return StorageResult<EditorRecoveryState>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid editor recovery record"));
     }
-    return StorageResult<EditorRecoveryState>::Success(std::move(value));
+    return StorageResult<EditorRecoveryState>::Success(std::move(tValue));
 }
 
-std::vector<std::byte> Encode(const TransferRecoveryRecord& record) {
-    Encoder encoder;
-    encoder.unsigned_value<std::uint32_t>(2);
-    encoder.unsigned_value(record.id);
-    encoder.string(record.source_uri);
-    encoder.string(record.target_uri);
-    encoder.string(record.effective_target_uri);
-    encoder.unsigned_value(record.bytes_transferred);
-    encoder.unsigned_value(record.bytes_total);
-    encoder.unsigned_value<std::uint8_t>(static_cast<std::uint8_t>(record.state));
-    encoder.unsigned_value<std::uint8_t>(static_cast<std::uint8_t>(record.conflict));
-    encoder.boolean(record.move);
-    encoder.boolean(record.verify_sha256);
-    encoder.string(record.error);
-    return std::move(encoder).finish();
+std::vector<std::byte> Encode(const TransferRecoveryRecord &tRecord)
+{
+    CEncoder tEncoder;
+    tEncoder.UnsignedValue<std::uint32_t>(2);
+    tEncoder.UnsignedValue(tRecord.id);
+    tEncoder.string(tRecord.source_uri);
+    tEncoder.string(tRecord.target_uri);
+    tEncoder.string(tRecord.effective_target_uri);
+    tEncoder.UnsignedValue(tRecord.bytes_transferred);
+    tEncoder.UnsignedValue(tRecord.bytes_total);
+    tEncoder.UnsignedValue<std::uint8_t>(static_cast<std::uint8_t>(tRecord.state));
+    tEncoder.UnsignedValue<std::uint8_t>(static_cast<std::uint8_t>(tRecord.conflict));
+    tEncoder.Boolean(tRecord.move);
+    tEncoder.Boolean(tRecord.verify_sha256);
+    tEncoder.string(tRecord.error);
+    return std::move(tEncoder).Finish();
 }
 
-StorageResult<TransferRecoveryRecord> DecodeTransferRecovery(std::span<const std::byte> bytes) {
-    Decoder decoder(bytes);
-    std::uint32_t version = 0;
-    std::uint8_t state = 0;
-    std::uint8_t conflict = 0;
-    TransferRecoveryRecord value;
-    bool decoded = false;
-    if (bytes.size() <= kMaximumRecordBytes && decoder.unsigned_value(version) &&
-        (version == 1 || version == 2) && decoder.unsigned_value(value.id) &&
-        decoder.string(value.source_uri) && decoder.string(value.target_uri)) {
-        if (version == 1) {
-            value.effective_target_uri = value.target_uri;
-            decoded = decoder.unsigned_value(value.bytes_transferred) &&
-                      decoder.unsigned_value(value.bytes_total) && decoder.unsigned_value(state) &&
-                      decoder.boolean(value.verify_sha256) && decoder.finished();
+StorageResult<TransferRecoveryRecord> DecodeTransferRecovery(std::span<const std::byte> arBytes)
+{
+    CDecoder tDecoder(arBytes);
+    std::uint32_t nVersion = 0;
+    std::uint8_t nState = 0;
+    std::uint8_t nConflict = 0;
+    TransferRecoveryRecord tValue;
+    bool bDecoded = false;
+    if (arBytes.size() <= nKMaximumRecordBytes && tDecoder.UnsignedValue(nVersion) &&
+        (nVersion == 1 || nVersion == 2) && tDecoder.UnsignedValue(tValue.id) && tDecoder.string(tValue.source_uri) &&
+        tDecoder.string(tValue.target_uri))
+    {
+        if (nVersion == 1)
+        {
+            tValue.effective_target_uri = tValue.target_uri;
+            bDecoded = tDecoder.UnsignedValue(tValue.bytes_transferred) && tDecoder.UnsignedValue(tValue.bytes_total) &&
+                       tDecoder.UnsignedValue(nState) && tDecoder.Boolean(tValue.verify_sha256) && tDecoder.Finished();
             // Version 1 did not persist the conflict policy. Resume is the only
             // safe interpretation for a potentially partial destination.
-            value.conflict = TransferRecoveryConflictPolicy::Resume;
-        } else {
-            decoded = decoder.string(value.effective_target_uri) &&
-                      decoder.unsigned_value(value.bytes_transferred) &&
-                      decoder.unsigned_value(value.bytes_total) && decoder.unsigned_value(state) &&
-                      decoder.unsigned_value(conflict) && decoder.boolean(value.move) &&
-                      decoder.boolean(value.verify_sha256) && decoder.string(value.error) &&
-                      decoder.finished();
-            if (decoded) {
-                value.conflict = static_cast<TransferRecoveryConflictPolicy>(conflict);
+            tValue.conflict = TransferRecoveryConflictPolicy::Resume;
+        }
+        else
+        {
+            bDecoded = tDecoder.string(tValue.effective_target_uri) &&
+                       tDecoder.UnsignedValue(tValue.bytes_transferred) && tDecoder.UnsignedValue(tValue.bytes_total) &&
+                       tDecoder.UnsignedValue(nState) && tDecoder.UnsignedValue(nConflict) &&
+                       tDecoder.Boolean(tValue.move) && tDecoder.Boolean(tValue.verify_sha256) &&
+                       tDecoder.string(tValue.error) && tDecoder.Finished();
+            if (bDecoded)
+            {
+                tValue.conflict = static_cast<TransferRecoveryConflictPolicy>(nConflict);
             }
         }
     }
-    if (!decoded || value.id == 0 ||
-        state > static_cast<std::uint8_t>(TransferRecoveryState::Failed) ||
-        conflict > static_cast<std::uint8_t>(TransferRecoveryConflictPolicy::Resume) ||
-        !IsValidText(value.source_uri, false) || !IsValidText(value.target_uri, false) ||
-        !IsValidText(value.effective_target_uri, false) || !IsValidText(value.error, true) ||
-        value.bytes_transferred > value.bytes_total) {
+    if (!bDecoded || tValue.id == 0 || nState > static_cast<std::uint8_t>(TransferRecoveryState::Failed) ||
+        nConflict > static_cast<std::uint8_t>(TransferRecoveryConflictPolicy::Resume) ||
+        !IsValidText(tValue.source_uri, false) || !IsValidText(tValue.target_uri, false) ||
+        !IsValidText(tValue.effective_target_uri, false) || !IsValidText(tValue.error, true) ||
+        tValue.bytes_transferred > tValue.bytes_total)
+    {
         return StorageResult<TransferRecoveryRecord>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid transfer recovery record"));
     }
-    value.state = static_cast<TransferRecoveryState>(state);
-    return StorageResult<TransferRecoveryRecord>::Success(std::move(value));
+    tValue.state = static_cast<TransferRecoveryState>(nState);
+    return StorageResult<TransferRecoveryRecord>::Success(std::move(tValue));
 }
 
-std::vector<std::byte> Encode(const PortForwardRecord& record) {
-    Encoder encoder;
-    encoder.unsigned_value<std::uint32_t>(1);
-    encoder.unsigned_value(record.local_port);
-    encoder.string(record.bind_address);
-    encoder.string(record.target_address);
-    encoder.unsigned_value(record.target_port);
-    encoder.boolean(record.proxy_enabled);
-    encoder.boolean(record.firewall_enabled);
-    return std::move(encoder).finish();
+std::vector<std::byte> Encode(const PortForwardRecord &tRecord)
+{
+    CEncoder tEncoder;
+    tEncoder.UnsignedValue<std::uint32_t>(1);
+    tEncoder.UnsignedValue(tRecord.local_port);
+    tEncoder.string(tRecord.bind_address);
+    tEncoder.string(tRecord.target_address);
+    tEncoder.UnsignedValue(tRecord.target_port);
+    tEncoder.Boolean(tRecord.proxy_enabled);
+    tEncoder.Boolean(tRecord.firewall_enabled);
+    return std::move(tEncoder).Finish();
 }
 
-bool ValidPortForward(const PortForwardRecord& record) {
-    return record.local_port != 0 && record.target_port != 0 &&
-           (record.bind_address == "127.0.0.1" || record.bind_address == "0.0.0.0") &&
-           IsValidText(record.target_address, false);
+bool ValidPortForward(const PortForwardRecord &tRecord)
+{
+    return tRecord.local_port != 0 && tRecord.target_port != 0 &&
+           (tRecord.bind_address == "127.0.0.1" || tRecord.bind_address == "0.0.0.0") &&
+           IsValidText(tRecord.target_address, false);
 }
 
-std::string PortForwardKey(std::string_view bind_address, std::uint16_t local_port) {
-    return std::string(bind_address) + "." + std::to_string(local_port);
+std::string PortForwardKey(std::string_view sBindAddress, std::uint16_t nLocalPort)
+{
+    return std::string(sBindAddress) + "." + std::to_string(nLocalPort);
 }
 
-StorageResult<PortForwardRecord> DecodePortForward(std::span<const std::byte> bytes) {
-    Decoder decoder(bytes);
-    std::uint32_t version{};
-    PortForwardRecord value;
-    if (bytes.size() > kMaximumRecordBytes || !decoder.unsigned_value(version) || version != 1 ||
-        !decoder.unsigned_value(value.local_port) || !decoder.string(value.bind_address) ||
-        !decoder.string(value.target_address) || !decoder.unsigned_value(value.target_port) ||
-        !decoder.boolean(value.proxy_enabled) || !decoder.boolean(value.firewall_enabled) ||
-        !decoder.finished() || !ValidPortForward(value)) {
+StorageResult<PortForwardRecord> DecodePortForward(std::span<const std::byte> arBytes)
+{
+    CDecoder tDecoder(arBytes);
+    std::uint32_t nVersion{};
+    PortForwardRecord tValue;
+    if (arBytes.size() > nKMaximumRecordBytes || !tDecoder.UnsignedValue(nVersion) || nVersion != 1 ||
+        !tDecoder.UnsignedValue(tValue.local_port) || !tDecoder.string(tValue.bind_address) ||
+        !tDecoder.string(tValue.target_address) || !tDecoder.UnsignedValue(tValue.target_port) ||
+        !tDecoder.Boolean(tValue.proxy_enabled) || !tDecoder.Boolean(tValue.firewall_enabled) || !tDecoder.Finished() ||
+        !ValidPortForward(tValue))
+    {
         return StorageResult<PortForwardRecord>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid port forward record"));
     }
-    return StorageResult<PortForwardRecord>::Success(std::move(value));
+    return StorageResult<PortForwardRecord>::Success(std::move(tValue));
 }
 
-std::string FirewallRuleKey(std::string_view session_id, std::uint16_t local_port) {
-    return std::string(session_id) + "." + std::to_string(local_port);
+std::string FirewallRuleKey(std::string_view sSessionId, std::uint16_t nLocalPort)
+{
+    return std::string(sSessionId) + "." + std::to_string(nLocalPort);
 }
 
-bool ValidFirewallRule(const FirewallRuleRecord& record) {
-    return IsValidId(record.session_id) && record.session_id.size() == 32 &&
-           record.local_port != 0 && IsValidText(record.display_name, false);
+bool ValidFirewallRule(const FirewallRuleRecord &tRecord)
+{
+    return IsValidId(tRecord.session_id) && tRecord.session_id.size() == 32 && tRecord.local_port != 0 &&
+           IsValidText(tRecord.display_name, false);
 }
 
-std::vector<std::byte> Encode(const FirewallRuleRecord& record) {
-    Encoder encoder;
-    encoder.unsigned_value<std::uint32_t>(1);
-    encoder.string(record.session_id);
-    encoder.unsigned_value(record.local_port);
-    encoder.string(record.display_name);
-    return std::move(encoder).finish();
+std::vector<std::byte> Encode(const FirewallRuleRecord &tRecord)
+{
+    CEncoder tEncoder;
+    tEncoder.UnsignedValue<std::uint32_t>(1);
+    tEncoder.string(tRecord.session_id);
+    tEncoder.UnsignedValue(tRecord.local_port);
+    tEncoder.string(tRecord.display_name);
+    return std::move(tEncoder).Finish();
 }
 
-StorageResult<FirewallRuleRecord> DecodeFirewallRule(std::span<const std::byte> bytes) {
-    Decoder decoder(bytes);
-    std::uint32_t version{};
-    FirewallRuleRecord value;
-    if (bytes.size() > kMaximumRecordBytes || !decoder.unsigned_value(version) || version != 1 ||
-        !decoder.string(value.session_id) || !decoder.unsigned_value(value.local_port) ||
-        !decoder.string(value.display_name) || !decoder.finished() || !ValidFirewallRule(value)) {
+StorageResult<FirewallRuleRecord> DecodeFirewallRule(std::span<const std::byte> arBytes)
+{
+    CDecoder tDecoder(arBytes);
+    std::uint32_t nVersion{};
+    FirewallRuleRecord tValue;
+    if (arBytes.size() > nKMaximumRecordBytes || !tDecoder.UnsignedValue(nVersion) || nVersion != 1 ||
+        !tDecoder.string(tValue.session_id) || !tDecoder.UnsignedValue(tValue.local_port) ||
+        !tDecoder.string(tValue.display_name) || !tDecoder.Finished() || !ValidFirewallRule(tValue))
+    {
         return StorageResult<FirewallRuleRecord>::Failure(
             StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid firewall rule record"));
     }
-    return StorageResult<FirewallRuleRecord>::Success(std::move(value));
+    return StorageResult<FirewallRuleRecord>::Success(std::move(tValue));
 }
 
 template <typename Value, typename DecoderFunction>
-StorageResult<std::optional<Value>> FindRecord(const StateStore& store,
-                                               std::string_view name_space,
-                                               const std::string& key,
-                                               DecoderFunction decode) {
-    auto bytes = store.Get(std::string(name_space), key);
-    if (!bytes && bytes.status().code == StorageErrc::not_found) {
+StorageResult<std::optional<Value>>
+FindRecord(const StateStore &tStore, std::string_view sNameSpace, const std::string &sKey, DecoderFunction tDecode)
+{
+    auto tBytes = tStore.Get(std::string(sNameSpace), sKey);
+    if (!tBytes && tBytes.status().code == StorageErrc::not_found)
+    {
         return StorageResult<std::optional<Value>>::Success(std::nullopt);
     }
-    if (!bytes) {
-        return StorageResult<std::optional<Value>>::Failure(bytes.status());
+    if (!tBytes)
+    {
+        return StorageResult<std::optional<Value>>::Failure(tBytes.status());
     }
-    auto value = decode(bytes.value());
-    if (!value) {
-        return StorageResult<std::optional<Value>>::Failure(value.status());
+    auto tValue = tDecode(tBytes.value());
+    if (!tValue)
+    {
+        return StorageResult<std::optional<Value>>::Failure(tValue.status());
     }
-    return StorageResult<std::optional<Value>>::Success(
-        std::optional<Value>(std::move(value).value()));
+    return StorageResult<std::optional<Value>>::Success(std::optional<Value>(std::move(tValue).value()));
 }
 
 template <typename Value, typename DecoderFunction>
 StorageResult<std::vector<Value>>
-ListRecords(const StateStore& store, std::string_view name_space, DecoderFunction decode) {
-    auto entries = store.List(std::string(name_space));
-    if (!entries) {
-        return StorageResult<std::vector<Value>>::Failure(entries.status());
+ListRecords(const StateStore &tStore, std::string_view sNameSpace, DecoderFunction tDecode)
+{
+    auto tEntries = tStore.List(std::string(sNameSpace));
+    if (!tEntries)
+    {
+        return StorageResult<std::vector<Value>>::Failure(tEntries.status());
     }
-    std::vector<Value> values;
-    values.reserve(entries.value().size());
-    for (const auto& entry : entries.value()) {
-        auto value = decode(entry.value);
-        if (!value) {
-            return StorageResult<std::vector<Value>>::Failure(value.status());
+    std::vector<Value> arValues;
+    arValues.reserve(tEntries.value().size());
+    for (const auto &tEntry : tEntries.value())
+    {
+        auto tValue = tDecode(tEntry.value);
+        if (!tValue)
+        {
+            return StorageResult<std::vector<Value>>::Failure(tValue.status());
         }
-        values.push_back(std::move(value).value());
+        arValues.push_back(std::move(tValue).value());
     }
-    return StorageResult<std::vector<Value>>::Success(std::move(values));
+    return StorageResult<std::vector<Value>>::Success(std::move(arValues));
 }
 
 } // namespace
 
-StorageResult<std::unique_ptr<ApplicationRepository>>
-ApplicationRepository::Open(StateStore& store) {
+StorageResult<std::unique_ptr<ApplicationRepository>> ApplicationRepository::Open(StateStore &tStore)
+{
     // 首次打开直接写入当前 schema 版本；已有库必须完整解码且版本完全一致。开发阶段
     // 不执行隐式迁移，版本不匹配时明确失败，由调用方按“删库重建”策略处理。
-    auto schema = store.Get(std::string(kSchemaNamespace), std::string(kSchemaVersionKey));
-    if (!schema && schema.status().code == StorageErrc::not_found) {
-        Encoder encoder;
-        encoder.unsigned_value<std::uint32_t>(kCurrentSchemaVersion);
-        auto bytes = std::move(encoder).finish();
-        auto status = PutAndFlush(store, kSchemaNamespace, std::string(kSchemaVersionKey), bytes);
-        if (!status) {
-            return StorageResult<std::unique_ptr<ApplicationRepository>>::Failure(
-                std::move(status));
+    auto tSchema = tStore.Get(std::string(sKSchemaNamespace), std::string(sKSchemaVersionKey));
+    if (!tSchema && tSchema.status().code == StorageErrc::not_found)
+    {
+        CEncoder tEncoder;
+        tEncoder.UnsignedValue<std::uint32_t>(kCurrentSchemaVersion);
+        auto tBytes = std::move(tEncoder).Finish();
+        auto tStatus = PutAndFlush(tStore, sKSchemaNamespace, std::string(sKSchemaVersionKey), tBytes);
+        if (!tStatus)
+        {
+            return StorageResult<std::unique_ptr<ApplicationRepository>>::Failure(std::move(tStatus));
         }
-    } else if (!schema) {
-        return StorageResult<std::unique_ptr<ApplicationRepository>>::Failure(schema.status());
-    } else {
-        Decoder decoder(schema.value());
-        std::uint32_t version = 0;
-        if (!decoder.unsigned_value(version) || !decoder.finished()) {
+    }
+    else if (!tSchema)
+    {
+        return StorageResult<std::unique_ptr<ApplicationRepository>>::Failure(tSchema.status());
+    }
+    else
+    {
+        CDecoder tDecoder(tSchema.value());
+        std::uint32_t nVersion = 0;
+        if (!tDecoder.UnsignedValue(nVersion) || !tDecoder.Finished())
+        {
             return StorageResult<std::unique_ptr<ApplicationRepository>>::Failure(
                 StorageStatus::Error(StorageErrc::corrupt_data, L"Invalid schema version"));
         }
-        if (version != kCurrentSchemaVersion) {
+        if (nVersion != kCurrentSchemaVersion)
+        {
             return StorageResult<std::unique_ptr<ApplicationRepository>>::Failure(
-                StorageStatus::Error(StorageErrc::unsupported,
-                                     L"Unsupported application state schema"));
+                StorageStatus::Error(StorageErrc::unsupported, L"Unsupported application state schema"));
         }
     }
     return StorageResult<std::unique_ptr<ApplicationRepository>>::Success(
-        std::unique_ptr<ApplicationRepository>(new ApplicationRepository(store)));
+        std::unique_ptr<ApplicationRepository>(new ApplicationRepository(tStore)));
 }
 
-StorageStatus ApplicationRepository::UpsertServerGroup(const ServerGroup& group) {
-    if (!IsValidId(group.id) || !IsValidText(group.name, false)) {
+StorageStatus ApplicationRepository::UpsertServerGroup(const ServerGroup &tGroup)
+{
+    if (!IsValidId(tGroup.id) || !IsValidText(tGroup.name, false))
+    {
         return Invalid(L"Invalid server group");
     }
-    const auto bytes = Encode(group);
-    return PutAndFlush(store_, kServerGroupsNamespace, group.id, bytes);
+    const auto tBytes = Encode(tGroup);
+    return PutAndFlush(m_tStore, sKServerGroupsNamespace, tGroup.id, tBytes);
 }
 
-StorageResult<std::optional<ServerGroup>>
-ApplicationRepository::FindServerGroup(const std::string& id) const {
-    if (!IsValidId(id)) {
+StorageResult<std::optional<ServerGroup>> ApplicationRepository::FindServerGroup(const std::string &sId) const
+{
+    if (!IsValidId(sId))
+    {
         return StorageResult<std::optional<ServerGroup>>::Failure(Invalid(L"Invalid group id"));
     }
-    return FindRecord<ServerGroup>(store_, kServerGroupsNamespace, id, DecodeGroup);
+    return FindRecord<ServerGroup>(m_tStore, sKServerGroupsNamespace, sId, DecodeGroup);
 }
 
-StorageResult<std::vector<ServerGroup>> ApplicationRepository::ListServerGroups() const {
-    return ListRecords<ServerGroup>(store_, kServerGroupsNamespace, DecodeGroup);
+StorageResult<std::vector<ServerGroup>> ApplicationRepository::ListServerGroups() const
+{
+    return ListRecords<ServerGroup>(m_tStore, sKServerGroupsNamespace, DecodeGroup);
 }
 
-StorageStatus ApplicationRepository::RemoveServerGroup(const std::string& id) {
-    return RemoveServerGroupAndUngroup(id);
+StorageStatus ApplicationRepository::RemoveServerGroup(const std::string &sId)
+{
+    return RemoveServerGroupAndUngroup(sId);
 }
 
-StorageStatus ApplicationRepository::RemoveServerGroupAndUngroup(const std::string& id) {
-    auto group = FindServerGroup(id);
-    if (!group) {
-        return group.status();
+StorageStatus ApplicationRepository::RemoveServerGroupAndUngroup(const std::string &sId)
+{
+    auto tGroup = FindServerGroup(sId);
+    if (!tGroup)
+    {
+        return tGroup.status();
     }
-    if (!group.value()) {
+    if (!tGroup.value())
+    {
         return StorageStatus::Error(StorageErrc::not_found, L"Server group does not exist");
     }
-    auto profiles = ListServerProfiles();
-    if (!profiles) {
-        return profiles.status();
+    auto tProfiles = ListServerProfiles();
+    if (!tProfiles)
+    {
+        return tProfiles.status();
     }
-    std::vector<StateMutation> changes;
-    changes.reserve(profiles.value().size() + 1);
-    for (auto& profile : profiles.value()) {
-        if (profile.group_id != id) {
+    std::vector<StateMutation> arChanges;
+    arChanges.reserve(tProfiles.value().size() + 1);
+    for (auto &tProfile : tProfiles.value())
+    {
+        if (tProfile.group_id != sId)
+        {
             continue;
         }
-        profile.group_id.reset();
-        changes.push_back({StateMutation::Kind::Set,
-                           std::string(kServerProfilesNamespace),
-                           profile.id,
-                           Encode(profile)});
+        tProfile.group_id.reset();
+        arChanges.push_back(
+            {StateMutation::Kind::Set, std::string(sKServerProfilesNamespace), tProfile.id, Encode(tProfile)});
     }
-    changes.push_back({StateMutation::Kind::Remove, std::string(kServerGroupsNamespace), id, {}});
-    return store_.ApplyBatch(changes);
+    arChanges.push_back({StateMutation::Kind::Remove, std::string(sKServerGroupsNamespace), sId, {}});
+    return m_tStore.ApplyBatch(arChanges);
 }
 
-StorageStatus ApplicationRepository::UpsertServerProfile(const ServerProfile& profile) {
-    if (!IsValidId(profile.id) || (profile.group_id && !IsValidId(*profile.group_id)) ||
-        !IsValidText(profile.name, false) || !IsValidText(profile.host, false) ||
-        !IsValidText(profile.username) || !IsValidText(profile.initial_directory) ||
-        profile.port == 0 ||
-        (profile.credential_ref && !IsValidText(*profile.credential_ref, false))) {
+StorageStatus ApplicationRepository::UpsertServerProfile(const ServerProfile &tProfile)
+{
+    if (!IsValidId(tProfile.id) || (tProfile.group_id && !IsValidId(*tProfile.group_id)) ||
+        !IsValidText(tProfile.name, false) || !IsValidText(tProfile.host, false) || !IsValidText(tProfile.username) ||
+        !IsValidText(tProfile.initial_directory) || tProfile.port == 0 ||
+        (tProfile.credential_ref && !IsValidText(*tProfile.credential_ref, false)))
+    {
         return Invalid(L"Invalid server profile");
     }
-    const auto bytes = Encode(profile);
-    return PutAndFlush(store_, kServerProfilesNamespace, profile.id, bytes);
+    const auto tBytes = Encode(tProfile);
+    return PutAndFlush(m_tStore, sKServerProfilesNamespace, tProfile.id, tBytes);
 }
 
-StorageResult<std::optional<ServerProfile>>
-ApplicationRepository::FindServerProfile(const std::string& id) const {
-    if (!IsValidId(id)) {
-        return StorageResult<std::optional<ServerProfile>>::Failure(
-            Invalid(L"Invalid server profile id"));
+StorageResult<std::optional<ServerProfile>> ApplicationRepository::FindServerProfile(const std::string &sId) const
+{
+    if (!IsValidId(sId))
+    {
+        return StorageResult<std::optional<ServerProfile>>::Failure(Invalid(L"Invalid server profile id"));
     }
-    return FindRecord<ServerProfile>(store_, kServerProfilesNamespace, id, DecodeProfile);
+    return FindRecord<ServerProfile>(m_tStore, sKServerProfilesNamespace, sId, DecodeProfile);
 }
 
-StorageResult<std::vector<ServerProfile>> ApplicationRepository::ListServerProfiles() const {
-    return ListRecords<ServerProfile>(store_, kServerProfilesNamespace, DecodeProfile);
+StorageResult<std::vector<ServerProfile>> ApplicationRepository::ListServerProfiles() const
+{
+    return ListRecords<ServerProfile>(m_tStore, sKServerProfilesNamespace, DecodeProfile);
 }
 
-StorageStatus ApplicationRepository::RemoveServerProfile(const std::string& id) {
-    if (!IsValidId(id))
+StorageStatus ApplicationRepository::RemoveServerProfile(const std::string &sId)
+{
+    if (!IsValidId(sId))
+    {
         return Invalid(L"Invalid server profile id");
-    return RemoveAndFlush(store_, kServerProfilesNamespace, id);
+    }
+    return RemoveAndFlush(m_tStore, sKServerProfilesNamespace, sId);
 }
 
-StorageStatus ApplicationRepository::SetSetting(std::string key, std::string value) {
-    if (!IsValidId(key) || !IsValidText(value) || LooksSensitiveSettingKey(key)) {
+StorageStatus ApplicationRepository::SetSetting(std::string sKey, std::string sValue)
+{
+    if (!IsValidId(sKey) || !IsValidText(sValue) || LooksSensitiveSettingKey(sKey))
+    {
         return Invalid(L"Invalid or sensitive setting key/value");
     }
-    const auto bytes =
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(value.data()), value.size());
-    return PutAndFlush(store_, kSettingsNamespace, std::move(key), bytes);
+    const auto tBytes = std::span<const std::byte>(reinterpret_cast<const std::byte *>(sValue.data()), sValue.size());
+    return PutAndFlush(m_tStore, sKSettingsNamespace, std::move(sKey), tBytes);
 }
 
-StorageResult<std::optional<std::string>>
-ApplicationRepository::GetSetting(const std::string& key) const {
-    if (!IsValidId(key) || LooksSensitiveSettingKey(key)) {
-        return StorageResult<std::optional<std::string>>::Failure(
-            Invalid(L"Invalid or sensitive setting key"));
+StorageResult<std::optional<std::string>> ApplicationRepository::GetSetting(const std::string &sKey) const
+{
+    if (!IsValidId(sKey) || LooksSensitiveSettingKey(sKey))
+    {
+        return StorageResult<std::optional<std::string>>::Failure(Invalid(L"Invalid or sensitive setting key"));
     }
-    auto bytes = store_.Get(std::string(kSettingsNamespace), key);
-    if (!bytes && bytes.status().code == StorageErrc::not_found) {
+    auto tBytes = m_tStore.Get(std::string(sKSettingsNamespace), sKey);
+    if (!tBytes && tBytes.status().code == StorageErrc::not_found)
+    {
         return StorageResult<std::optional<std::string>>::Success(std::nullopt);
     }
-    if (!bytes) {
-        return StorageResult<std::optional<std::string>>::Failure(bytes.status());
+    if (!tBytes)
+    {
+        return StorageResult<std::optional<std::string>>::Failure(tBytes.status());
     }
-    if (bytes.value().empty()) {
+    if (tBytes.value().empty())
+    {
         return StorageResult<std::optional<std::string>>::Success(std::string{});
     }
     return StorageResult<std::optional<std::string>>::Success(
-        std::string(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size()));
+        std::string(reinterpret_cast<const char *>(tBytes.value().data()), tBytes.value().size()));
 }
 
-StorageStatus ApplicationRepository::RemoveSetting(const std::string& key) {
-    if (!IsValidId(key) || LooksSensitiveSettingKey(key)) {
+StorageStatus ApplicationRepository::RemoveSetting(const std::string &sKey)
+{
+    if (!IsValidId(sKey) || LooksSensitiveSettingKey(sKey))
+    {
         return Invalid(L"Invalid or sensitive setting key");
     }
-    return RemoveAndFlush(store_, kSettingsNamespace, key);
+    return RemoveAndFlush(m_tStore, sKSettingsNamespace, sKey);
 }
 
-StorageStatus ApplicationRepository::UpsertEditorRecovery(const EditorRecoveryState& state) {
-    if (!IsValidId(state.document_id) || !IsValidText(state.remote_uri, false) ||
-        !IsSafeRelativeCachePath(state.content_relative_path) ||
-        !IsSafeRelativeCachePath(state.metadata_relative_path)) {
+StorageStatus ApplicationRepository::UpsertEditorRecovery(const EditorRecoveryState &tState)
+{
+    if (!IsValidId(tState.document_id) || !IsValidText(tState.remote_uri, false) ||
+        !IsSafeRelativeCachePath(tState.content_relative_path) ||
+        !IsSafeRelativeCachePath(tState.metadata_relative_path))
+    {
         return Invalid(L"Invalid editor recovery state");
     }
-    const auto bytes = Encode(state);
-    return PutAndFlush(store_, kEditorRecoveryNamespace, state.document_id, bytes);
+    const auto tBytes = Encode(tState);
+    return PutAndFlush(m_tStore, sKEditorRecoveryNamespace, tState.document_id, tBytes);
 }
 
-StorageResult<std::vector<EditorRecoveryState>> ApplicationRepository::ListEditorRecovery() const {
-    return ListRecords<EditorRecoveryState>(store_, kEditorRecoveryNamespace, DecodeEditorRecovery);
+StorageResult<std::vector<EditorRecoveryState>> ApplicationRepository::ListEditorRecovery() const
+{
+    return ListRecords<EditorRecoveryState>(m_tStore, sKEditorRecoveryNamespace, DecodeEditorRecovery);
 }
 
-StorageStatus ApplicationRepository::RemoveEditorRecovery(const std::string& document_id) {
-    if (!IsValidId(document_id))
+StorageStatus ApplicationRepository::RemoveEditorRecovery(const std::string &sDocumentId)
+{
+    if (!IsValidId(sDocumentId))
+    {
         return Invalid(L"Invalid document id");
-    return RemoveAndFlush(store_, kEditorRecoveryNamespace, document_id);
+    }
+    return RemoveAndFlush(m_tStore, sKEditorRecoveryNamespace, sDocumentId);
 }
 
-StorageStatus ApplicationRepository::UpsertTransferRecovery(const TransferRecoveryRecord& record) {
-    if (record.id == 0 || !IsValidText(record.source_uri, false) ||
-        !IsValidText(record.target_uri, false) ||
-        !IsValidText(record.effective_target_uri, false) || !IsValidText(record.error, true) ||
-        record.conflict > TransferRecoveryConflictPolicy::Resume ||
-        record.bytes_transferred > record.bytes_total) {
+StorageStatus ApplicationRepository::UpsertTransferRecovery(const TransferRecoveryRecord &tRecord)
+{
+    if (tRecord.id == 0 || !IsValidText(tRecord.source_uri, false) || !IsValidText(tRecord.target_uri, false) ||
+        !IsValidText(tRecord.effective_target_uri, false) || !IsValidText(tRecord.error, true) ||
+        tRecord.conflict > TransferRecoveryConflictPolicy::Resume || tRecord.bytes_transferred > tRecord.bytes_total)
+    {
         return Invalid(L"Invalid transfer recovery record");
     }
-    const auto bytes = Encode(record);
-    return PutAndFlush(store_, kTransferRecoveryNamespace, std::to_string(record.id), bytes);
+    const auto tBytes = Encode(tRecord);
+    return PutAndFlush(m_tStore, sKTransferRecoveryNamespace, std::to_string(tRecord.id), tBytes);
 }
 
-StorageResult<std::vector<TransferRecoveryRecord>>
-ApplicationRepository::ListTransferRecovery() const {
-    return ListRecords<TransferRecoveryRecord>(
-        store_, kTransferRecoveryNamespace, DecodeTransferRecovery);
+StorageResult<std::vector<TransferRecoveryRecord>> ApplicationRepository::ListTransferRecovery() const
+{
+    return ListRecords<TransferRecoveryRecord>(m_tStore, sKTransferRecoveryNamespace, DecodeTransferRecovery);
 }
 
-StorageStatus ApplicationRepository::RemoveTransferRecovery(std::uint64_t id) {
-    if (id == 0)
+StorageStatus ApplicationRepository::RemoveTransferRecovery(std::uint64_t nId)
+{
+    if (nId == 0)
+    {
         return Invalid(L"Invalid transfer id");
-    return RemoveAndFlush(store_, kTransferRecoveryNamespace, std::to_string(id));
+    }
+    return RemoveAndFlush(m_tStore, sKTransferRecoveryNamespace, std::to_string(nId));
 }
 
-StorageStatus ApplicationRepository::UpsertPortForward(const PortForwardRecord& record) {
-    if (!ValidPortForward(record))
+StorageStatus ApplicationRepository::UpsertPortForward(const PortForwardRecord &tRecord)
+{
+    if (!ValidPortForward(tRecord))
+    {
         return Invalid(L"Invalid port forward");
-    const auto bytes = Encode(record);
-    return PutAndFlush(store_,
-                       kPortForwardsNamespace,
-                       PortForwardKey(record.bind_address, record.local_port),
-                       bytes);
+    }
+    const auto tBytes = Encode(tRecord);
+    return PutAndFlush(
+        m_tStore, sKPortForwardsNamespace, PortForwardKey(tRecord.bind_address, tRecord.local_port), tBytes);
 }
 
-StorageResult<std::vector<PortForwardRecord>> ApplicationRepository::ListPortForwards() const {
-    return ListRecords<PortForwardRecord>(store_, kPortForwardsNamespace, DecodePortForward);
+StorageResult<std::vector<PortForwardRecord>> ApplicationRepository::ListPortForwards() const
+{
+    return ListRecords<PortForwardRecord>(m_tStore, sKPortForwardsNamespace, DecodePortForward);
 }
 
-StorageStatus ApplicationRepository::RemovePortForward(const std::string& bind_address,
-                                                       std::uint16_t local_port) {
-    if ((bind_address != "127.0.0.1" && bind_address != "0.0.0.0") || local_port == 0) {
+StorageStatus ApplicationRepository::RemovePortForward(const std::string &sBindAddress, std::uint16_t nLocalPort)
+{
+    if ((sBindAddress != "127.0.0.1" && sBindAddress != "0.0.0.0") || nLocalPort == 0)
+    {
         return Invalid(L"Invalid port forward identity");
     }
-    return RemoveAndFlush(store_, kPortForwardsNamespace, PortForwardKey(bind_address, local_port));
+    return RemoveAndFlush(m_tStore, sKPortForwardsNamespace, PortForwardKey(sBindAddress, nLocalPort));
 }
 
-StorageStatus ApplicationRepository::UpsertFirewallRule(const FirewallRuleRecord& record) {
-    if (!ValidFirewallRule(record))
+StorageStatus ApplicationRepository::UpsertFirewallRule(const FirewallRuleRecord &tRecord)
+{
+    if (!ValidFirewallRule(tRecord))
+    {
         return Invalid(L"Invalid firewall rule");
-    const auto bytes = Encode(record);
-    return PutAndFlush(store_,
-                       kFirewallRulesNamespace,
-                       FirewallRuleKey(record.session_id, record.local_port),
-                       bytes);
+    }
+    const auto tBytes = Encode(tRecord);
+    return PutAndFlush(
+        m_tStore, sKFirewallRulesNamespace, FirewallRuleKey(tRecord.session_id, tRecord.local_port), tBytes);
 }
 
-StorageResult<std::vector<FirewallRuleRecord>> ApplicationRepository::ListFirewallRules() const {
-    return ListRecords<FirewallRuleRecord>(store_, kFirewallRulesNamespace, DecodeFirewallRule);
+StorageResult<std::vector<FirewallRuleRecord>> ApplicationRepository::ListFirewallRules() const
+{
+    return ListRecords<FirewallRuleRecord>(m_tStore, sKFirewallRulesNamespace, DecodeFirewallRule);
 }
 
-StorageStatus ApplicationRepository::RemoveFirewallRule(const std::string& session_id,
-                                                        std::uint16_t local_port) {
-    if (!IsValidId(session_id) || session_id.size() != 32 || local_port == 0)
+StorageStatus ApplicationRepository::RemoveFirewallRule(const std::string &sSessionId, std::uint16_t nLocalPort)
+{
+    if (!IsValidId(sSessionId) || sSessionId.size() != 32 || nLocalPort == 0)
+    {
         return Invalid(L"Invalid firewall rule identity");
-    return RemoveAndFlush(store_, kFirewallRulesNamespace, FirewallRuleKey(session_id, local_port));
+    }
+    return RemoveAndFlush(m_tStore, sKFirewallRulesNamespace, FirewallRuleKey(sSessionId, nLocalPort));
 }
 
-StorageStatus ApplicationRepository::Flush() {
-    return store_.Flush();
+StorageStatus ApplicationRepository::Flush()
+{
+    return m_tStore.Flush();
 }
 
 } // namespace SLink::storage

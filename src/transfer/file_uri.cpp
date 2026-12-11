@@ -7,260 +7,346 @@
 #include <stdexcept>
 #include <vector>
 
-namespace SLink::transfer {
-namespace {
+namespace SLink::transfer
+{
+namespace
+{
 
-int hex_value(const char value) {
-    if (value >= '0' && value <= '9')
-        return value - '0';
-    if (value >= 'a' && value <= 'f')
-        return value - 'a' + 10;
-    if (value >= 'A' && value <= 'F')
-        return value - 'A' + 10;
+int HexValue(const char chValue)
+{
+    if (chValue >= '0' && chValue <= '9')
+    {
+        return chValue - '0';
+    }
+    if (chValue >= 'a' && chValue <= 'f')
+    {
+        return chValue - 'a' + 10;
+    }
+    if (chValue >= 'A' && chValue <= 'F')
+    {
+        return chValue - 'A' + 10;
+    }
     return -1;
 }
 
-std::string percent_decode(std::string_view input) {
-    std::string result;
-    result.reserve(input.size());
-    for (std::size_t index = 0; index < input.size(); ++index) {
-        if (input[index] != '%') {
-            result += input[index];
+std::string PercentDecode(std::string_view sInput)
+{
+    std::string sResult;
+    sResult.reserve(sInput.size());
+    for (std::size_t nIndex = 0; nIndex < sInput.size(); ++nIndex)
+    {
+        if (sInput[nIndex] != '%')
+        {
+            sResult += sInput[nIndex];
             continue;
         }
-        if (index + 2 >= input.size()) {
+        if (nIndex + 2 >= sInput.size())
+        {
             throw std::invalid_argument("Incomplete percent escape in file URI");
         }
-        const auto high = hex_value(input[index + 1]);
-        const auto low = hex_value(input[index + 2]);
-        if (high < 0 || low < 0) {
+        const auto tHigh = HexValue(sInput[nIndex + 1]);
+        const auto tLow = HexValue(sInput[nIndex + 2]);
+        if (tHigh < 0 || tLow < 0)
+        {
             throw std::invalid_argument("Invalid percent escape in file URI");
         }
-        result += static_cast<char>((high << 4) | low);
-        index += 2;
+        sResult += static_cast<char>((tHigh << 4) | tLow);
+        nIndex += 2;
     }
-    return result;
+    return sResult;
 }
 
-std::string percent_encode(std::string_view input) {
-    constexpr char hex[] = "0123456789ABCDEF";
-    std::string result;
-    for (const unsigned char value : input) {
-        if (std::isalnum(value) || value == '/' || value == ':' || value == '-' || value == '_' ||
-            value == '.' || value == '~') {
-            result += static_cast<char>(value);
-        } else {
-            result += '%';
-            result += hex[value >> 4];
-            result += hex[value & 0x0f];
+std::string PercentEncode(std::string_view sInput)
+{
+    constexpr char chHex[] = "0123456789ABCDEF";
+    std::string sResult;
+    for (const unsigned char nValue : sInput)
+    {
+        if (std::isalnum(nValue) || nValue == '/' || nValue == ':' || nValue == '-' || nValue == '_' || nValue == '.' ||
+            nValue == '~')
+        {
+            sResult += static_cast<char>(nValue);
+        }
+        else
+        {
+            sResult += '%';
+            sResult += chHex[nValue >> 4];
+            sResult += chHex[nValue & 0x0f];
         }
     }
-    return result;
+    return sResult;
 }
 
-std::string normalize_path(std::string_view input, const bool local) {
-    std::string text(input);
-    std::replace(text.begin(), text.end(), '\\', '/');
-    const bool unc = local && text.starts_with("//");
+std::string NormalizePath(std::string_view sInput, const bool bLocal)
+{
+    std::string sText(sInput);
+    std::replace(sText.begin(), sText.end(), '\\', '/');
+    const bool bUnc = bLocal && sText.starts_with("//");
 
-    std::string drive;
-    std::size_t begin = 0;
-    if (local && text.size() >= 2 && std::isalpha(static_cast<unsigned char>(text[0])) &&
-        text[1] == ':') {
-        drive.assign(text.begin(), text.begin() + 2);
-        drive[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(drive[0])));
-        begin = 2;
+    std::string sDrive;
+    std::size_t nBegin = 0;
+    if (bLocal && sText.size() >= 2 && std::isalpha(static_cast<unsigned char>(sText[0])) && sText[1] == ':')
+    {
+        sDrive.assign(sText.begin(), sText.begin() + 2);
+        sDrive[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(sDrive[0])));
+        nBegin = 2;
     }
 
-    const bool absolute = begin < text.size() && text[begin] == '/';
-    while (begin < text.size() && text[begin] == '/') {
-        ++begin;
+    const bool bAbsolute = nBegin < sText.size() && sText[nBegin] == '/';
+    while (nBegin < sText.size() && sText[nBegin] == '/')
+    {
+        ++nBegin;
     }
 
-    std::vector<std::string> components;
-    while (begin <= text.size()) {
-        const auto end = text.find('/', begin);
-        const auto part =
-            text.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
-        if (!part.empty() && part != ".") {
-            if (part == "..") {
-                if (components.size() > (unc ? 2U : 0U) && components.back() != "..") {
-                    components.pop_back();
-                } else if (!absolute) {
-                    components.emplace_back(part);
+    std::vector<std::string> arComponents;
+    while (nBegin <= sText.size())
+    {
+        const auto tEnd = sText.find('/', nBegin);
+        const auto tPart = sText.substr(nBegin, tEnd == std::string::npos ? std::string::npos : tEnd - nBegin);
+        if (!tPart.empty() && tPart != ".")
+        {
+            if (tPart == "..")
+            {
+                if (arComponents.size() > (bUnc ? 2U : 0U) && arComponents.back() != "..")
+                {
+                    arComponents.pop_back();
                 }
-            } else {
-                components.emplace_back(part);
+                else if (!bAbsolute)
+                {
+                    arComponents.emplace_back(tPart);
+                }
+            }
+            else
+            {
+                arComponents.emplace_back(tPart);
             }
         }
-        if (end == std::string::npos) {
+        if (tEnd == std::string::npos)
+        {
             break;
         }
-        begin = end + 1;
+        nBegin = tEnd + 1;
     }
 
-    std::string result = unc ? "//" : drive;
-    if (!unc && (absolute || !drive.empty() || !local)) {
-        result += '/';
+    std::string sResult = bUnc ? "//" : sDrive;
+    if (!bUnc && (bAbsolute || !sDrive.empty() || !bLocal))
+    {
+        sResult += '/';
     }
-    for (std::size_t i = 0; i < components.size(); ++i) {
-        if (!result.empty() && result.back() != '/') {
-            result += '/';
+    for (std::size_t nI = 0; nI < arComponents.size(); ++nI)
+    {
+        if (!sResult.empty() && sResult.back() != '/')
+        {
+            sResult += '/';
         }
-        result += components[i];
+        sResult += arComponents[nI];
     }
-    if (result.empty()) {
-        result = "/";
+    if (sResult.empty())
+    {
+        sResult = "/";
     }
-    return result;
+    return sResult;
 }
 
-void validate_authority(std::string_view authority) {
-    if (authority.empty()) {
+void ValidateAuthority(std::string_view sAuthority)
+{
+    if (sAuthority.empty())
+    {
         throw std::invalid_argument("An sftp URI requires a server id");
     }
-    if (authority.find_first_of("/\\?#") != std::string_view::npos) {
+    if (sAuthority.find_first_of("/\\?#") != std::string_view::npos)
+    {
         throw std::invalid_argument("Invalid character in sftp server id");
     }
 }
 
 } // namespace
 
-void ValidateFileName(std::string_view name, const bool windows_target) {
-    if (name.empty() || name == "." || name == ".." ||
-        name.find_first_of("/\\") != std::string_view::npos || name.find('\0') != name.npos)
+void ValidateFileName(std::string_view sName, const bool bWindowsTarget)
+{
+    if (sName.empty() || sName == "." || sName == ".." || sName.find_first_of("/\\") != std::string_view::npos ||
+        sName.find('\0') != sName.npos)
+    {
         throw std::invalid_argument("Directory entry is not a single safe file name");
-    if (!windows_target)
+    }
+    if (!bWindowsTarget)
+    {
         return;
-    if (name.back() == '.' || name.back() == ' ' || name.find_first_of("<>:\"|?*") != name.npos ||
-        std::ranges::any_of(name, [](const unsigned char c) {
-            return c < 32;
-        }))
+    }
+    if (sName.back() == '.' || sName.back() == ' ' || sName.find_first_of("<>:\"|?*") != sName.npos ||
+        std::ranges::any_of(sName,
+                            [](const unsigned char nC)
+                            {
+                                return nC < 32;
+                            }))
+    {
         throw std::invalid_argument("File name is not supported by Windows");
-    std::string base(name.substr(0, name.find('.')));
-    while (!base.empty() && (base.back() == ' ' || base.back() == '.'))
-        base.pop_back();
-    std::ranges::transform(base, base.begin(), [](const unsigned char c) {
-        return static_cast<char>(std::toupper(c));
-    });
-    const bool port = base.starts_with("COM") || base.starts_with("LPT");
-    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
-        (port &&
-         ((base.size() == 4 && base[3] >= '1' && base[3] <= '9') || base.substr(3) == "\xC2\xB9" ||
-          base.substr(3) == "\xC2\xB2" || base.substr(3) == "\xC2\xB3")))
+    }
+    std::string sBase(sName.substr(0, sName.find('.')));
+    while (!sBase.empty() && (sBase.back() == ' ' || sBase.back() == '.'))
+    {
+        sBase.pop_back();
+    }
+    std::ranges::transform(sBase,
+                           sBase.begin(),
+                           [](const unsigned char nC)
+                           {
+                               return static_cast<char>(std::toupper(nC));
+                           });
+    const bool bPort = sBase.starts_with("COM") || sBase.starts_with("LPT");
+    if (sBase == "CON" || sBase == "PRN" || sBase == "AUX" || sBase == "NUL" ||
+        (bPort && ((sBase.size() == 4 && sBase[3] >= '1' && sBase[3] <= '9') || sBase.substr(3) == "\xC2\xB9" ||
+                   sBase.substr(3) == "\xC2\xB2" || sBase.substr(3) == "\xC2\xB3")))
+    {
         throw std::invalid_argument("Reserved Windows file name");
+    }
 }
 
-FileUri::FileUri(FileScheme scheme, std::string authority, std::string path)
-    : scheme_(scheme), authority_(std::move(authority)),
-      path_(normalize_path(path, scheme == FileScheme::Local)) {
-    if (path.find('\0') != std::string::npos)
+FileUri::FileUri(FileScheme tScheme, std::string sAuthority, std::string sPath)
+    : m_tScheme(tScheme), m_sAuthority(std::move(sAuthority)),
+      m_sPath(NormalizePath(sPath, tScheme == FileScheme::Local))
+{
+    if (sPath.find('\0') != std::string::npos)
+    {
         throw std::invalid_argument("File path contains a NUL byte");
-    if (scheme_ == FileScheme::Local) {
-        if (!authority_.empty()) {
+    }
+    if (m_tScheme == FileScheme::Local)
+    {
+        if (!m_sAuthority.empty())
+        {
             throw std::invalid_argument("A local URI cannot have an authority");
         }
-    } else {
-        validate_authority(authority_);
-        if (path_.empty() || path_.front() != '/') {
-            path_.insert(path_.begin(), '/');
+    }
+    else
+    {
+        ValidateAuthority(m_sAuthority);
+        if (m_sPath.empty() || m_sPath.front() != '/')
+        {
+            m_sPath.insert(m_sPath.begin(), '/');
         }
     }
 }
 
-FileUri FileUri::parse(std::string_view value) {
-    constexpr std::string_view local_prefix = "local://";
-    constexpr std::string_view sftp_prefix = "sftp://";
-    if (value.starts_with(local_prefix)) {
-        auto path = value.substr(local_prefix.size());
+FileUri FileUri::parse(std::string_view sValue)
+{
+    constexpr std::string_view sLocalPrefix = "local://";
+    constexpr std::string_view sSftpPrefix = "sftp://";
+    if (sValue.starts_with(sLocalPrefix))
+    {
+        auto tPath = sValue.substr(sLocalPrefix.size());
         // local:///E:/dir maps to E:/dir. local:/// maps to the local root.
-        if (path.size() >= 3 && path[0] == '/' &&
-            std::isalpha(static_cast<unsigned char>(path[1])) && path[2] == ':') {
-            path.remove_prefix(1);
+        if (tPath.size() >= 3 && tPath[0] == '/' && std::isalpha(static_cast<unsigned char>(tPath[1])) &&
+            tPath[2] == ':')
+        {
+            tPath.remove_prefix(1);
         }
-        return local(percent_decode(path));
+        return local(PercentDecode(tPath));
     }
-    if (value.starts_with(sftp_prefix)) {
-        auto rest = value.substr(sftp_prefix.size());
-        const auto slash = rest.find('/');
-        if (slash == std::string_view::npos) {
-            return sftp(rest, "/");
+    if (sValue.starts_with(sSftpPrefix))
+    {
+        auto tRest = sValue.substr(sSftpPrefix.size());
+        const auto tSlash = tRest.find('/');
+        if (tSlash == std::string_view::npos)
+        {
+            return sftp(tRest, "/");
         }
-        return sftp(rest.substr(0, slash), percent_decode(rest.substr(slash)));
+        return sftp(tRest.substr(0, tSlash), PercentDecode(tRest.substr(tSlash)));
     }
     throw std::invalid_argument("Unsupported file URI scheme");
 }
 
-FileUri FileUri::local(std::string_view path) {
-    return FileUri(FileScheme::Local, {}, std::string(path));
+FileUri FileUri::local(std::string_view sPath)
+{
+    return FileUri(FileScheme::Local, {}, std::string(sPath));
 }
 
-FileUri FileUri::sftp(std::string_view server_id, std::string_view path) {
-    return FileUri(FileScheme::Sftp, std::string(server_id), std::string(path));
+FileUri FileUri::sftp(std::string_view sServerId, std::string_view sPath)
+{
+    return FileUri(FileScheme::Sftp, std::string(sServerId), std::string(sPath));
 }
 
-FileUri FileUri::parent() const {
+FileUri FileUri::parent() const
+{
     // UNC 的共享根不能退成当前盘符根，也不能通过 .. 越过共享边界。
-    if (is_local() && path_.starts_with("//")) {
-        const auto share = path_.find('/', 2);
-        if (share == std::string::npos || path_.find('/', share + 1) == std::string::npos)
+    if (is_local() && m_sPath.starts_with("//"))
+    {
+        const auto tShare = m_sPath.find('/', 2);
+        if (tShare == std::string::npos || m_sPath.find('/', tShare + 1) == std::string::npos)
+        {
             return *this;
+        }
     }
-    if (path_ == "/" || (path_.size() == 3 && path_[1] == ':' && path_[2] == '/')) {
+    if (m_sPath == "/" || (m_sPath.size() == 3 && m_sPath[1] == ':' && m_sPath[2] == '/'))
+    {
         return *this;
     }
-    const auto slash = path_.find_last_of('/');
-    if (slash == std::string::npos) {
+    const auto tSlash = m_sPath.find_last_of('/');
+    if (tSlash == std::string::npos)
+    {
         return with_path("/");
     }
-    if (slash == 0) {
+    if (tSlash == 0)
+    {
         return with_path("/");
     }
-    if (slash == 2 && path_[1] == ':') {
-        return with_path(path_.substr(0, 3));
+    if (tSlash == 2 && m_sPath[1] == ':')
+    {
+        return with_path(m_sPath.substr(0, 3));
     }
-    return with_path(path_.substr(0, slash));
+    return with_path(m_sPath.substr(0, tSlash));
 }
 
-FileUri FileUri::joined(std::string_view child) const {
-    if (child.empty()) {
+FileUri FileUri::joined(std::string_view sChild) const
+{
+    if (sChild.empty())
+    {
         return *this;
     }
-    std::string next = path_;
-    if (next.empty() || next.back() != '/') {
-        next += '/';
+    std::string sNext = m_sPath;
+    if (sNext.empty() || sNext.back() != '/')
+    {
+        sNext += '/';
     }
-    next.append(child);
-    return with_path(next);
+    sNext.append(sChild);
+    return with_path(sNext);
 }
 
-FileUri FileUri::with_path(std::string_view path) const {
-    return FileUri(scheme_, authority_, std::string(path));
+FileUri FileUri::with_path(std::string_view sPath) const
+{
+    return FileUri(m_tScheme, m_sAuthority, std::string(sPath));
 }
 
-std::string FileUri::filename() const {
-    if (is_local() && path_.starts_with("//") && parent() == *this)
+std::string FileUri::filename() const
+{
+    if (is_local() && m_sPath.starts_with("//") && parent() == *this)
+    {
         return {};
-    if (path_ == "/") {
+    }
+    if (m_sPath == "/")
+    {
         return {};
     }
-    auto end = path_.size();
-    while (end > 1 && path_[end - 1] == '/') {
-        --end;
+    auto tEnd = m_sPath.size();
+    while (tEnd > 1 && m_sPath[tEnd - 1] == '/')
+    {
+        --tEnd;
     }
-    const auto slash = path_.rfind('/', end - 1);
-    return path_.substr(slash == std::string::npos ? 0 : slash + 1,
-                        end - (slash == std::string::npos ? 0 : slash + 1));
+    const auto tSlash = m_sPath.rfind('/', tEnd - 1);
+    return m_sPath.substr(tSlash == std::string::npos ? 0 : tSlash + 1,
+                          tEnd - (tSlash == std::string::npos ? 0 : tSlash + 1));
 }
 
-std::string FileUri::to_string() const {
-    if (is_sftp()) {
-        return "sftp://" + authority_ + percent_encode(path_);
+std::string FileUri::to_string() const
+{
+    if (is_sftp())
+    {
+        return "sftp://" + m_sAuthority + PercentEncode(m_sPath);
     }
-    if (path_.size() >= 2 && path_[1] == ':') {
-        return "local:///" + percent_encode(path_);
+    if (m_sPath.size() >= 2 && m_sPath[1] == ':')
+    {
+        return "local:///" + PercentEncode(m_sPath);
     }
-    return "local://" + percent_encode(path_);
+    return "local://" + PercentEncode(m_sPath);
 }
 
 } // namespace SLink::transfer

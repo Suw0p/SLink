@@ -13,32 +13,39 @@
 #include <string>
 #include <string_view>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 
 // 只管理有界字节、编码事件及水位；不持有窗口，不调用模型、网络或绘制。
 // 编码快照与入队共用一个锁，防止切换事件越过已收到的数据。
-class TerminalOutputQueue final {
+class TerminalOutputQueue final
+{
 public:
-    enum class Kind {
+    enum class Kind
+    {
         utf8,
         transport,
         encoding_switch
     };
-    struct Item {
+    struct Item
+    {
         Kind kind{Kind::utf8};
         TerminalEncoding encoding{TerminalEncoding::Utf8};
         std::string bytes;
         std::size_t offset{};
     };
-    struct Snapshot {
+    struct Snapshot
+    {
         TerminalEncoding encoding{};
         std::uint64_t transport_generation{}, output_generation{};
         bool pending{};
     };
-    struct Statistics {
+    struct Statistics
+    {
         std::size_t bytes{}, blocks{}, capacity_bytes{};
     };
-    struct Admission {
+    struct Admission
+    {
         bool accepted{}, notify{};
     };
     static constexpr std::size_t kMaximumBytes = 2U * 1024U * 1024U;
@@ -49,7 +56,7 @@ public:
 
     Admission Push(Kind kind, std::string_view bytes);
     Admission ChangeEncoding(TerminalEncoding encoding, bool enqueue_event = true);
-    bool Take(Item& item, bool& overflow);
+    bool Take(Item &item, bool &overflow);
     bool Finish();
     void NotificationFailed() noexcept;
     void Shutdown() noexcept;
@@ -61,26 +68,31 @@ public:
     [[nodiscard]] Snapshot snapshot() const;
     [[nodiscard]] TerminalEncoding encoding() const noexcept;
     // enqueue只复制到输入FIFO，不唤醒、不重入。与输出代次核对保持同一临界区。
-    bool TryEnqueueInput(const Snapshot& expected, const std::function<bool()>& enqueue);
+    bool TryEnqueueInput(const Snapshot &expected, const std::function<bool()> &enqueue);
 
 private:
     using Resume = std::shared_ptr<const std::function<void()>>;
-    struct FlowUpdate {
+    struct FlowUpdate
+    {
         Resume resume;
         core::PressureSample pressure;
         std::size_t bytes{};
     };
     FlowUpdate UpdatePressure() noexcept;
-    static void Publish(const FlowUpdate& update) noexcept;
-    static void Notify(const Resume& callback) noexcept;
+    static void Publish(const FlowUpdate &update) noexcept;
+    static void Notify(const Resume &callback) noexcept;
     mutable std::mutex mutex_;
-    std::deque<Item> items_;
-    std::atomic<TerminalEncoding> encoding_{TerminalEncoding::Utf8};
-    std::size_t bytes_{};
-    std::uint64_t transport_generation_{}, output_generation_{};
-    bool overflow_{}, notification_pending_{}, pressure_{}, closed_{};
-    Resume resume_;
-    core::PerfPressure pressure_trace_;
+    std::deque<Item> m_arItems;
+    std::atomic<TerminalEncoding> m_tEncoding{TerminalEncoding::Utf8};
+    std::size_t m_nBytes{};
+    std::uint64_t m_nTransportGeneration{};
+    std::uint64_t m_nOutputGeneration{};
+    bool m_bOverflow{};
+    bool m_bNotificationPending{};
+    bool m_bPressure{};
+    bool m_tClosed{};
+    Resume m_tResume;
+    core::PerfPressure m_tPressureTrace;
 };
 
 } // namespace SLink::terminal

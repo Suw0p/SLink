@@ -3,217 +3,270 @@
 #include <algorithm>
 #include <utility>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 
-TerminalOutputQueue::FlowUpdate TerminalOutputQueue::UpdatePressure() noexcept {
-    const bool before = pressure_;
-    if (closed_ || bytes_ <= kLowWater)
-        pressure_ = false;
-    else if (bytes_ >= kHighWater)
-        pressure_ = true;
-    return {before && !pressure_ ? resume_ : Resume{}, pressure_trace_.Observe(pressure_), bytes_};
+TerminalOutputQueue::FlowUpdate TerminalOutputQueue::UpdatePressure() noexcept
+{
+    const bool bBefore = m_bPressure;
+    if (m_tClosed || m_nBytes <= kLowWater)
+    {
+        m_bPressure = false;
+    }
+    else if (m_nBytes >= kHighWater)
+    {
+        m_bPressure = true;
+    }
+    return {bBefore && !m_bPressure ? m_tResume : Resume{}, m_tPressureTrace.Observe(m_bPressure), m_nBytes};
 }
 
-void TerminalOutputQueue::Publish(const FlowUpdate& update) noexcept {
-    core::RecordTerminalQueuePeak(update.bytes);
-    update.pressure.Publish();
-    Notify(update.resume);
+void TerminalOutputQueue::Publish(const FlowUpdate &tUpdate) noexcept
+{
+    core::RecordTerminalQueuePeak(tUpdate.bytes);
+    tUpdate.pressure.Publish();
+    Notify(tUpdate.resume);
 }
 
-void TerminalOutputQueue::Notify(const Resume& callback) noexcept {
-    if (callback)
-        try {
-            (*callback)();
-        } catch (...) {}
-}
-
-TerminalOutputQueue::Admission TerminalOutputQueue::Push(Kind kind, std::string_view bytes) {
-    if (bytes.empty())
-        return {};
-    std::unique_lock lock(mutex_);
-    if (closed_)
-        return {};
-    const bool notify = !notification_pending_;
-    ++output_generation_;
-    try {
-        if (bytes.size() > kMaximumBytes) {
-            items_.clear();
-            bytes_ = 0;
-            bytes.remove_prefix(bytes.size() - kMaximumBytes);
-            overflow_ = true;
+void TerminalOutputQueue::Notify(const Resume &tCallback) noexcept
+{
+    if (tCallback)
+    {
+        try
+        {
+            (*tCallback)();
         }
-        constexpr std::size_t block_bytes = 32U * 1024U;
-        while (!bytes.empty()) {
-            const auto encoding = encoding_.load(std::memory_order_relaxed);
-            const bool merge = !items_.empty() && items_.back().kind == kind &&
-                               items_.back().encoding == encoding &&
-                               items_.back().bytes.size() < block_bytes;
-            const auto count = (std::min)(
-                bytes.size(), merge ? block_bytes - items_.back().bytes.size() : block_bytes);
-            while (!items_.empty() && (bytes_ + count > kMaximumBytes ||
-                                       (!merge && items_.size() >= kMaximumBlocks))) {
-                bytes_ -= items_.front().bytes.size() - items_.front().offset;
-                items_.pop_front();
-                overflow_ = true;
+        catch (...)
+        {
+        }
+    }
+}
+
+TerminalOutputQueue::Admission TerminalOutputQueue::Push(Kind tKind, std::string_view sBytes)
+{
+    if (sBytes.empty())
+    {
+        return {};
+    }
+    std::unique_lock tLock(mutex_);
+    if (m_tClosed)
+    {
+        return {};
+    }
+    const bool bNotify = !m_bNotificationPending;
+    ++m_nOutputGeneration;
+    try
+    {
+        if (sBytes.size() > kMaximumBytes)
+        {
+            m_arItems.clear();
+            m_nBytes = 0;
+            sBytes.remove_prefix(sBytes.size() - kMaximumBytes);
+            m_bOverflow = true;
+        }
+        constexpr std::size_t nBlockBytes = 32U * 1024U;
+        while (!sBytes.empty())
+        {
+            const auto tEncoding = m_tEncoding.load(std::memory_order_relaxed);
+            const bool bMerge = !m_arItems.empty() && m_arItems.back().kind == tKind &&
+                                m_arItems.back().encoding == tEncoding && m_arItems.back().bytes.size() < nBlockBytes;
+            const auto tCount =
+                (std::min)(sBytes.size(), bMerge ? nBlockBytes - m_arItems.back().bytes.size() : nBlockBytes);
+            while (!m_arItems.empty() &&
+                   (m_nBytes + tCount > kMaximumBytes || (!bMerge && m_arItems.size() >= kMaximumBlocks)))
+            {
+                m_nBytes -= m_arItems.front().bytes.size() - m_arItems.front().offset;
+                m_arItems.pop_front();
+                m_bOverflow = true;
             }
-            if (merge && !items_.empty())
-                items_.back().bytes.append(bytes.data(), count);
+            if (bMerge && !m_arItems.empty())
+            {
+                m_arItems.back().bytes.append(sBytes.data(), tCount);
+            }
             else
-                items_.push_back({kind, encoding, std::string(bytes.substr(0, count))});
-            bytes_ += count;
-            bytes.remove_prefix(count);
+            {
+                m_arItems.push_back({tKind, tEncoding, std::string(sBytes.substr(0, tCount))});
+            }
+            m_nBytes += tCount;
+            sBytes.remove_prefix(tCount);
         }
-        notification_pending_ = true;
-        const auto resume = UpdatePressure();
-        lock.unlock();
-        Publish(resume);
-        return {true, notify};
-    } catch (...) {
+        m_bNotificationPending = true;
+        const auto tResume = UpdatePressure();
+        tLock.unlock();
+        Publish(tResume);
+        return {true, bNotify};
+    }
+    catch (...)
+    {
         // 部分块已提交时不能伪装成完整字节流；保持有界并要求调用者重新通知UI。
-        items_.clear();
-        bytes_ = 0;
-        overflow_ = true;
-        notification_pending_ = false;
-        const auto resume = UpdatePressure();
-        lock.unlock();
-        Publish(resume);
+        m_arItems.clear();
+        m_nBytes = 0;
+        m_bOverflow = true;
+        m_bNotificationPending = false;
+        const auto tResume = UpdatePressure();
+        tLock.unlock();
+        Publish(tResume);
         throw;
     }
 }
 
-TerminalOutputQueue::Admission TerminalOutputQueue::ChangeEncoding(TerminalEncoding encoding,
-                                                                   bool enqueue_event) {
-    std::unique_lock lock(mutex_);
-    if (closed_ || encoding_.load(std::memory_order_relaxed) == encoding)
+TerminalOutputQueue::Admission TerminalOutputQueue::ChangeEncoding(TerminalEncoding tEncoding, bool bEnqueueEvent)
+{
+    std::unique_lock tLock(mutex_);
+    if (m_tClosed || m_tEncoding.load(std::memory_order_relaxed) == tEncoding)
+    {
         return {};
+    }
     // 先分配控制事件，再发布新编码；失败不能更改随后字节的编码快照。
-    if (enqueue_event)
-        items_.push_back({Kind::encoding_switch, encoding, {}});
-    encoding_.store(encoding, std::memory_order_release);
-    ++transport_generation_;
-    if (!enqueue_event)
+    if (bEnqueueEvent)
+    {
+        m_arItems.push_back({Kind::encoding_switch, tEncoding, {}});
+    }
+    m_tEncoding.store(tEncoding, std::memory_order_release);
+    ++m_nTransportGeneration;
+    if (!bEnqueueEvent)
+    {
         return {true, false};
-    while (items_.size() > kMaximumBlocks) {
-        bytes_ -= items_.front().bytes.size() - items_.front().offset;
-        items_.pop_front();
-        overflow_ = true;
     }
-    const bool notify = !notification_pending_;
-    notification_pending_ = true;
-    const auto resume = UpdatePressure();
-    lock.unlock();
-    Publish(resume);
-    return {true, notify};
+    while (m_arItems.size() > kMaximumBlocks)
+    {
+        m_nBytes -= m_arItems.front().bytes.size() - m_arItems.front().offset;
+        m_arItems.pop_front();
+        m_bOverflow = true;
+    }
+    const bool bNotify = !m_bNotificationPending;
+    m_bNotificationPending = true;
+    const auto tResume = UpdatePressure();
+    tLock.unlock();
+    Publish(tResume);
+    return {true, bNotify};
 }
 
-bool TerminalOutputQueue::Take(Item& item, bool& overflow) {
-    FlowUpdate resume;
-    bool has_item{};
+bool TerminalOutputQueue::Take(Item &tItem, bool &bOverflow)
+{
+    FlowUpdate tResume;
+    bool bHasItem{};
     {
-        std::scoped_lock lock(mutex_);
-        notification_pending_ = true;
-        has_item = !items_.empty();
-        if (has_item) {
-            auto& front = items_.front();
-            const auto available = front.bytes.size() - front.offset;
-            const auto count = (std::min)(available, kParseBytes);
-            if (count == available) {
-                item = std::move(front);
-                items_.pop_front();
-            } else {
-                item.kind = front.kind;
-                item.encoding = front.encoding;
-                item.bytes.assign(front.bytes.data() + front.offset, count);
-                item.offset = 0;
-                front.offset += count;
+        std::scoped_lock tLock(mutex_);
+        m_bNotificationPending = true;
+        bHasItem = !m_arItems.empty();
+        if (bHasItem)
+        {
+            auto &tFront = m_arItems.front();
+            const auto tAvailable = tFront.bytes.size() - tFront.offset;
+            const auto tCount = (std::min)(tAvailable, kParseBytes);
+            if (tCount == tAvailable)
+            {
+                tItem = std::move(tFront);
+                m_arItems.pop_front();
             }
-            bytes_ -= count;
+            else
+            {
+                tItem.kind = tFront.kind;
+                tItem.encoding = tFront.encoding;
+                tItem.bytes.assign(tFront.bytes.data() + tFront.offset, tCount);
+                tItem.offset = 0;
+                tFront.offset += tCount;
+            }
+            m_nBytes -= tCount;
         }
-        overflow = std::exchange(overflow_, false);
-        resume = UpdatePressure();
+        bOverflow = std::exchange(m_bOverflow, false);
+        tResume = UpdatePressure();
     }
-    Publish(resume);
-    return has_item;
+    Publish(tResume);
+    return bHasItem;
 }
 
-bool TerminalOutputQueue::Finish() {
-    std::scoped_lock lock(mutex_);
-    return notification_pending_ = !items_.empty() || overflow_;
+bool TerminalOutputQueue::Finish()
+{
+    std::scoped_lock tLock(mutex_);
+    return m_bNotificationPending = !m_arItems.empty() || m_bOverflow;
 }
 
-void TerminalOutputQueue::NotificationFailed() noexcept {
-    FlowUpdate resume;
+void TerminalOutputQueue::NotificationFailed() noexcept
+{
+    FlowUpdate tResume;
     {
-        std::scoped_lock lock(mutex_);
-        if (closed_)
+        std::scoped_lock tLock(mutex_);
+        if (m_tClosed)
+        {
             return;
-        items_.clear();
-        bytes_ = 0;
-        overflow_ = true;
-        notification_pending_ = false;
-        resume = UpdatePressure();
+        }
+        m_arItems.clear();
+        m_nBytes = 0;
+        m_bOverflow = true;
+        m_bNotificationPending = false;
+        tResume = UpdatePressure();
     }
-    Publish(resume);
+    Publish(tResume);
 }
 
-void TerminalOutputQueue::Shutdown() noexcept {
-    FlowUpdate resume;
+void TerminalOutputQueue::Shutdown() noexcept
+{
+    FlowUpdate tResume;
     {
-        std::scoped_lock lock(mutex_);
-        closed_ = true;
-        items_.clear();
-        bytes_ = 0;
-        overflow_ = notification_pending_ = false;
-        resume = UpdatePressure();
-        resume.resume = std::move(resume_);
+        std::scoped_lock tLock(mutex_);
+        m_tClosed = true;
+        m_arItems.clear();
+        m_nBytes = 0;
+        m_bOverflow = m_bNotificationPending = false;
+        tResume = UpdatePressure();
+        tResume.resume = std::move(m_tResume);
     }
-    Publish(resume);
+    Publish(tResume);
 }
 
-void TerminalOutputQueue::SetResumeCallback(std::function<void()> callback) {
-    Resume next =
-        callback ? std::make_shared<const std::function<void()>>(std::move(callback)) : Resume{};
+void TerminalOutputQueue::SetResumeCallback(std::function<void()> tCallback)
+{
+    Resume tNext = tCallback ? std::make_shared<const std::function<void()>>(std::move(tCallback)) : Resume{};
     Resume previous, notify;
     {
-        std::scoped_lock lock(mutex_);
-        previous = std::exchange(resume_, std::move(next));
-        if (!pressure_ || closed_)
-            notify = resume_;
+        std::scoped_lock tLock(mutex_);
+        previous = std::exchange(m_tResume, std::move(tNext));
+        if (!m_bPressure || m_tClosed)
+        {
+            notify = m_tResume;
+        }
     }
     Notify(notify);
 }
 
-bool TerminalOutputQueue::backpressured() const {
-    std::scoped_lock lock(mutex_);
-    return pressure_;
+bool TerminalOutputQueue::backpressured() const
+{
+    std::scoped_lock tLock(mutex_);
+    return m_bPressure;
 }
-bool TerminalOutputQueue::pending() const {
-    std::scoped_lock lock(mutex_);
-    return !items_.empty() || overflow_;
+bool TerminalOutputQueue::pending() const
+{
+    std::scoped_lock tLock(mutex_);
+    return !m_arItems.empty() || m_bOverflow;
 }
-TerminalOutputQueue::Statistics TerminalOutputQueue::statistics() const {
-    std::scoped_lock lock(mutex_);
-    Statistics result{bytes_, items_.size()};
-    for (const auto& item : items_)
-        result.capacity_bytes += item.bytes.capacity();
-    return result;
+TerminalOutputQueue::Statistics TerminalOutputQueue::statistics() const
+{
+    std::scoped_lock tLock(mutex_);
+    Statistics tResult{m_nBytes, m_arItems.size()};
+    for (const auto &tItem : m_arItems)
+    {
+        tResult.capacity_bytes += tItem.bytes.capacity();
+    }
+    return tResult;
 }
-TerminalOutputQueue::Snapshot TerminalOutputQueue::snapshot() const {
-    std::scoped_lock lock(mutex_);
-    return {encoding_.load(std::memory_order_relaxed),
-            transport_generation_,
-            output_generation_,
-            !items_.empty() || overflow_};
+TerminalOutputQueue::Snapshot TerminalOutputQueue::snapshot() const
+{
+    std::scoped_lock tLock(mutex_);
+    return {m_tEncoding.load(std::memory_order_relaxed),
+            m_nTransportGeneration,
+            m_nOutputGeneration,
+            !m_arItems.empty() || m_bOverflow};
 }
-TerminalEncoding TerminalOutputQueue::encoding() const noexcept {
-    return encoding_.load(std::memory_order_acquire);
+TerminalEncoding TerminalOutputQueue::encoding() const noexcept
+{
+    return m_tEncoding.load(std::memory_order_acquire);
 }
-bool TerminalOutputQueue::TryEnqueueInput(const Snapshot& expected,
-                                          const std::function<bool()>& enqueue) {
-    std::scoped_lock lock(mutex_);
-    return !closed_ && items_.empty() && !overflow_ &&
-           output_generation_ == expected.output_generation &&
-           transport_generation_ == expected.transport_generation && enqueue();
+bool TerminalOutputQueue::TryEnqueueInput(const Snapshot &tExpected, const std::function<bool()> &bEnqueue)
+{
+    std::scoped_lock tLock(mutex_);
+    return !m_tClosed && m_arItems.empty() && !m_bOverflow && m_nOutputGeneration == tExpected.output_generation &&
+           m_nTransportGeneration == tExpected.transport_generation && bEnqueue();
 }
 
 } // namespace SLink::terminal

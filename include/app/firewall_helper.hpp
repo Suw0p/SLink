@@ -9,9 +9,11 @@
 #include <string>
 #include <vector>
 
-namespace SLink::app {
+namespace SLink::app
+{
 
-enum class FirewallHelperState {
+enum class FirewallHelperState
+{
     off,
     starting,
     running,
@@ -19,13 +21,15 @@ enum class FirewallHelperState {
     error,
 };
 
-struct FirewallHelperUpdate {
+struct FirewallHelperUpdate
+{
     FirewallHelperState state{FirewallHelperState::off};
     std::wstring message;
     std::string session_id;
 };
 
-struct FirewallRuleUpdate {
+struct FirewallRuleUpdate
+{
     std::uint16_t local_port{};
     bool enabled{};
     bool succeeded{};
@@ -35,16 +39,18 @@ struct FirewallRuleUpdate {
 };
 
 // 只有辅助进程明确确认已删除/不存在的规则才能产生回执；运行状态不是清理凭据。
-struct FirewallRuleIdentity {
+struct FirewallRuleIdentity
+{
     std::string session_id;
     std::uint16_t local_port{};
-    auto operator<=>(const FirewallRuleIdentity&) const = default;
+    auto operator<=>(const FirewallRuleIdentity &) const = default;
 };
 
 // 管理由用户显式启停的管理员防火墙辅助进程。SLink 主进程始终保持非管理员权限；
 // 辅助进程只接受本次 SLink 会话的 TCP 入站规则增删请求，不提供任意命令执行能力。
 // 关闭辅助进程或主程序时，会同步删除本次运行创建的全部规则。
-class FirewallHelperClient final {
+class FirewallHelperClient final
+{
 public:
     using StateCallback = std::function<void(FirewallHelperUpdate)>;
     using RuleCallback = std::function<void(FirewallRuleUpdate)>;
@@ -58,8 +64,8 @@ public:
                          CleanupCallback cleanup_callback);
     ~FirewallHelperClient();
 
-    FirewallHelperClient(const FirewallHelperClient&) = delete;
-    FirewallHelperClient& operator=(const FirewallHelperClient&) = delete;
+    FirewallHelperClient(const FirewallHelperClient &) = delete;
+    FirewallHelperClient &operator=(const FirewallHelperClient &) = delete;
 
     void SetEnabled(bool enabled);
     void SetRule(std::uint16_t local_port, bool enabled);
@@ -73,7 +79,7 @@ public:
 private:
     friend struct FirewallHelperTestAccess;
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 // 仅在当前进程通过私有参数以防火墙辅助模式启动时返回退出码；main.cpp 随后直接

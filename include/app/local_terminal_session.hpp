@@ -8,46 +8,50 @@
 #include <string_view>
 #endif
 
-namespace SLink::ui {
+namespace SLink::ui
+{
 class TerminalControl;
 }
 
-namespace SLink::app {
+namespace SLink::app
+{
 
 // 管理一个 Windows ConPTY 及其 cmd.exe 进程树。输入、输出分别在工作线程搬运，
 // 大段粘贴或高频输出不会阻塞 UI；Stop 会终止整棵本地子进程树并回收管道句柄。
-class LocalTerminalSession final {
+class LocalTerminalSession final
+{
 public:
-    explicit LocalTerminalSession(ui::TerminalControl& terminal);
+    explicit LocalTerminalSession(ui::TerminalControl &terminal);
     ~LocalTerminalSession();
 
-    LocalTerminalSession(const LocalTerminalSession&) = delete;
-    LocalTerminalSession& operator=(const LocalTerminalSession&) = delete;
+    LocalTerminalSession(const LocalTerminalSession &) = delete;
+    LocalTerminalSession &operator=(const LocalTerminalSession &) = delete;
 
     [[nodiscard]] Status Start();
     void Stop() noexcept;
 
-    [[nodiscard]] ui::TerminalControl* terminal() const noexcept;
+    [[nodiscard]] ui::TerminalControl *terminal() const noexcept;
 
 private:
 #ifdef SLINK_LOCAL_TERMINAL_TESTS
     friend struct LocalTerminalSessionTestAccess;
 #endif
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 #ifdef SLINK_LOCAL_TERMINAL_TESTS
-struct LocalTerminalSessionTestAccess {
-    static void BeforeRead(LocalTerminalSession&, std::function<void()>);
-    static void BeforeWrite(LocalTerminalSession&, std::function<void()>);
-    static void AfterWrite(LocalTerminalSession&, std::function<void(std::string_view)>);
-    static bool Stopping(const LocalTerminalSession&);
-    static bool Failed(const LocalTerminalSession&);
+struct LocalTerminalSessionTestAccess
+{
+    static void BeforeRead(LocalTerminalSession &, std::function<void()>);
+    static void BeforeWrite(LocalTerminalSession &, std::function<void()>);
+    static void AfterWrite(LocalTerminalSession &, std::function<void(std::string_view)>);
+    static bool Stopping(const LocalTerminalSession &);
+    static bool Failed(const LocalTerminalSession &);
     // 只在测试 I/O 闸门保持线程尚未退出时读取，不参与生产线程同步。
-    static bool ReadPipeOpen(const LocalTerminalSession&);
-    static bool WritePipeOpen(const LocalTerminalSession&);
-    static bool QueueInput(LocalTerminalSession&, std::string_view, bool interrupt = false);
+    static bool ReadPipeOpen(const LocalTerminalSession &);
+    static bool WritePipeOpen(const LocalTerminalSession &);
+    static bool QueueInput(LocalTerminalSession &, std::string_view, bool interrupt = false);
 };
 #endif
 

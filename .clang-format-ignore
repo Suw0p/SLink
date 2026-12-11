@@ -1,0 +1,4 @@
+# 依赖及生成文件不参与项目格式整理；扩展源码与固定的预编译 libssh2 摘要绑定。
+3rd/**
+out/**
+src/ssh/libssh2_extensions.c

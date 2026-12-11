@@ -9,15 +9,19 @@
 #include <string>
 #include <vector>
 
-namespace SLink::storage {
+namespace SLink::storage
+{
 
-struct StateEntry {
+struct StateEntry
+{
     std::string key;
     std::vector<std::byte> value;
 };
 
-struct StateMutation {
-    enum class Kind {
+struct StateMutation
+{
+    enum class Kind
+    {
         Set,
         Remove
     } kind{Kind::Set};
@@ -28,22 +32,21 @@ struct StateMutation {
 
 // 带命名空间的非敏感键值存储，当前后端为程序目录内的 SQLite state.db。
 // 密码、私钥和口令只能经 Vault 保存，禁止通过本接口写入。
-class StateStore {
+class StateStore
+{
 public:
-    static StorageResult<std::unique_ptr<StateStore>>
-    Open(const std::filesystem::path& database_path);
+    static StorageResult<std::unique_ptr<StateStore>> Open(const std::filesystem::path &database_path);
 
     ~StateStore();
-    StateStore(StateStore&&) noexcept;
-    StateStore& operator=(StateStore&&) noexcept;
-    StateStore(const StateStore&) = delete;
-    StateStore& operator=(const StateStore&) = delete;
+    StateStore(StateStore &&) noexcept;
+    StateStore &operator=(StateStore &&) noexcept;
+    StateStore(const StateStore &) = delete;
+    StateStore &operator=(const StateStore &) = delete;
 
     StorageStatus Set(std::string name_space, std::string key, std::span<const std::byte> value);
-    StorageResult<std::vector<std::byte>> Get(const std::string& name_space,
-                                              const std::string& key) const;
-    StorageResult<std::vector<StateEntry>> List(const std::string& name_space) const;
-    StorageStatus Remove(const std::string& name_space, const std::string& key);
+    StorageResult<std::vector<std::byte>> Get(const std::string &name_space, const std::string &key) const;
+    StorageResult<std::vector<StateEntry>> List(const std::string &name_space) const;
+    StorageStatus Remove(const std::string &name_space, const std::string &key);
     // 一次提交多个关联状态；任何一步失败都不保留部分修改。
     StorageStatus ApplyBatch(std::span<const StateMutation> mutations);
     StorageStatus Flush();
@@ -54,7 +57,7 @@ public:
 private:
     struct Impl;
     explicit StateStore(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 
 } // namespace SLink::storage

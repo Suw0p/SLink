@@ -16,26 +16,32 @@
 #include <utility>
 #include <vector>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 
 // 分区只由连接身份组成；显示名、分组、标签下标和编码不参与，防止改名丢历史或串标签。
-struct HistoryContext {
+struct HistoryContext
+{
     std::string server_id;
     std::string target_identity;
     std::string username;
     std::string shell{"client-posix"};
-    bool operator==(const HistoryContext&) const = default;
+    bool operator==(const HistoryContext &) const = default;
 };
 
 // 客户端不探测远端 Shell；client-posix 范围只额外读取同一可信连接身份的旧 Bash
 // 分区，不迁移或改写旧密文。其他 primary.shell 仍保持精确范围。
 // 不提供默认构造，避免与现有 List({}, ...)/Clear({}, ...) 的“全部”产生歧义。
-struct HistorySuggestionScope {
-    explicit HistorySuggestionScope(HistoryContext context) : primary(std::move(context)) {}
+struct HistorySuggestionScope
+{
+    explicit HistorySuggestionScope(HistoryContext context) : primary(std::move(context))
+    {
+    }
     HistoryContext primary;
 };
 
-struct CommandHistoryItem {
+struct CommandHistoryItem
+{
     std::string id;
     HistoryContext context;
     std::string cwd;
@@ -45,17 +51,20 @@ struct CommandHistoryItem {
     bool persistent{true};
 };
 
-struct CommandHistoryPreferences {
+struct CommandHistoryPreferences
+{
     bool enabled{true};
     bool persist{true};
 };
 
-struct CommandHistoryFilter {
+struct CommandHistoryFilter
+{
     std::string server_id; // 空字符串表示不限；可按三个字段组合筛选。
     std::string username;
     std::string shell;
 };
-struct CommandHistoryPage {
+struct CommandHistoryPage
+{
     std::vector<CommandHistoryItem> items;
     std::size_t total{};
 };
@@ -67,14 +76,13 @@ struct CommandHistoryPage {
 // 异步方法返回 true 表示已接收并会回调（若提供 done）；false 表示队列已满/停止，
 // 没有回调，UI 必须自行结束 loading。已接收的过期查询回调失败但绝不附带旧正文。
 // 查询文本载荷自行管理擦除，排队拒绝、拥挤降级及消费者异常也不会跳过释放。
-class CommandHistoryService final {
+class CommandHistoryService final
+{
 public:
     using StatusCallback = std::function<void(storage::StorageStatus)>;
-    using ItemsCallback =
-        std::function<void(storage::StorageResult<std::vector<CommandHistoryItem>>)>;
+    using ItemsCallback = std::function<void(storage::StorageResult<std::vector<CommandHistoryItem>>)>;
     using PageCallback = std::function<void(storage::StorageResult<CommandHistoryPage>)>;
-    using KeyPersistence =
-        std::function<storage::StorageStatus(std::string, std::span<const std::byte>)>;
+    using KeyPersistence = std::function<storage::StorageStatus(std::string, std::span<const std::byte>)>;
     // 调用方按标签持有并取消自己的请求；令牌仅从 false 改为 true、不复用，
     // 请求之间互相独立，不影响管理查询或采集队列。
     using SuggestionCancellation = std::shared_ptr<const std::atomic_bool>;
@@ -92,18 +100,17 @@ public:
     // 打开不启动线程；首次入队按需启动，空闲5秒且无待写/清理任务时回收线程与pager缓存。
     // 退场不丢弃运行期密文，后续请求可重新启动；真正销毁只发生在Shutdown。
     static storage::StorageResult<std::shared_ptr<CommandHistoryService>>
-    Open(const std::filesystem::path& path, storage::Vault& vault, KeyPersistence persist_key = {});
+    Open(const std::filesystem::path &path, storage::Vault &vault, KeyPersistence persist_key = {});
     ~CommandHistoryService();
-    CommandHistoryService(const CommandHistoryService&) = delete;
-    CommandHistoryService& operator=(const CommandHistoryService&) = delete;
+    CommandHistoryService(const CommandHistoryService &) = delete;
+    CommandHistoryService &operator=(const CommandHistoryService &) = delete;
 
     void SetPreferences(CommandHistoryPreferences preferences);
     CommandHistoryPreferences preferences() const;
     // 调用方只提交本地保守跟踪器确认的完整单行；不代表远端执行成功。
     // 前导空白、控制字符、多行、非法 UTF-8 和超限输入被跳过，不过滤参数内容。
     // 单条字面 ls/pwd/clear 和简单 cd 导航不再新增；已有记录仍保留在管理列表中。
-    bool
-    Record(HistoryContext context, std::string cwd, std::string command, StatusCallback done = {});
+    bool Record(HistoryContext context, std::string cwd, std::string command, StatusCallback done = {});
     // 建议按同目录、已有执行计数的有界频率桶、最近使用排序；仅查询/接受建议不增加计数。
     // 旧库中的基础浏览/导航命令也不推荐，但不自动删除记录或影响目录跟踪。
     // 已接收的取消请求仍回调一次失败；排队和逐行扫描均检查令牌，不仅丢弃 UI 结果。
@@ -119,20 +126,11 @@ public:
                  ItemsCallback done,
                  std::size_t limit = 1,
                  SuggestionCancellation cancellation = {});
-    bool List(std::optional<HistoryContext> context,
-              std::string search,
-              ItemsCallback done,
-              std::size_t limit = 100);
-    bool List(HistorySuggestionScope scope,
-              std::string search,
-              ItemsCallback done,
-              std::size_t limit = 100);
+    bool List(std::optional<HistoryContext> context, std::string search, ItemsCallback done, std::size_t limit = 100);
+    bool List(HistorySuggestionScope scope, std::string search, ItemsCallback done, std::size_t limit = 100);
     // 管理窗口使用分页接口；最多每页 100 条，过滤/计数在工作线程逐行解密，不整库留明文。
-    bool ListPage(CommandHistoryFilter filter,
-                  std::string search,
-                  std::size_t offset,
-                  std::size_t limit,
-                  PageCallback done);
+    bool
+    ListPage(CommandHistoryFilter filter, std::string search, std::size_t offset, std::size_t limit, PageCallback done);
     storage::StorageStatus status() const;
     // UI 投递的查询结果在真正显示前再次比较此代次，避免清空后迟到结果重新出现。
     std::uint64_t revision() const;
@@ -151,18 +149,18 @@ public:
 
 private:
     bool SuggestContexts(std::vector<HistoryContext> contexts,
-                         const std::string& cwd,
-                         const std::string& prefix,
+                         const std::string &cwd,
+                         const std::string &prefix,
                          ItemsCallback done,
                          std::size_t limit,
                          SuggestionCancellation cancellation);
     bool ListContexts(std::vector<HistoryContext> contexts,
-                      const std::string& search,
+                      const std::string &search,
                       ItemsCallback done,
                       std::size_t limit);
     bool ClearContexts(std::optional<std::vector<HistoryContext>> contexts, StatusCallback done);
     struct Impl;
     explicit CommandHistoryService(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl> m_pImpl;
 };
 } // namespace SLink::terminal

@@ -10,18 +10,21 @@
 #include <string_view>
 #include <vector>
 
-namespace SLink::ssh {
+namespace SLink::ssh
+{
 
 // 复制后的地址不再借用 Winsock 解析结果；异步查询完成并释放后仍可安全用于连接。
-struct ResolvedSocketAddress {
+struct ResolvedSocketAddress
+{
     int family{};
     int socket_type{};
     int protocol{};
     sockaddr_storage address{};
     int address_length{};
 
-    [[nodiscard]] const sockaddr* native_address() const noexcept {
-        return reinterpret_cast<const sockaddr*>(&address);
+    [[nodiscard]] const sockaddr *native_address() const noexcept
+    {
+        return reinterpret_cast<const sockaddr *>(&address);
     }
 };
 
@@ -32,6 +35,6 @@ struct ResolvedSocketAddress {
 ResolveSocketAddresses(std::string_view host,
                        std::uint16_t port,
                        std::chrono::steady_clock::time_point deadline,
-                       const std::function<bool()>& cancelled = {});
+                       const std::function<bool()> &cancelled = {});
 
 } // namespace SLink::ssh

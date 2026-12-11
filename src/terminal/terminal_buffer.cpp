@@ -8,385 +8,514 @@
 #include <stdexcept>
 #include <utility>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 
-struct TerminalCells::Packed {
-    struct StyleRun {
-        std::uint32_t end{};
-        CellAttributes attributes;
+struct TerminalCells::Packed
+{
+    struct TStyleRun
+    {
+        std::uint32_t m_nEnd{};
+        CellAttributes m_tAttributes;
     };
-    std::vector<char32_t> text;
+    std::vector<char32_t> m_arText;
     // 空数组表示全部为单列；否则每格两位，保留中文续格的width=0。
-    std::vector<std::uint8_t> widths;
+    std::vector<std::uint8_t> m_arWidths;
     // 空数组表示全部为默认属性；段的end是互斥结束下标。
-    std::vector<StyleRun> styles;
+    std::vector<TStyleRun> m_arStyles;
 
-    std::size_t bytes() const noexcept {
-        return sizeof(Packed) + text.capacity() * sizeof(char32_t) + widths.capacity() +
-               styles.capacity() * sizeof(StyleRun);
+    std::size_t Bytes() const noexcept
+    {
+        return sizeof(Packed) + m_arText.capacity() * sizeof(char32_t) + m_arWidths.capacity() +
+               m_arStyles.capacity() * sizeof(TStyleRun);
     }
 };
 
 TerminalCells::TerminalCells() = default;
 TerminalCells::~TerminalCells() = default;
-TerminalCells::TerminalCells(TerminalCells&&) noexcept = default;
-TerminalCells& TerminalCells::operator=(TerminalCells&&) noexcept = default;
-TerminalCells::TerminalCells(const TerminalCells& other)
-    : dense_(other.dense_),
-      packed_(other.packed_ ? std::make_unique<Packed>(*other.packed_) : nullptr) {}
-TerminalCells& TerminalCells::operator=(const TerminalCells& other) {
-    if (this != &other) {
-        TerminalCells copy(other);
-        *this = std::move(copy);
+TerminalCells::TerminalCells(TerminalCells &&) noexcept = default;
+TerminalCells &TerminalCells::operator=(TerminalCells &&) noexcept = default;
+TerminalCells::TerminalCells(const TerminalCells &tOther)
+    : m_arDense(tOther.m_arDense), m_pPacked(tOther.m_pPacked ? std::make_unique<Packed>(*tOther.m_pPacked) : nullptr)
+{
+}
+TerminalCells &TerminalCells::operator=(const TerminalCells &tOther)
+{
+    if (this != &tOther)
+    {
+        TerminalCells tCopy(tOther);
+        *this = std::move(tCopy);
     }
     return *this;
 }
 
-std::size_t TerminalCells::size() const noexcept {
-    return packed_ ? packed_->text.size() : dense_.size();
+std::size_t TerminalCells::size() const noexcept
+{
+    return m_pPacked ? m_pPacked->m_arText.size() : m_arDense.size();
 }
-std::size_t TerminalCells::capacity() const noexcept {
-    return packed_ ? packed_->text.capacity() : dense_.capacity();
+std::size_t TerminalCells::capacity() const noexcept
+{
+    return m_pPacked ? m_pPacked->m_arText.capacity() : m_arDense.capacity();
 }
-std::size_t TerminalCells::storage_bytes() const noexcept {
-    return packed_ ? packed_->bytes() : dense_.capacity() * sizeof(TerminalCell);
+std::size_t TerminalCells::storage_bytes() const noexcept
+{
+    return m_pPacked ? m_pPacked->Bytes() : m_arDense.capacity() * sizeof(TerminalCell);
 }
-TerminalCell TerminalCells::operator[](const std::size_t index) const noexcept {
-    if (!packed_)
-        return dense_[index];
-    TerminalCell cell;
-    cell.codepoint = packed_->text[index];
-    if (!packed_->widths.empty())
-        cell.width = (packed_->widths[index / 4] >> ((index % 4) * 2)) & 3;
-    if (!packed_->styles.empty()) {
-        const auto found = std::upper_bound(packed_->styles.begin(),
-                                            packed_->styles.end(),
-                                            index,
-                                            [](std::size_t column, const Packed::StyleRun& run) {
-                                                return column < run.end;
-                                            });
-        cell.attributes = found->attributes;
+TerminalCell TerminalCells::operator[](const std::size_t nIndex) const noexcept
+{
+    if (!m_pPacked)
+    {
+        return m_arDense[nIndex];
     }
-    return cell;
+    TerminalCell tCell;
+    tCell.codepoint = m_pPacked->m_arText[nIndex];
+    if (!m_pPacked->m_arWidths.empty())
+    {
+        tCell.width = (m_pPacked->m_arWidths[nIndex / 4] >> ((nIndex % 4) * 2)) & 3;
+    }
+    if (!m_pPacked->m_arStyles.empty())
+    {
+        const auto tFound = std::upper_bound(m_pPacked->m_arStyles.begin(),
+                                             m_pPacked->m_arStyles.end(),
+                                             nIndex,
+                                             [](std::size_t nColumn, const Packed::TStyleRun &tRun)
+                                             {
+                                                 return nColumn < tRun.m_nEnd;
+                                             });
+        tCell.attributes = tFound->m_tAttributes;
+    }
+    return tCell;
 }
-void TerminalCells::EnsureDense() {
-    if (!packed_)
+void TerminalCells::EnsureDense()
+{
+    if (!m_pPacked)
+    {
         return;
-    std::vector<TerminalCell> expanded;
-    expanded.reserve(size());
-    const auto& self = std::as_const(*this);
-    for (std::size_t index = 0; index < size(); ++index)
-        expanded.push_back(self[index]);
-    dense_.swap(expanded);
-    packed_.reset();
+    }
+    std::vector<TerminalCell> arExpanded;
+    arExpanded.reserve(size());
+    const auto &tSelf = std::as_const(*this);
+    for (std::size_t nIndex = 0; nIndex < size(); ++nIndex)
+    {
+        arExpanded.push_back(tSelf[nIndex]);
+    }
+    m_arDense.swap(arExpanded);
+    m_pPacked.reset();
 }
-TerminalCell& TerminalCells::operator[](const std::size_t index) {
+TerminalCell &TerminalCells::operator[](const std::size_t nIndex)
+{
     EnsureDense();
-    return dense_[index];
+    return m_arDense[nIndex];
 }
-void TerminalCells::reserve(const std::size_t size) {
+void TerminalCells::reserve(const std::size_t nSize)
+{
     EnsureDense();
-    dense_.reserve(size);
+    m_arDense.reserve(nSize);
 }
-void TerminalCells::resize(const std::size_t size) {
+void TerminalCells::resize(const std::size_t nSize)
+{
     EnsureDense();
-    dense_.resize(size);
+    m_arDense.resize(nSize);
 }
-void TerminalCells::push_back(TerminalCell value) {
+void TerminalCells::push_back(TerminalCell tValue)
+{
     EnsureDense();
-    dense_.push_back(value);
+    m_arDense.push_back(tValue);
 }
-void TerminalCells::pop_back() {
+void TerminalCells::pop_back()
+{
     EnsureDense();
-    dense_.pop_back();
+    m_arDense.pop_back();
 }
-void TerminalCells::clear() noexcept {
-    packed_.reset();
-    dense_.clear();
+void TerminalCells::clear() noexcept
+{
+    m_pPacked.reset();
+    m_arDense.clear();
 }
-void TerminalCells::swap(std::vector<TerminalCell>& other) {
+void TerminalCells::swap(std::vector<TerminalCell> &arOther)
+{
     EnsureDense();
-    dense_.swap(other);
+    m_arDense.swap(arOther);
 }
-std::vector<TerminalCell>::iterator TerminalCells::begin() {
+std::vector<TerminalCell>::iterator TerminalCells::begin()
+{
     EnsureDense();
-    return dense_.begin();
+    return m_arDense.begin();
 }
-std::vector<TerminalCell>::iterator TerminalCells::end() {
+std::vector<TerminalCell>::iterator TerminalCells::end()
+{
     EnsureDense();
-    return dense_.end();
+    return m_arDense.end();
 }
-bool operator==(const TerminalCells& left, const TerminalCells& right) noexcept {
-    return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
+bool operator==(const TerminalCells &tLeft, const TerminalCells &tRight) noexcept
+{
+    return tLeft.size() == tRight.size() && std::equal(tLeft.begin(), tLeft.end(), tRight.begin());
 }
 
-void TerminalCells::CompactForHistory() noexcept {
-    if (packed_)
-        return;
-    if (dense_.empty()) {
-        std::vector<TerminalCell>{}.swap(dense_);
+void TerminalCells::CompactForHistory() noexcept
+{
+    if (m_pPacked)
+    {
         return;
     }
-    if (dense_.size() > UINT32_MAX)
+    if (m_arDense.empty())
+    {
+        std::vector<TerminalCell>{}.swap(m_arDense);
         return;
-    try {
-        std::size_t runs = 1;
+    }
+    if (m_arDense.size() > UINT32_MAX)
+    {
+        return;
+    }
+    try
+    {
+        std::size_t nRuns = 1;
         bool widths = false, styled = false;
-        for (std::size_t index = 0; index < dense_.size(); ++index) {
-            const auto& cell = dense_[index];
-            if (cell.width > 3)
+        for (std::size_t nIndex = 0; nIndex < m_arDense.size(); ++nIndex)
+        {
+            const auto &tCell = m_arDense[nIndex];
+            if (tCell.width > 3)
+            {
                 return; // 对扩展/未知宽度不作有损编码。
-            widths |= cell.width != 1;
-            styled |= cell.attributes != CellAttributes{};
-            if (index && cell.attributes != dense_[index - 1].attributes)
-                ++runs;
+            }
+            widths |= tCell.width != 1;
+            styled |= tCell.attributes != CellAttributes{};
+            if (nIndex && tCell.attributes != m_arDense[nIndex - 1].attributes)
+            {
+                ++nRuns;
+            }
         }
-        const auto expected = sizeof(Packed) + dense_.size() * sizeof(char32_t) +
-                              (widths ? (dense_.size() + 3) / 4 : 0) +
-                              (styled ? runs * sizeof(Packed::StyleRun) : 0);
-        const auto dense_bytes = dense_.size() * sizeof(TerminalCell);
-        if (expected < dense_bytes) {
-            auto packed = std::make_unique<Packed>();
-            packed->text.reserve(dense_.size());
+        const auto tExpected = sizeof(Packed) + m_arDense.size() * sizeof(char32_t) +
+                               (widths ? (m_arDense.size() + 3) / 4 : 0) +
+                               (styled ? nRuns * sizeof(Packed::TStyleRun) : 0);
+        const auto tDenseBytes = m_arDense.size() * sizeof(TerminalCell);
+        if (tExpected < tDenseBytes)
+        {
+            auto tPacked = std::make_unique<Packed>();
+            tPacked->m_arText.reserve(m_arDense.size());
             if (widths)
-                packed->widths.resize((dense_.size() + 3) / 4);
+            {
+                tPacked->m_arWidths.resize((m_arDense.size() + 3) / 4);
+            }
             if (styled)
-                packed->styles.reserve(runs);
-            for (std::size_t index = 0; index < dense_.size(); ++index) {
-                const auto& cell = dense_[index];
-                packed->text.push_back(cell.codepoint);
+            {
+                tPacked->m_arStyles.reserve(nRuns);
+            }
+            for (std::size_t nIndex = 0; nIndex < m_arDense.size(); ++nIndex)
+            {
+                const auto &tCell = m_arDense[nIndex];
+                tPacked->m_arText.push_back(tCell.codepoint);
                 if (widths)
-                    packed->widths[index / 4] |= cell.width << ((index % 4) * 2);
-                if (styled &&
-                    (index + 1 == dense_.size() || cell.attributes != dense_[index + 1].attributes))
-                    packed->styles.push_back(
-                        {static_cast<std::uint32_t>(index + 1), cell.attributes});
+                {
+                    tPacked->m_arWidths[nIndex / 4] |= tCell.width << ((nIndex % 4) * 2);
+                }
+                if (styled && (nIndex + 1 == m_arDense.size() || tCell.attributes != m_arDense[nIndex + 1].attributes))
+                {
+                    tPacked->m_arStyles.push_back({static_cast<std::uint32_t>(nIndex + 1), tCell.attributes});
+                }
             }
             // 按实际capacity复查，不假设标准库一定精确分配reserve请求。
-            if (packed->bytes() < dense_bytes) {
-                packed_ = std::move(packed);
-                std::vector<TerminalCell>{}.swap(dense_);
+            if (tPacked->Bytes() < tDenseBytes)
+            {
+                m_pPacked = std::move(tPacked);
+                std::vector<TerminalCell>{}.swap(m_arDense);
                 return;
             }
         }
-        if (dense_.size() < dense_.capacity()) {
-            std::vector<TerminalCell> compact(dense_.begin(), dense_.end());
-            dense_.swap(compact);
+        if (m_arDense.size() < m_arDense.capacity())
+        {
+            std::vector<TerminalCell> arCompact(m_arDense.begin(), m_arDense.end());
+            m_arDense.swap(arCompact);
         }
-    } catch (...) {
+    }
+    catch (...)
+    {
         // 只失去本次压缩机会，不能因内存优化失败丢掉已有历史/让C回调异常退出。
     }
 }
 
-namespace {
+namespace
+{
 
-constexpr std::size_t kMaximumControlSequenceBytes = 64 * 1024;
+constexpr std::size_t nKMaximumControlSequenceBytes = 64 * 1024;
 
-bool SafeCwdUtf8(std::string_view text) noexcept {
-    for (std::size_t i = 0; i < text.size();) {
-        const auto first = static_cast<unsigned char>(text[i++]);
-        std::uint32_t scalar = first;
-        std::size_t tails = 0;
-        if (first >= 0xc2 && first <= 0xdf) {
-            scalar &= 0x1f;
-            tails = 1;
-        } else if (first >= 0xe0 && first <= 0xef) {
-            scalar &= 0x0f;
-            tails = 2;
-        } else if (first >= 0xf0 && first <= 0xf4) {
-            scalar &= 0x07;
-            tails = 3;
-        } else if (first >= 0x80)
-            return false;
-        const auto count = tails;
-        if (tails > text.size() - i)
-            return false;
-        while (tails--) {
-            const auto tail = static_cast<unsigned char>(text[i++]);
-            if ((tail & 0xc0) != 0x80)
-                return false;
-            scalar = (scalar << 6) | (tail & 0x3f);
+bool SafeCwdUtf8(std::string_view sText) noexcept
+{
+    for (std::size_t nI = 0; nI < sText.size();)
+    {
+        const auto first = static_cast<unsigned char>(sText[nI++]);
+        std::uint32_t nScalar = first;
+        std::size_t nTails = 0;
+        if (first >= 0xc2 && first <= 0xdf)
+        {
+            nScalar &= 0x1f;
+            nTails = 1;
         }
-        if ((count == 1 && scalar < 0x80) || (count == 2 && scalar < 0x800) ||
-            (count == 3 && scalar < 0x10000) || scalar > 0x10ffff ||
-            (scalar >= 0xd800 && scalar <= 0xdfff) || scalar < 0x20 ||
-            (scalar >= 0x7f && scalar <= 0x9f) || scalar == 0x2028 || scalar == 0x2029 ||
-            scalar == 0x061c || scalar == 0x200e || scalar == 0x200f ||
-            (scalar >= 0x202a && scalar <= 0x202e) || (scalar >= 0x2066 && scalar <= 0x2069))
+        else if (first >= 0xe0 && first <= 0xef)
+        {
+            nScalar &= 0x0f;
+            nTails = 2;
+        }
+        else if (first >= 0xf0 && first <= 0xf4)
+        {
+            nScalar &= 0x07;
+            nTails = 3;
+        }
+        else if (first >= 0x80)
+        {
             return false;
+        }
+        const auto tCount = nTails;
+        if (nTails > sText.size() - nI)
+        {
+            return false;
+        }
+        while (nTails--)
+        {
+            const auto tTail = static_cast<unsigned char>(sText[nI++]);
+            if ((tTail & 0xc0) != 0x80)
+            {
+                return false;
+            }
+            nScalar = (nScalar << 6) | (tTail & 0x3f);
+        }
+        if ((tCount == 1 && nScalar < 0x80) || (tCount == 2 && nScalar < 0x800) || (tCount == 3 && nScalar < 0x10000) ||
+            nScalar > 0x10ffff || (nScalar >= 0xd800 && nScalar <= 0xdfff) || nScalar < 0x20 ||
+            (nScalar >= 0x7f && nScalar <= 0x9f) || nScalar == 0x2028 || nScalar == 0x2029 || nScalar == 0x061c ||
+            nScalar == 0x200e || nScalar == 0x200f || (nScalar >= 0x202a && nScalar <= 0x202e) ||
+            (nScalar >= 0x2066 && nScalar <= 0x2069))
+        {
+            return false;
+        }
     }
     return true;
 }
 
-bool ParseWorkingDirectoryReport(std::string_view url, TerminalEvent& event) {
+bool ParseWorkingDirectoryReport(std::string_view sUrl, TerminalEvent &tEvent)
+{
     // iTerm2 OSC 7 使用 file://hostname/path；仅接收声明，从不打开本地 URL。
     // UTF-8 百分号编码依据 RFC 8089 §4；拒绝 userinfo、port、query、fragment
     // 以及没有可与现有 prompt 身份核对的 hostname 的变体。
-    constexpr std::string_view scheme = "file://";
-    if (url.size() <= scheme.size())
+    constexpr std::string_view sScheme = "file://";
+    if (sUrl.size() <= sScheme.size())
+    {
         return false;
-    for (std::size_t i = 0; i < scheme.size(); ++i) {
-        auto ch = url[i];
-        if (ch >= 'A' && ch <= 'Z')
-            ch += 'a' - 'A';
-        if (ch != scheme[i])
-            return false;
     }
-    url.remove_prefix(scheme.size());
-    const auto slash = url.find('/');
-    if (!slash || slash == url.npos || slash > 253)
-        return false;
-    const auto host = url.substr(0, slash);
-    if (!std::all_of(host.begin(), host.end(), [](unsigned char ch) {
-            return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                   (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_';
-        }))
-        return false;
-    const auto encoded = url.substr(slash);
-    if (encoded.find_first_of("?#\\ \t\r\n") != encoded.npos)
-        return false;
-    std::string path;
-    path.reserve((std::min)(encoded.size(), std::size_t{32768}));
-    const auto hex = [](unsigned char ch) {
-        return ch >= '0' && ch <= '9'   ? ch - '0'
-               : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
-               : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10
-                                        : -1;
-    };
-    for (std::size_t i = 0; i < encoded.size(); ++i) {
-        auto ch = static_cast<unsigned char>(encoded[i]);
-        if (ch == '%') {
-            if (i + 2 >= encoded.size())
-                return false;
-            const auto high = hex(static_cast<unsigned char>(encoded[i + 1]));
-            const auto low = hex(static_cast<unsigned char>(encoded[i + 2]));
-            if (high < 0 || low < 0)
-                return false;
-            ch = static_cast<unsigned char>((high << 4) | low);
-            i += 2;
-            if (ch == '/')
-                return false; // 不猜被编码的路径分隔符。
+    for (std::size_t nI = 0; nI < sScheme.size(); ++nI)
+    {
+        auto tCh = sUrl[nI];
+        if (tCh >= 'A' && tCh <= 'Z')
+        {
+            tCh += 'a' - 'A';
         }
-        if (path.size() == 32768)
+        if (tCh != sScheme[nI])
+        {
             return false;
-        path.push_back(static_cast<char>(ch));
+        }
     }
-    if (path.empty() || path.front() != '/' || path.starts_with("//") || !SafeCwdUtf8(path))
+    sUrl.remove_prefix(sScheme.size());
+    const auto tSlash = sUrl.find('/');
+    if (!tSlash || tSlash == sUrl.npos || tSlash > 253)
+    {
         return false;
-    event.type = TerminalEventType::WorkingDirectoryReport;
-    event.reported_host.assign(host);
-    event.reported_directory = std::move(path);
+    }
+    const auto tHost = sUrl.substr(0, tSlash);
+    if (!std::all_of(tHost.begin(),
+                     tHost.end(),
+                     [](unsigned char nCh)
+                     {
+                         return (nCh >= 'a' && nCh <= 'z') || (nCh >= 'A' && nCh <= 'Z') ||
+                                (nCh >= '0' && nCh <= '9') || nCh == '.' || nCh == '-' || nCh == '_';
+                     }))
+    {
+        return false;
+    }
+    const auto tEncoded = sUrl.substr(tSlash);
+    if (tEncoded.find_first_of("?#\\ \t\r\n") != tEncoded.npos)
+    {
+        return false;
+    }
+    std::string sPath;
+    sPath.reserve((std::min)(tEncoded.size(), std::size_t{32768}));
+    const auto tHex = [](unsigned char nCh)
+    {
+        return nCh >= '0' && nCh <= '9'   ? nCh - '0'
+               : nCh >= 'a' && nCh <= 'f' ? nCh - 'a' + 10
+               : nCh >= 'A' && nCh <= 'F' ? nCh - 'A' + 10
+                                          : -1;
+    };
+    for (std::size_t nI = 0; nI < tEncoded.size(); ++nI)
+    {
+        auto tCh = static_cast<unsigned char>(tEncoded[nI]);
+        if (tCh == '%')
+        {
+            if (nI + 2 >= tEncoded.size())
+            {
+                return false;
+            }
+            const auto tHigh = tHex(static_cast<unsigned char>(tEncoded[nI + 1]));
+            const auto tLow = tHex(static_cast<unsigned char>(tEncoded[nI + 2]));
+            if (tHigh < 0 || tLow < 0)
+            {
+                return false;
+            }
+            tCh = static_cast<unsigned char>((tHigh << 4) | tLow);
+            nI += 2;
+            if (tCh == '/')
+            {
+                return false; // 不猜被编码的路径分隔符。
+            }
+        }
+        if (sPath.size() == 32768)
+        {
+            return false;
+        }
+        sPath.push_back(static_cast<char>(tCh));
+    }
+    if (sPath.empty() || sPath.front() != '/' || sPath.starts_with("//") || !SafeCwdUtf8(sPath))
+    {
+        return false;
+    }
+    tEvent.type = TerminalEventType::WorkingDirectoryReport;
+    tEvent.reported_host.assign(tHost);
+    tEvent.reported_directory = std::move(sPath);
     return true;
 }
 
 // 兼容远端已启用的VS Code/iTerm2目录声明，不发送或安装shell integration脚本。
 // https://code.visualstudio.com/docs/terminal/shell-integration
-bool ParsePropertyDirectoryReport(std::string_view value, TerminalEvent& event) {
-    constexpr std::string_view vscode = "633;P;Cwd=";
-    constexpr std::string_view iterm = "1337;CurrentDir=";
-    const bool escaped = value.starts_with(vscode);
-    if (!escaped && !value.starts_with(iterm))
+bool ParsePropertyDirectoryReport(std::string_view sValue, TerminalEvent &tEvent)
+{
+    constexpr std::string_view sVscode = "633;P;Cwd=";
+    constexpr std::string_view sIterm = "1337;CurrentDir=";
+    const bool bEscaped = sValue.starts_with(sVscode);
+    if (!bEscaped && !sValue.starts_with(sIterm))
+    {
         return false;
-    value.remove_prefix(escaped ? vscode.size() : iterm.size());
-    if (escaped)
-        value = value.substr(0, value.find(';')); // 可选nonce不是本客户端签发的，不能当认证。
-    if (value.empty() || value.size() > 32768)
-        return false;
-    std::string path;
-    const auto hex = [](char c) {
-        return c >= '0' && c <= '9'   ? c - '0'
-               : c >= 'a' && c <= 'f' ? c - 'a' + 10
-               : c >= 'A' && c <= 'F' ? c - 'A' + 10
-                                      : -1;
-    };
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        char c = value[i];
-        if (escaped && c == '\\') {
-            if (++i == value.size())
-                return false;
-            if (value[i] == '\\')
-                c = '\\';
-            else if (value[i] == 'x' && i + 2 < value.size() && hex(value[i + 1]) >= 0 &&
-                     hex(value[i + 2]) >= 0) {
-                c = static_cast<char>(hex(value[i + 1]) * 16 + hex(value[i + 2]));
-                i += 2;
-            } else
-                return false;
-        }
-        path.push_back(c);
     }
-    if (path.empty() || path.front() != '/' || path.starts_with("//") || !SafeCwdUtf8(path))
+    sValue.remove_prefix(bEscaped ? sVscode.size() : sIterm.size());
+    if (bEscaped)
+    {
+        sValue = sValue.substr(0, sValue.find(';')); // 可选nonce不是本客户端签发的，不能当认证。
+    }
+    if (sValue.empty() || sValue.size() > 32768)
+    {
         return false;
-    event.type = TerminalEventType::WorkingDirectoryReport;
-    event.reported_directory = std::move(path);
+    }
+    std::string sPath;
+    const auto tHex = [](char chC)
+    {
+        return chC >= '0' && chC <= '9'   ? chC - '0'
+               : chC >= 'a' && chC <= 'f' ? chC - 'a' + 10
+               : chC >= 'A' && chC <= 'F' ? chC - 'A' + 10
+                                          : -1;
+    };
+    for (std::size_t nI = 0; nI < sValue.size(); ++nI)
+    {
+        char chC = sValue[nI];
+        if (bEscaped && chC == '\\')
+        {
+            if (++nI == sValue.size())
+            {
+                return false;
+            }
+            if (sValue[nI] == '\\')
+            {
+                chC = '\\';
+            }
+            else if (sValue[nI] == 'x' && nI + 2 < sValue.size() && tHex(sValue[nI + 1]) >= 0 &&
+                     tHex(sValue[nI + 2]) >= 0)
+            {
+                chC = static_cast<char>(tHex(sValue[nI + 1]) * 16 + tHex(sValue[nI + 2]));
+                nI += 2;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        sPath.push_back(chC);
+    }
+    if (sPath.empty() || sPath.front() != '/' || sPath.starts_with("//") || !SafeCwdUtf8(sPath))
+    {
+        return false;
+    }
+    tEvent.type = TerminalEventType::WorkingDirectoryReport;
+    tEvent.reported_directory = std::move(sPath);
     return true;
 }
 
-std::size_t CodepointWidth(char32_t codepoint) noexcept {
-    if (codepoint == 0) {
+std::size_t CodepointWidth(char32_t chCodepoint) noexcept
+{
+    if (chCodepoint == 0)
+    {
         return 0;
     }
     // Compact wcwidth approximation covering the common East Asian and emoji
     // ranges. Rendering can refine grapheme shaping without changing the model.
-    if ((codepoint >= 0x1100 && codepoint <= 0x115F) ||
-        (codepoint >= 0x2329 && codepoint <= 0x232A) ||
-        (codepoint >= 0x2E80 && codepoint <= 0xA4CF) ||
-        (codepoint >= 0xAC00 && codepoint <= 0xD7A3) ||
-        (codepoint >= 0xF900 && codepoint <= 0xFAFF) ||
-        (codepoint >= 0xFE10 && codepoint <= 0xFE6F) ||
-        (codepoint >= 0xFF00 && codepoint <= 0xFF60) ||
-        (codepoint >= 0x1F300 && codepoint <= 0x1FAFF) ||
-        (codepoint >= 0x20000 && codepoint <= 0x3FFFD)) {
+    if ((chCodepoint >= 0x1100 && chCodepoint <= 0x115F) || (chCodepoint >= 0x2329 && chCodepoint <= 0x232A) ||
+        (chCodepoint >= 0x2E80 && chCodepoint <= 0xA4CF) || (chCodepoint >= 0xAC00 && chCodepoint <= 0xD7A3) ||
+        (chCodepoint >= 0xF900 && chCodepoint <= 0xFAFF) || (chCodepoint >= 0xFE10 && chCodepoint <= 0xFE6F) ||
+        (chCodepoint >= 0xFF00 && chCodepoint <= 0xFF60) || (chCodepoint >= 0x1F300 && chCodepoint <= 0x1FAFF) ||
+        (chCodepoint >= 0x20000 && chCodepoint <= 0x3FFFD))
+    {
         return 2;
     }
     return 1;
 }
 
-std::vector<int> ParseParameters(std::string_view input) {
-    std::vector<int> values;
-    std::size_t begin = 0;
-    for (;;) {
-        const std::size_t end = input.find(';', begin);
-        const std::string_view token =
-            input.substr(begin, end == std::string_view::npos ? input.size() - begin : end - begin);
-        int value = 0;
-        if (!token.empty()) {
-            const auto result = std::from_chars(token.data(), token.data() + token.size(), value);
-            if (result.ec != std::errc{} || result.ptr != token.data() + token.size()) {
-                value = 0;
+std::vector<int> ParseParameters(std::string_view sInput)
+{
+    std::vector<int> arValues;
+    std::size_t nBegin = 0;
+    for (;;)
+    {
+        const std::size_t nEnd = sInput.find(';', nBegin);
+        const std::string_view sToken =
+            sInput.substr(nBegin, nEnd == std::string_view::npos ? sInput.size() - nBegin : nEnd - nBegin);
+        int nValue = 0;
+        if (!sToken.empty())
+        {
+            const auto tResult = std::from_chars(sToken.data(), sToken.data() + sToken.size(), nValue);
+            if (tResult.ec != std::errc{} || tResult.ptr != sToken.data() + sToken.size())
+            {
+                nValue = 0;
             }
         }
-        values.push_back(value);
-        if (end == std::string_view::npos) {
+        arValues.push_back(nValue);
+        if (nEnd == std::string_view::npos)
+        {
             break;
         }
-        begin = end + 1;
+        nBegin = nEnd + 1;
     }
-    return values;
+    return arValues;
 }
 
 } // namespace
 
-TerminalColor TerminalColor::Indexed(std::uint8_t value) noexcept {
-    TerminalColor color;
-    color.kind = Kind::Indexed;
-    color.index = value;
-    return color;
+TerminalColor TerminalColor::Indexed(std::uint8_t nValue) noexcept
+{
+    TerminalColor tColor;
+    tColor.kind = Kind::Indexed;
+    tColor.index = nValue;
+    return tColor;
 }
 
-TerminalColor TerminalColor::Rgb(std::uint8_t red_value,
-                                 std::uint8_t green_value,
-                                 std::uint8_t blue_value) noexcept {
-    TerminalColor color;
-    color.kind = Kind::Rgb;
-    color.red = red_value;
-    color.green = green_value;
-    color.blue = blue_value;
-    return color;
+TerminalColor TerminalColor::Rgb(std::uint8_t nRedValue, std::uint8_t nGreenValue, std::uint8_t nBlueValue) noexcept
+{
+    TerminalColor tColor;
+    tColor.kind = Kind::Rgb;
+    tColor.red = nRedValue;
+    tColor.green = nGreenValue;
+    tColor.blue = nBlueValue;
+    return tColor;
 }
 
-struct TerminalBuffer::Impl {
-    enum class ParseState {
+struct TerminalBuffer::Impl
+{
+    enum class ParseState
+    {
         Ground,
         Escape,
         EscapeIntermediate,
@@ -400,249 +529,296 @@ struct TerminalBuffer::Impl {
         DiscardOscEscape,
     };
 
-    std::size_t row_count;
-    std::size_t column_count;
-    std::vector<TerminalLine> main_screen;
-    std::vector<TerminalLine> alternate_screen;
-    CursorPosition main_cursor;
-    CursorPosition alternate_cursor;
-    CursorPosition saved_cursor;
-    std::deque<TerminalLine> history;
-    std::size_t history_bytes{};
-    std::size_t history_records{};
-    std::size_t history_byte_limit{TerminalBuffer::kMaximumScrollbackBytes};
-    std::uint64_t history_head_revision{};
-    CellAttributes attributes;
-    ParseState parse_state{ParseState::Ground};
-    std::string control;
-    std::uint32_t utf8_value{};
-    std::uint32_t utf8_minimum{};
-    std::uint8_t utf8_remaining{};
-    bool alternate{};
-    bool bracketed_paste{};
-    bool application_cursor_keys{};
-    MouseMode mouse{MouseMode::None};
-    bool sgr_mouse{};
-    bool wrap_pending{};
-    bool state_tracking_only{};
-    TerminalEventCallback event_callback;
+    std::size_t m_nRowCount;
+    std::size_t m_nColumnCount;
+    std::vector<TerminalLine> m_arMainScreen;
+    std::vector<TerminalLine> m_arAlternateScreen;
+    CursorPosition m_tMainCursor;
+    CursorPosition m_tAlternateCursor;
+    CursorPosition m_tSavedCursor;
+    std::deque<TerminalLine> m_arHistory;
+    std::size_t m_nHistoryBytes{};
+    std::size_t m_nHistoryRecords{};
+    std::size_t m_nHistoryByteLimit{TerminalBuffer::kMaximumScrollbackBytes};
+    std::uint64_t m_nHistoryHeadRevision{};
+    CellAttributes m_tAttributes;
+    ParseState m_tParseState{ParseState::Ground};
+    std::string m_sControl;
+    std::uint32_t m_nUtf8Value{};
+    std::uint32_t m_nUtf8Minimum{};
+    std::uint8_t m_nUtf8Remaining{};
+    bool m_bAlternate{};
+    bool m_bBracketedPaste{};
+    bool m_bApplicationCursorKeys{};
+    MouseMode m_tMouse{MouseMode::None};
+    bool m_bSgrMouse{};
+    bool m_bWrapPending{};
+    bool m_bStateTrackingOnly{};
+    TerminalEventCallback m_tEventCallback;
 
-    explicit Impl(std::size_t rows, std::size_t columns)
-        : row_count(std::max<std::size_t>(1, rows)),
-          column_count(std::max<std::size_t>(1, columns)),
-          main_screen(MakeScreen(row_count, column_count)),
-          alternate_screen(MakeScreen(row_count, column_count)) {}
-
-    static TerminalLine BlankLine(std::size_t columns) {
-        TerminalLine line;
-        line.cells.resize(columns);
-        return line;
+    explicit Impl(std::size_t nRows, std::size_t nColumns)
+        : m_nRowCount(std::max<std::size_t>(1, nRows)), m_nColumnCount(std::max<std::size_t>(1, nColumns)),
+          m_arMainScreen(MakeScreen(m_nRowCount, m_nColumnCount)),
+          m_arAlternateScreen(MakeScreen(m_nRowCount, m_nColumnCount))
+    {
     }
 
-    static std::vector<TerminalLine> MakeScreen(std::size_t rows, std::size_t columns) {
-        std::vector<TerminalLine> result;
-        result.reserve(rows);
-        for (std::size_t row = 0; row < rows; ++row) {
-            result.push_back(BlankLine(columns));
+    static TerminalLine BlankLine(std::size_t nColumns)
+    {
+        TerminalLine tLine;
+        tLine.cells.resize(nColumns);
+        return tLine;
+    }
+
+    static std::vector<TerminalLine> MakeScreen(std::size_t nRows, std::size_t nColumns)
+    {
+        std::vector<TerminalLine> arResult;
+        arResult.reserve(nRows);
+        for (std::size_t nRow = 0; nRow < nRows; ++nRow)
+        {
+            arResult.push_back(BlankLine(nColumns));
         }
-        return result;
+        return arResult;
     }
 
-    std::vector<TerminalLine>& ActiveScreen() noexcept {
-        return alternate ? alternate_screen : main_screen;
+    std::vector<TerminalLine> &ActiveScreen() noexcept
+    {
+        return m_bAlternate ? m_arAlternateScreen : m_arMainScreen;
     }
 
-    const std::vector<TerminalLine>& ActiveScreen() const noexcept {
-        return alternate ? alternate_screen : main_screen;
+    const std::vector<TerminalLine> &ActiveScreen() const noexcept
+    {
+        return m_bAlternate ? m_arAlternateScreen : m_arMainScreen;
     }
 
-    CursorPosition& ActiveCursor() noexcept {
-        return alternate ? alternate_cursor : main_cursor;
+    CursorPosition &ActiveCursor() noexcept
+    {
+        return m_bAlternate ? m_tAlternateCursor : m_tMainCursor;
     }
 
-    const CursorPosition& ActiveCursor() const noexcept {
-        return alternate ? alternate_cursor : main_cursor;
+    const CursorPosition &ActiveCursor() const noexcept
+    {
+        return m_bAlternate ? m_tAlternateCursor : m_tMainCursor;
     }
 
-    static std::size_t LineBytes(const TerminalLine& line) noexcept {
-        return sizeof(TerminalLine) + line.cells.storage_bytes();
+    static std::size_t LineBytes(const TerminalLine &tLine) noexcept
+    {
+        return sizeof(TerminalLine) + tLine.cells.storage_bytes();
     }
 
-    void TrimHistory() {
-        while (!history.empty() && (history_records > TerminalBuffer::kMaximumScrollbackLines ||
-                                    history_bytes > history_byte_limit)) {
-            history_bytes -= LineBytes(history.front());
-            if (history.size() == 1 || !history[1].continuation)
-                --history_records;
-            history.pop_front();
-            ++history_head_revision;
+    void TrimHistory()
+    {
+        while (!m_arHistory.empty() &&
+               (m_nHistoryRecords > TerminalBuffer::kMaximumScrollbackLines || m_nHistoryBytes > m_nHistoryByteLimit))
+        {
+            m_nHistoryBytes -= LineBytes(m_arHistory.front());
+            if (m_arHistory.size() == 1 || !m_arHistory[1].continuation)
+            {
+                --m_nHistoryRecords;
+            }
+            m_arHistory.pop_front();
+            ++m_nHistoryHeadRevision;
         }
     }
 
-    void AccountHistoryPopBack() {
-        history_bytes -= LineBytes(history.back());
-        if (history.size() == 1 || !history.back().continuation)
-            --history_records;
+    void AccountHistoryPopBack()
+    {
+        m_nHistoryBytes -= LineBytes(m_arHistory.back());
+        if (m_arHistory.size() == 1 || !m_arHistory.back().continuation)
+        {
+            --m_nHistoryRecords;
+        }
     }
 
-    void PushHistory(TerminalLine line) {
-        if (alternate) {
+    void PushHistory(TerminalLine tLine)
+    {
+        if (m_bAlternate)
+        {
             return;
         }
-        const TerminalCell blank{};
-        while (!line.cells.empty() && line.cells.back() == blank) {
-            line.cells.pop_back();
+        const TerminalCell tBlank{};
+        while (!tLine.cells.empty() && tLine.cells.back() == tBlank)
+        {
+            tLine.cells.pop_back();
         }
-        line.cells.CompactForHistory();
-        const bool new_record = history.empty() || !line.continuation;
-        const auto bytes = LineBytes(line);
-        history.push_back(std::move(line));
-        history_bytes += bytes;
-        history_records += new_record;
+        tLine.cells.CompactForHistory();
+        const bool bNewRecord = m_arHistory.empty() || !tLine.continuation;
+        const auto tBytes = LineBytes(tLine);
+        m_arHistory.push_back(std::move(tLine));
+        m_nHistoryBytes += tBytes;
+        m_nHistoryRecords += bNewRecord;
         TrimHistory();
     }
 
-    void LineFeed() {
-        wrap_pending = false;
-        CursorPosition& cursor = ActiveCursor();
-        auto& screen = ActiveScreen();
-        if (cursor.row + 1 < row_count) {
-            ++cursor.row;
+    void LineFeed()
+    {
+        m_bWrapPending = false;
+        CursorPosition &tCursor = ActiveCursor();
+        auto &tScreen = ActiveScreen();
+        if (tCursor.row + 1 < m_nRowCount)
+        {
+            ++tCursor.row;
             return;
         }
-        TerminalLine top = std::move(screen.front());
-        screen.erase(screen.begin());
-        PushHistory(std::move(top));
-        screen.push_back(BlankLine(column_count));
-        cursor.row = row_count - 1;
+        TerminalLine tTop = std::move(tScreen.front());
+        tScreen.erase(tScreen.begin());
+        PushHistory(std::move(tTop));
+        tScreen.push_back(BlankLine(m_nColumnCount));
+        tCursor.row = m_nRowCount - 1;
     }
 
-    void PutCodepoint(char32_t codepoint) {
-        if (state_tracking_only) {
+    void PutCodepoint(char32_t chCodepoint)
+    {
+        if (m_bStateTrackingOnly)
+        {
             return;
         }
-        if (codepoint < 0x20 || codepoint == 0x7F) {
+        if (chCodepoint < 0x20 || chCodepoint == 0x7F)
+        {
             return;
         }
-        CursorPosition& cursor = ActiveCursor();
-        auto& screen = ActiveScreen();
-        if (wrap_pending) {
-            screen[cursor.row].wrapped = true;
-            cursor.column = 0;
+        CursorPosition &tCursor = ActiveCursor();
+        auto &tScreen = ActiveScreen();
+        if (m_bWrapPending)
+        {
+            tScreen[tCursor.row].wrapped = true;
+            tCursor.column = 0;
             LineFeed();
-            screen[cursor.row].continuation = true;
+            tScreen[tCursor.row].continuation = true;
         }
-        const std::size_t width = std::min(CodepointWidth(codepoint), column_count);
-        if (width == 2 && cursor.column + 1 >= column_count) {
-            screen[cursor.row].wrapped = true;
-            cursor.column = 0;
+        const std::size_t nWidth = std::min(CodepointWidth(chCodepoint), m_nColumnCount);
+        if (nWidth == 2 && tCursor.column + 1 >= m_nColumnCount)
+        {
+            tScreen[tCursor.row].wrapped = true;
+            tCursor.column = 0;
             LineFeed();
-            screen[cursor.row].continuation = true;
+            tScreen[tCursor.row].continuation = true;
         }
-        TerminalCell& first = screen[cursor.row].cells[cursor.column];
-        first.codepoint = codepoint;
-        first.attributes = attributes;
-        first.width = static_cast<std::uint8_t>(width);
-        if (width == 2) {
-            TerminalCell& continuation = screen[cursor.row].cells[cursor.column + 1];
-            continuation.codepoint = 0;
-            continuation.attributes = attributes;
-            continuation.width = 0;
+        TerminalCell &first = tScreen[tCursor.row].cells[tCursor.column];
+        first.codepoint = chCodepoint;
+        first.attributes = m_tAttributes;
+        first.width = static_cast<std::uint8_t>(nWidth);
+        if (nWidth == 2)
+        {
+            TerminalCell &tContinuation = tScreen[tCursor.row].cells[tCursor.column + 1];
+            tContinuation.codepoint = 0;
+            tContinuation.attributes = m_tAttributes;
+            tContinuation.width = 0;
         }
-        cursor.column += std::max<std::size_t>(1, width);
-        if (cursor.column >= column_count) {
-            cursor.column = column_count - 1;
-            wrap_pending = true;
+        tCursor.column += std::max<std::size_t>(1, nWidth);
+        if (tCursor.column >= m_nColumnCount)
+        {
+            tCursor.column = m_nColumnCount - 1;
+            m_bWrapPending = true;
         }
     }
 
-    void ProcessUtf8Byte(unsigned char byte) {
-        if (utf8_remaining != 0) {
-            if ((byte & 0xC0) == 0x80) {
-                utf8_value = (utf8_value << 6) | (byte & 0x3F);
-                if (--utf8_remaining == 0) {
-                    const char32_t value = static_cast<char32_t>(utf8_value);
-                    const bool valid = utf8_value >= utf8_minimum && utf8_value <= 0x10FFFF &&
-                                       !(utf8_value >= 0xD800 && utf8_value <= 0xDFFF);
-                    PutCodepoint(valid ? value : U'\uFFFD');
-                    utf8_value = 0;
-                    utf8_minimum = 0;
+    void ProcessUtf8Byte(unsigned char nByte)
+    {
+        if (m_nUtf8Remaining != 0)
+        {
+            if ((nByte & 0xC0) == 0x80)
+            {
+                m_nUtf8Value = (m_nUtf8Value << 6) | (nByte & 0x3F);
+                if (--m_nUtf8Remaining == 0)
+                {
+                    const char32_t chValue = static_cast<char32_t>(m_nUtf8Value);
+                    const bool bValid = m_nUtf8Value >= m_nUtf8Minimum && m_nUtf8Value <= 0x10FFFF &&
+                                        !(m_nUtf8Value >= 0xD800 && m_nUtf8Value <= 0xDFFF);
+                    PutCodepoint(bValid ? chValue : U'\uFFFD');
+                    m_nUtf8Value = 0;
+                    m_nUtf8Minimum = 0;
                 }
                 return;
             }
-            utf8_remaining = 0;
-            utf8_value = 0;
-            utf8_minimum = 0;
+            m_nUtf8Remaining = 0;
+            m_nUtf8Value = 0;
+            m_nUtf8Minimum = 0;
             PutCodepoint(U'\uFFFD');
             // A new lead byte starts the next character, rather than becoming
             // a Latin-1 codepoint. Recursion is bounded to one retry (remaining=0).
-            ProcessUtf8Byte(byte);
+            ProcessUtf8Byte(nByte);
             return;
         }
-        if (byte < 0x80) {
-            ProcessGroundByte(byte);
-        } else if (byte >= 0xC2 && byte <= 0xDF) {
-            utf8_value = byte & 0x1F;
-            utf8_minimum = 0x80;
-            utf8_remaining = 1;
-        } else if (byte >= 0xE0 && byte <= 0xEF) {
-            utf8_value = byte & 0x0F;
-            utf8_minimum = 0x800;
-            utf8_remaining = 2;
-        } else if (byte >= 0xF0 && byte <= 0xF4) {
-            utf8_value = byte & 0x07;
-            utf8_minimum = 0x10000;
-            utf8_remaining = 3;
-        } else {
+        if (nByte < 0x80)
+        {
+            ProcessGroundByte(nByte);
+        }
+        else if (nByte >= 0xC2 && nByte <= 0xDF)
+        {
+            m_nUtf8Value = nByte & 0x1F;
+            m_nUtf8Minimum = 0x80;
+            m_nUtf8Remaining = 1;
+        }
+        else if (nByte >= 0xE0 && nByte <= 0xEF)
+        {
+            m_nUtf8Value = nByte & 0x0F;
+            m_nUtf8Minimum = 0x800;
+            m_nUtf8Remaining = 2;
+        }
+        else if (nByte >= 0xF0 && nByte <= 0xF4)
+        {
+            m_nUtf8Value = nByte & 0x07;
+            m_nUtf8Minimum = 0x10000;
+            m_nUtf8Remaining = 3;
+        }
+        else
+        {
             PutCodepoint(U'\uFFFD');
         }
     }
 
-    void ProcessGroundByte(unsigned char byte) {
-        if (state_tracking_only && byte != 0x1B) {
+    void ProcessGroundByte(unsigned char nByte)
+    {
+        if (m_bStateTrackingOnly && nByte != 0x1B)
+        {
             return;
         }
-        switch (byte) {
+        switch (nByte)
+        {
         case 0x1B:
-            parse_state = ParseState::Escape;
-            control.clear();
+            m_tParseState = ParseState::Escape;
+            m_sControl.clear();
             break;
         case '\r':
             ActiveCursor().column = 0;
-            wrap_pending = false;
+            m_bWrapPending = false;
             break;
         case '\n':
             LineFeed();
             break;
         case '\b':
-            if (ActiveCursor().column > 0) {
+            if (ActiveCursor().column > 0)
+            {
                 --ActiveCursor().column;
             }
-            wrap_pending = false;
+            m_bWrapPending = false;
             break;
-        case '\t': {
-            const std::size_t next =
-                std::min(column_count - 1, (ActiveCursor().column / 8 + 1) * 8);
-            ActiveCursor().column = next;
-            wrap_pending = false;
+        case '\t':
+        {
+            const std::size_t nNext = std::min(m_nColumnCount - 1, (ActiveCursor().column / 8 + 1) * 8);
+            ActiveCursor().column = nNext;
+            m_bWrapPending = false;
             break;
         }
         default:
-            PutCodepoint(static_cast<char32_t>(byte));
+            PutCodepoint(static_cast<char32_t>(nByte));
             break;
         }
     }
 
-    void ProcessEscapeByte(unsigned char byte) {
-        parse_state = ParseState::Ground;
-        switch (byte) {
+    void ProcessEscapeByte(unsigned char nByte)
+    {
+        m_tParseState = ParseState::Ground;
+        switch (nByte)
+        {
         case '[':
-            control.clear();
-            parse_state = ParseState::Csi;
+            m_sControl.clear();
+            m_tParseState = ParseState::Csi;
             break;
         case ']':
-            control.clear();
-            parse_state = ParseState::Osc;
+            m_sControl.clear();
+            m_tParseState = ParseState::Osc;
             break;
         case 'P': // DCS
         case 'X': // SOS
@@ -650,17 +826,17 @@ struct TerminalBuffer::Impl {
         case '_': // APC
             // Unsupported string controls stay pending until ST or cancellation.
             // Their body is never buffered, interpreted as nested controls or drawn.
-            control.clear();
-            parse_state = ParseState::String;
+            m_sControl.clear();
+            m_tParseState = ParseState::String;
             break;
         case 0x1B:
-            parse_state = ParseState::Escape;
+            m_tParseState = ParseState::Escape;
             break;
         case '7':
-            saved_cursor = ActiveCursor();
+            m_tSavedCursor = ActiveCursor();
             break;
         case '8':
-            ActiveCursor() = saved_cursor;
+            ActiveCursor() = m_tSavedCursor;
             ClampCursor();
             break;
         case 'c':
@@ -669,191 +845,246 @@ struct TerminalBuffer::Impl {
         default:
             // Every ECMA-48 intermediate (not just G0-G3 designation) keeps
             // ESC pending until its final byte. Never draw that final as text.
-            if (byte >= 0x20 && byte <= 0x2F)
-                parse_state = ParseState::EscapeIntermediate;
+            if (nByte >= 0x20 && nByte <= 0x2F)
+            {
+                m_tParseState = ParseState::EscapeIntermediate;
+            }
             break;
         }
     }
 
-    void ProcessEscapeIntermediateByte(unsigned char byte) {
-        if (byte == 0x1B) {
-            parse_state = ParseState::Escape;
+    void ProcessEscapeIntermediateByte(unsigned char nByte)
+    {
+        if (nByte == 0x1B)
+        {
+            m_tParseState = ParseState::Escape;
             return;
         }
-        if (byte >= 0x20 && byte <= 0x2F) {
+        if (nByte >= 0x20 && nByte <= 0x2F)
+        {
             return;
         }
         // ECMA-48 escape sequences end with a byte in 0x30-0x7e. Invalid
         // bytes are also discarded so they can never leak into the screen.
-        parse_state = ParseState::Ground;
+        m_tParseState = ParseState::Ground;
     }
 
-    void ProcessCsiByte(unsigned char byte) {
-        if (byte == 0x1B) {
+    void ProcessCsiByte(unsigned char nByte)
+    {
+        if (nByte == 0x1B)
+        {
             // ESC restarts parsing even when the previous CSI reached its cap.
-            control.clear();
-            parse_state = ParseState::Escape;
+            m_sControl.clear();
+            m_tParseState = ParseState::Escape;
             return;
         }
-        if (byte >= 0x40 && byte <= 0x7E) {
-            HandleCsi(static_cast<char>(byte), control);
-            control.clear();
-            parse_state = ParseState::Ground;
+        if (nByte >= 0x40 && nByte <= 0x7E)
+        {
+            HandleCsi(static_cast<char>(nByte), m_sControl);
+            m_sControl.clear();
+            m_tParseState = ParseState::Ground;
             return;
         }
-        if (control.size() >= kMaximumControlSequenceBytes) {
-            control.clear();
-            parse_state = ParseState::DiscardCsi;
+        if (m_sControl.size() >= nKMaximumControlSequenceBytes)
+        {
+            m_sControl.clear();
+            m_tParseState = ParseState::DiscardCsi;
             return;
         }
-        if (byte >= 0x20 && byte <= 0x3F) {
-            control.push_back(static_cast<char>(byte));
+        if (nByte >= 0x20 && nByte <= 0x3F)
+        {
+            m_sControl.push_back(static_cast<char>(nByte));
         }
     }
 
-    void ProcessDiscardCsiByte(unsigned char byte) {
-        if (byte >= 0x40 && byte <= 0x7E) {
-            parse_state = ParseState::Ground;
-        } else if (byte == 0x1B) {
-            parse_state = ParseState::Escape;
+    void ProcessDiscardCsiByte(unsigned char nByte)
+    {
+        if (nByte >= 0x40 && nByte <= 0x7E)
+        {
+            m_tParseState = ParseState::Ground;
+        }
+        else if (nByte == 0x1B)
+        {
+            m_tParseState = ParseState::Escape;
         }
     }
 
-    void ProcessOscByte(unsigned char byte) {
-        if (byte == 0x07) {
-            HandleOsc(control);
-            control.clear();
-            parse_state = ParseState::Ground;
-        } else if (byte == 0x1B) {
-            parse_state = ParseState::OscEscape;
-        } else if (control.size() >= kMaximumControlSequenceBytes) {
-            control.clear();
-            parse_state = ParseState::DiscardOsc;
-        } else {
-            control.push_back(static_cast<char>(byte));
+    void ProcessOscByte(unsigned char nByte)
+    {
+        if (nByte == 0x07)
+        {
+            HandleOsc(m_sControl);
+            m_sControl.clear();
+            m_tParseState = ParseState::Ground;
+        }
+        else if (nByte == 0x1B)
+        {
+            m_tParseState = ParseState::OscEscape;
+        }
+        else if (m_sControl.size() >= nKMaximumControlSequenceBytes)
+        {
+            m_sControl.clear();
+            m_tParseState = ParseState::DiscardOsc;
+        }
+        else
+        {
+            m_sControl.push_back(static_cast<char>(nByte));
         }
     }
 
-    void ProcessOscEscapeByte(unsigned char byte) {
-        if (byte == '\\') {
-            HandleOsc(control);
-            control.clear();
-            parse_state = ParseState::Ground;
-        } else if (byte == 0x1B) {
+    void ProcessOscEscapeByte(unsigned char nByte)
+    {
+        if (nByte == '\\')
+        {
+            HandleOsc(m_sControl);
+            m_sControl.clear();
+            m_tParseState = ParseState::Ground;
+        }
+        else if (nByte == 0x1B)
+        {
             // Keep the newest ESC pending so ESC ESC \\ still ends at the final ST.
-            if (control.size() >= kMaximumControlSequenceBytes) {
-                control.clear();
-                parse_state = ParseState::DiscardOscEscape;
-            } else {
-                control.push_back('\x1B');
+            if (m_sControl.size() >= nKMaximumControlSequenceBytes)
+            {
+                m_sControl.clear();
+                m_tParseState = ParseState::DiscardOscEscape;
             }
-        } else {
-            if (control.size() + 2 >= kMaximumControlSequenceBytes) {
-                control.clear();
-                parse_state = ParseState::DiscardOsc;
+            else
+            {
+                m_sControl.push_back('\x1B');
+            }
+        }
+        else
+        {
+            if (m_sControl.size() + 2 >= nKMaximumControlSequenceBytes)
+            {
+                m_sControl.clear();
+                m_tParseState = ParseState::DiscardOsc;
                 return;
             }
-            control.push_back('\x1B');
-            control.push_back(static_cast<char>(byte));
-            parse_state = ParseState::Osc;
+            m_sControl.push_back('\x1B');
+            m_sControl.push_back(static_cast<char>(nByte));
+            m_tParseState = ParseState::Osc;
         }
     }
 
-    void ProcessDiscardOscByte(unsigned char byte) {
-        if (byte == 0x07) {
-            parse_state = ParseState::Ground;
-        } else if (byte == 0x1B) {
-            parse_state = ParseState::DiscardOscEscape;
+    void ProcessDiscardOscByte(unsigned char nByte)
+    {
+        if (nByte == 0x07)
+        {
+            m_tParseState = ParseState::Ground;
+        }
+        else if (nByte == 0x1B)
+        {
+            m_tParseState = ParseState::DiscardOscEscape;
         }
     }
 
-    void ProcessDiscardOscEscapeByte(unsigned char byte) {
-        if (byte == '\\' || byte == 0x07) {
-            parse_state = ParseState::Ground;
-        } else if (byte != 0x1B) {
-            parse_state = ParseState::DiscardOsc;
+    void ProcessDiscardOscEscapeByte(unsigned char nByte)
+    {
+        if (nByte == '\\' || nByte == 0x07)
+        {
+            m_tParseState = ParseState::Ground;
+        }
+        else if (nByte != 0x1B)
+        {
+            m_tParseState = ParseState::DiscardOsc;
         }
     }
 
-    void ProcessStringByte(unsigned char byte) {
-        if (byte == 0x1B) {
-            parse_state = ParseState::StringEscape;
+    void ProcessStringByte(unsigned char nByte)
+    {
+        if (nByte == 0x1B)
+        {
+            m_tParseState = ParseState::StringEscape;
         }
     }
 
-    void ProcessStringEscapeByte(unsigned char byte) {
-        if (byte == '\\') {
-            parse_state = ParseState::Ground;
-        } else if (byte != 0x1B) {
-            parse_state = ParseState::String;
+    void ProcessStringEscapeByte(unsigned char nByte)
+    {
+        if (nByte == '\\')
+        {
+            m_tParseState = ParseState::Ground;
+        }
+        else if (nByte != 0x1B)
+        {
+            m_tParseState = ParseState::String;
         }
     }
 
-    void Feed(std::string_view bytes) {
-        for (const unsigned char byte : bytes) {
-            if (parse_state != ParseState::Ground && (byte == 0x18 || byte == 0x1A)) {
+    void Feed(std::string_view sBytes)
+    {
+        for (const unsigned char nByte : sBytes)
+        {
+            if (m_tParseState != ParseState::Ground && (nByte == 0x18 || nByte == 0x1A))
+            {
                 // CAN/SUB cancels even oversized or split string controls without events.
-                control.clear();
-                parse_state = ParseState::Ground;
+                m_sControl.clear();
+                m_tParseState = ParseState::Ground;
                 continue;
             }
-            if (parse_state != ParseState::Ground) {
+            if (m_tParseState != ParseState::Ground)
+            {
                 // Like libvterm, NUL/DEL never terminate a pending sequence,
                 // including an ESC waiting for the second byte of ST.
-                if (byte == 0 || byte == 0x7F)
+                if (nByte == 0 || nByte == 0x7F)
+                {
                     continue;
-                if ((parse_state == ParseState::Escape ||
-                     parse_state == ParseState::EscapeIntermediate) &&
-                    byte < 0x20 && byte != 0x1B) {
+                }
+                if ((m_tParseState == ParseState::Escape || m_tParseState == ParseState::EscapeIntermediate) &&
+                    nByte < 0x20 && nByte != 0x1B)
+                {
                     // Execute ordinary C0 actions without consuming the ESC final.
-                    ProcessGroundByte(byte);
+                    ProcessGroundByte(nByte);
                     continue;
                 }
             }
-            if (parse_state == ParseState::Ground) {
+            if (m_tParseState == ParseState::Ground)
+            {
                 // Reuse the existing incremental UTF-8 decoder in state-only mode;
                 // PutCodepoint/ProcessGroundByte do not update its dummy screen.
-                ProcessUtf8Byte(byte);
+                ProcessUtf8Byte(nByte);
                 continue;
             }
             // An incomplete UTF-8 character cannot legally span into an ANSI
             // control sequence. Flush it before processing the control.
-            if (utf8_remaining != 0) {
-                utf8_remaining = 0;
-                utf8_value = 0;
-                utf8_minimum = 0;
+            if (m_nUtf8Remaining != 0)
+            {
+                m_nUtf8Remaining = 0;
+                m_nUtf8Value = 0;
+                m_nUtf8Minimum = 0;
                 PutCodepoint(U'\uFFFD');
             }
-            switch (parse_state) {
+            switch (m_tParseState)
+            {
             case ParseState::Escape:
-                ProcessEscapeByte(byte);
+                ProcessEscapeByte(nByte);
                 break;
             case ParseState::EscapeIntermediate:
-                ProcessEscapeIntermediateByte(byte);
+                ProcessEscapeIntermediateByte(nByte);
                 break;
             case ParseState::Csi:
-                ProcessCsiByte(byte);
+                ProcessCsiByte(nByte);
                 break;
             case ParseState::Osc:
-                ProcessOscByte(byte);
+                ProcessOscByte(nByte);
                 break;
             case ParseState::OscEscape:
-                ProcessOscEscapeByte(byte);
+                ProcessOscEscapeByte(nByte);
                 break;
             case ParseState::String:
-                ProcessStringByte(byte);
+                ProcessStringByte(nByte);
                 break;
             case ParseState::StringEscape:
-                ProcessStringEscapeByte(byte);
+                ProcessStringEscapeByte(nByte);
                 break;
             case ParseState::DiscardCsi:
-                ProcessDiscardCsiByte(byte);
+                ProcessDiscardCsiByte(nByte);
                 break;
             case ParseState::DiscardOsc:
-                ProcessDiscardOscByte(byte);
+                ProcessDiscardOscByte(nByte);
                 break;
             case ParseState::DiscardOscEscape:
-                ProcessDiscardOscEscapeByte(byte);
+                ProcessDiscardOscEscapeByte(nByte);
                 break;
             case ParseState::Ground:
                 break;
@@ -861,207 +1092,277 @@ struct TerminalBuffer::Impl {
         }
     }
 
-    void ClampCursor() {
-        CursorPosition& cursor = ActiveCursor();
-        cursor.row = std::min(cursor.row, row_count - 1);
-        cursor.column = std::min(cursor.column, column_count - 1);
+    void ClampCursor()
+    {
+        CursorPosition &tCursor = ActiveCursor();
+        tCursor.row = std::min(tCursor.row, m_nRowCount - 1);
+        tCursor.column = std::min(tCursor.column, m_nColumnCount - 1);
     }
 
-    void MoveCursorRelative(int row_delta, int column_delta) {
-        CursorPosition& cursor = ActiveCursor();
-        const auto row = static_cast<long long>(cursor.row) + static_cast<long long>(row_delta);
-        const auto column =
-            static_cast<long long>(cursor.column) + static_cast<long long>(column_delta);
-        cursor.row = static_cast<std::size_t>(std::clamp<long long>(row, 0, row_count - 1));
-        cursor.column =
-            static_cast<std::size_t>(std::clamp<long long>(column, 0, column_count - 1));
-        wrap_pending = false;
+    void MoveCursorRelative(int nRowDelta, int nColumnDelta)
+    {
+        CursorPosition &tCursor = ActiveCursor();
+        const auto tRow = static_cast<long long>(tCursor.row) + static_cast<long long>(nRowDelta);
+        const auto tColumn = static_cast<long long>(tCursor.column) + static_cast<long long>(nColumnDelta);
+        tCursor.row = static_cast<std::size_t>(std::clamp<long long>(tRow, 0, m_nRowCount - 1));
+        tCursor.column = static_cast<std::size_t>(std::clamp<long long>(tColumn, 0, m_nColumnCount - 1));
+        m_bWrapPending = false;
     }
 
-    void EraseLine(int mode) {
-        auto& cells = ActiveScreen()[ActiveCursor().row].cells;
-        const std::size_t column = ActiveCursor().column;
-        const std::size_t begin = mode == 0 ? column : 0;
-        const std::size_t end = mode == 1 ? column + 1 : cells.size();
-        std::fill(cells.begin() + begin, cells.begin() + end, TerminalCell{});
+    void EraseLine(int nMode)
+    {
+        auto &tCells = ActiveScreen()[ActiveCursor().row].cells;
+        const std::size_t nColumn = ActiveCursor().column;
+        const std::size_t nBegin = nMode == 0 ? nColumn : 0;
+        const std::size_t nEnd = nMode == 1 ? nColumn + 1 : tCells.size();
+        std::fill(tCells.begin() + nBegin, tCells.begin() + nEnd, TerminalCell{});
     }
 
-    void EraseDisplay(int mode) {
-        auto& screen = ActiveScreen();
-        if (mode == 2 || mode == 3) {
-            for (auto& line : screen) {
-                std::fill(line.cells.begin(), line.cells.end(), TerminalCell{});
-                line.wrapped = false;
+    void EraseDisplay(int nMode)
+    {
+        auto &tScreen = ActiveScreen();
+        if (nMode == 2 || nMode == 3)
+        {
+            for (auto &tLine : tScreen)
+            {
+                std::fill(tLine.cells.begin(), tLine.cells.end(), TerminalCell{});
+                tLine.wrapped = false;
             }
-            if (mode == 3) {
-                history.clear();
-                ++history_head_revision;
-                history_bytes = 0;
-                history_records = 0;
+            if (nMode == 3)
+            {
+                m_arHistory.clear();
+                ++m_nHistoryHeadRevision;
+                m_nHistoryBytes = 0;
+                m_nHistoryRecords = 0;
             }
             return;
         }
-        if (mode == 0) {
+        if (nMode == 0)
+        {
             EraseLine(0);
-            for (std::size_t row = ActiveCursor().row + 1; row < row_count; ++row) {
-                std::fill(screen[row].cells.begin(), screen[row].cells.end(), TerminalCell{});
+            for (std::size_t nRow = ActiveCursor().row + 1; nRow < m_nRowCount; ++nRow)
+            {
+                std::fill(tScreen[nRow].cells.begin(), tScreen[nRow].cells.end(), TerminalCell{});
             }
-        } else if (mode == 1) {
+        }
+        else if (nMode == 1)
+        {
             EraseLine(1);
-            for (std::size_t row = 0; row < ActiveCursor().row; ++row) {
-                std::fill(screen[row].cells.begin(), screen[row].cells.end(), TerminalCell{});
+            for (std::size_t nRow = 0; nRow < ActiveCursor().row; ++nRow)
+            {
+                std::fill(tScreen[nRow].cells.begin(), tScreen[nRow].cells.end(), TerminalCell{});
             }
         }
     }
 
-    void ApplySgr(const std::vector<int>& parameters) {
-        const std::vector<int> reset_if_empty =
-            parameters.empty() ? std::vector<int>{0} : parameters;
-        for (std::size_t index = 0; index < reset_if_empty.size(); ++index) {
-            const int value = reset_if_empty[index];
-            if (value == 0) {
-                attributes = {};
-            } else if (value == 1) {
-                attributes.bold = true;
-            } else if (value == 3) {
-                attributes.italic = true;
-            } else if (value == 4) {
-                attributes.underline = true;
-            } else if (value == 7) {
-                attributes.inverse = true;
-            } else if (value == 9) {
-                attributes.strike = true;
-            } else if (value == 22) {
-                attributes.bold = false;
-            } else if (value == 23) {
-                attributes.italic = false;
-            } else if (value == 24) {
-                attributes.underline = false;
-            } else if (value == 27) {
-                attributes.inverse = false;
-            } else if (value == 29) {
-                attributes.strike = false;
-            } else if (value >= 30 && value <= 37) {
-                attributes.foreground =
-                    TerminalColor::Indexed(static_cast<std::uint8_t>(value - 30));
-            } else if (value == 39) {
-                attributes.foreground = {};
-            } else if (value >= 40 && value <= 47) {
-                attributes.background =
-                    TerminalColor::Indexed(static_cast<std::uint8_t>(value - 40));
-            } else if (value == 49) {
-                attributes.background = {};
-            } else if (value >= 90 && value <= 97) {
-                attributes.foreground =
-                    TerminalColor::Indexed(static_cast<std::uint8_t>(value - 82));
-            } else if (value >= 100 && value <= 107) {
-                attributes.background =
-                    TerminalColor::Indexed(static_cast<std::uint8_t>(value - 92));
-            } else if ((value == 38 || value == 48) && index + 2 < reset_if_empty.size() &&
-                       reset_if_empty[index + 1] == 5) {
-                const auto color = TerminalColor::Indexed(
-                    static_cast<std::uint8_t>(std::clamp(reset_if_empty[index + 2], 0, 255)));
-                (value == 38 ? attributes.foreground : attributes.background) = color;
-                index += 2;
-            } else if ((value == 38 || value == 48) && index + 4 < reset_if_empty.size() &&
-                       reset_if_empty[index + 1] == 2) {
-                const auto color = TerminalColor::Rgb(
-                    static_cast<std::uint8_t>(std::clamp(reset_if_empty[index + 2], 0, 255)),
-                    static_cast<std::uint8_t>(std::clamp(reset_if_empty[index + 3], 0, 255)),
-                    static_cast<std::uint8_t>(std::clamp(reset_if_empty[index + 4], 0, 255)));
-                (value == 38 ? attributes.foreground : attributes.background) = color;
-                index += 4;
+    void ApplySgr(const std::vector<int> &arParameters)
+    {
+        const std::vector<int> arResetIfEmpty = arParameters.empty() ? std::vector<int>{0} : arParameters;
+        for (std::size_t nIndex = 0; nIndex < arResetIfEmpty.size(); ++nIndex)
+        {
+            const int nValue = arResetIfEmpty[nIndex];
+            if (nValue == 0)
+            {
+                m_tAttributes = {};
+            }
+            else if (nValue == 1)
+            {
+                m_tAttributes.bold = true;
+            }
+            else if (nValue == 3)
+            {
+                m_tAttributes.italic = true;
+            }
+            else if (nValue == 4)
+            {
+                m_tAttributes.underline = true;
+            }
+            else if (nValue == 7)
+            {
+                m_tAttributes.inverse = true;
+            }
+            else if (nValue == 9)
+            {
+                m_tAttributes.strike = true;
+            }
+            else if (nValue == 22)
+            {
+                m_tAttributes.bold = false;
+            }
+            else if (nValue == 23)
+            {
+                m_tAttributes.italic = false;
+            }
+            else if (nValue == 24)
+            {
+                m_tAttributes.underline = false;
+            }
+            else if (nValue == 27)
+            {
+                m_tAttributes.inverse = false;
+            }
+            else if (nValue == 29)
+            {
+                m_tAttributes.strike = false;
+            }
+            else if (nValue >= 30 && nValue <= 37)
+            {
+                m_tAttributes.foreground = TerminalColor::Indexed(static_cast<std::uint8_t>(nValue - 30));
+            }
+            else if (nValue == 39)
+            {
+                m_tAttributes.foreground = {};
+            }
+            else if (nValue >= 40 && nValue <= 47)
+            {
+                m_tAttributes.background = TerminalColor::Indexed(static_cast<std::uint8_t>(nValue - 40));
+            }
+            else if (nValue == 49)
+            {
+                m_tAttributes.background = {};
+            }
+            else if (nValue >= 90 && nValue <= 97)
+            {
+                m_tAttributes.foreground = TerminalColor::Indexed(static_cast<std::uint8_t>(nValue - 82));
+            }
+            else if (nValue >= 100 && nValue <= 107)
+            {
+                m_tAttributes.background = TerminalColor::Indexed(static_cast<std::uint8_t>(nValue - 92));
+            }
+            else if ((nValue == 38 || nValue == 48) && nIndex + 2 < arResetIfEmpty.size() &&
+                     arResetIfEmpty[nIndex + 1] == 5)
+            {
+                const auto tColor =
+                    TerminalColor::Indexed(static_cast<std::uint8_t>(std::clamp(arResetIfEmpty[nIndex + 2], 0, 255)));
+                (nValue == 38 ? m_tAttributes.foreground : m_tAttributes.background) = tColor;
+                nIndex += 2;
+            }
+            else if ((nValue == 38 || nValue == 48) && nIndex + 4 < arResetIfEmpty.size() &&
+                     arResetIfEmpty[nIndex + 1] == 2)
+            {
+                const auto tColor =
+                    TerminalColor::Rgb(static_cast<std::uint8_t>(std::clamp(arResetIfEmpty[nIndex + 2], 0, 255)),
+                                       static_cast<std::uint8_t>(std::clamp(arResetIfEmpty[nIndex + 3], 0, 255)),
+                                       static_cast<std::uint8_t>(std::clamp(arResetIfEmpty[nIndex + 4], 0, 255)));
+                (nValue == 38 ? m_tAttributes.foreground : m_tAttributes.background) = tColor;
+                nIndex += 4;
             }
         }
     }
 
-    void SetPrivateMode(int mode, bool enabled) {
-        if (mode == 1) {
-            application_cursor_keys = enabled;
-        } else if (mode == 25) {
-            ActiveCursor().visible = enabled;
-        } else if (mode == 1000) {
-            mouse = enabled ? MouseMode::Normal : MouseMode::None;
-        } else if (mode == 1002) {
-            mouse = enabled ? MouseMode::ButtonEvent : MouseMode::None;
-        } else if (mode == 1003) {
-            mouse = enabled ? MouseMode::AnyEvent : MouseMode::None;
-        } else if (mode == 1006) {
-            sgr_mouse = enabled;
-        } else if (mode == 47 || mode == 1047 || mode == 1049) {
-            SetAlternateScreen(enabled);
-        } else if (mode == 2004) {
-            bracketed_paste = enabled;
+    void SetPrivateMode(int nMode, bool bEnabled)
+    {
+        if (nMode == 1)
+        {
+            m_bApplicationCursorKeys = bEnabled;
+        }
+        else if (nMode == 25)
+        {
+            ActiveCursor().visible = bEnabled;
+        }
+        else if (nMode == 1000)
+        {
+            m_tMouse = bEnabled ? MouseMode::Normal : MouseMode::None;
+        }
+        else if (nMode == 1002)
+        {
+            m_tMouse = bEnabled ? MouseMode::ButtonEvent : MouseMode::None;
+        }
+        else if (nMode == 1003)
+        {
+            m_tMouse = bEnabled ? MouseMode::AnyEvent : MouseMode::None;
+        }
+        else if (nMode == 1006)
+        {
+            m_bSgrMouse = bEnabled;
+        }
+        else if (nMode == 47 || nMode == 1047 || nMode == 1049)
+        {
+            SetAlternateScreen(bEnabled);
+        }
+        else if (nMode == 2004)
+        {
+            m_bBracketedPaste = bEnabled;
         }
     }
 
-    void SetAlternateScreen(bool enabled) {
-        if (enabled == alternate) {
+    void SetAlternateScreen(bool bEnabled)
+    {
+        if (bEnabled == m_bAlternate)
+        {
             return;
         }
-        wrap_pending = false;
-        if (enabled) {
-            saved_cursor = main_cursor;
-            alternate_screen = MakeScreen(row_count, column_count);
-            alternate_cursor = {};
-            alternate = true;
-        } else {
-            alternate = false;
-            main_cursor = saved_cursor;
+        m_bWrapPending = false;
+        if (bEnabled)
+        {
+            m_tSavedCursor = m_tMainCursor;
+            m_arAlternateScreen = MakeScreen(m_nRowCount, m_nColumnCount);
+            m_tAlternateCursor = {};
+            m_bAlternate = true;
+        }
+        else
+        {
+            m_bAlternate = false;
+            m_tMainCursor = m_tSavedCursor;
             ClampCursor();
         }
     }
 
-    void HandleCsi(char final_byte, std::string_view raw) {
-        bool private_mode = !raw.empty() && raw.front() == '?';
-        if (private_mode) {
-            raw.remove_prefix(1);
+    void HandleCsi(char chFinalByte, std::string_view sRaw)
+    {
+        bool bPrivateMode = !sRaw.empty() && sRaw.front() == '?';
+        if (bPrivateMode)
+        {
+            sRaw.remove_prefix(1);
         }
-        const std::vector<int> parameters = ParseParameters(raw);
-        const int first = parameters.empty() || parameters[0] == 0 ? 1 : parameters[0];
-        switch (final_byte) {
+        const std::vector<int> arParameters = ParseParameters(sRaw);
+        const int nFirst = arParameters.empty() || arParameters[0] == 0 ? 1 : arParameters[0];
+        switch (chFinalByte)
+        {
         case 'A':
-            MoveCursorRelative(-first, 0);
+            MoveCursorRelative(-nFirst, 0);
             break;
         case 'B':
-            MoveCursorRelative(first, 0);
+            MoveCursorRelative(nFirst, 0);
             break;
         case 'C':
-            MoveCursorRelative(0, first);
+            MoveCursorRelative(0, nFirst);
             break;
         case 'D':
-            MoveCursorRelative(0, -first);
+            MoveCursorRelative(0, -nFirst);
             break;
         case 'G':
-            ActiveCursor().column = static_cast<std::size_t>(
-                std::clamp(first - 1, 0, static_cast<int>(column_count - 1)));
-            wrap_pending = false;
+            ActiveCursor().column =
+                static_cast<std::size_t>(std::clamp(nFirst - 1, 0, static_cast<int>(m_nColumnCount - 1)));
+            m_bWrapPending = false;
             break;
         case 'H':
-        case 'f': {
-            const int row = parameters.empty() || parameters[0] == 0 ? 1 : parameters[0];
-            const int column = parameters.size() < 2 || parameters[1] == 0 ? 1 : parameters[1];
-            ActiveCursor().row =
-                static_cast<std::size_t>(std::clamp(row - 1, 0, static_cast<int>(row_count - 1)));
-            ActiveCursor().column = static_cast<std::size_t>(
-                std::clamp(column - 1, 0, static_cast<int>(column_count - 1)));
-            wrap_pending = false;
+        case 'f':
+        {
+            const int nRow = arParameters.empty() || arParameters[0] == 0 ? 1 : arParameters[0];
+            const int nColumn = arParameters.size() < 2 || arParameters[1] == 0 ? 1 : arParameters[1];
+            ActiveCursor().row = static_cast<std::size_t>(std::clamp(nRow - 1, 0, static_cast<int>(m_nRowCount - 1)));
+            ActiveCursor().column =
+                static_cast<std::size_t>(std::clamp(nColumn - 1, 0, static_cast<int>(m_nColumnCount - 1)));
+            m_bWrapPending = false;
             break;
         }
         case 'J':
-            EraseDisplay(parameters.empty() ? 0 : parameters[0]);
+            EraseDisplay(arParameters.empty() ? 0 : arParameters[0]);
             break;
         case 'K':
-            EraseLine(parameters.empty() ? 0 : parameters[0]);
+            EraseLine(arParameters.empty() ? 0 : arParameters[0]);
             break;
         case 'm':
-            ApplySgr(parameters);
+            ApplySgr(arParameters);
             break;
         case 'h':
         case 'l':
-            if (private_mode) {
-                for (const int parameter : parameters) {
-                    SetPrivateMode(parameter, final_byte == 'h');
+            if (bPrivateMode)
+            {
+                for (const int nParameter : arParameters)
+                {
+                    SetPrivateMode(nParameter, chFinalByte == 'h');
                 }
             }
             break;
@@ -1070,309 +1371,393 @@ struct TerminalBuffer::Impl {
         }
     }
 
-    void HandleOsc(std::string_view value) {
-        if (value.starts_with("633;P;Cwd=") || value.starts_with("1337;CurrentDir=")) {
-            try {
-                TerminalEvent event;
-                if (event_callback && ParsePropertyDirectoryReport(value, event))
-                    event_callback(event);
-            } catch (...) {} // 非必需元数据不能中断正常字符/控制序列的处理。
-            return;
-        }
-        if (value.starts_with("7;")) {
-            try {
-                if (event_callback) {
-                    TerminalEvent event;
-                    if (ParseWorkingDirectoryReport(value.substr(2), event))
-                        event_callback(event);
+    void HandleOsc(std::string_view sValue)
+    {
+        if (sValue.starts_with("633;P;Cwd=") || sValue.starts_with("1337;CurrentDir="))
+        {
+            try
+            {
+                TerminalEvent tEvent;
+                if (m_tEventCallback && ParsePropertyDirectoryReport(sValue, tEvent))
+                {
+                    m_tEventCallback(tEvent);
                 }
-            } catch (...) {} // 可选元数据失败不得阻止OSC收尾或穿出后续libvterm回调边界。
+            }
+            catch (...)
+            {
+            } // 非必需元数据不能中断正常字符/控制序列的处理。
             return;
         }
-        if (!value.starts_with("52;")) {
+        if (sValue.starts_with("7;"))
+        {
+            try
+            {
+                if (m_tEventCallback)
+                {
+                    TerminalEvent tEvent;
+                    if (ParseWorkingDirectoryReport(sValue.substr(2), tEvent))
+                    {
+                        m_tEventCallback(tEvent);
+                    }
+                }
+            }
+            catch (...)
+            {
+            } // 可选元数据失败不得阻止OSC收尾或穿出后续libvterm回调边界。
             return;
         }
-        value.remove_prefix(3);
-        const std::size_t separator = value.find(';');
-        if (separator == std::string_view::npos) {
+        if (!sValue.starts_with("52;"))
+        {
             return;
         }
-        if (event_callback) {
-            TerminalEvent event;
-            event.selection.assign(value.substr(0, separator));
-            event.encoded_data.assign(value.substr(separator + 1));
-            event_callback(event);
+        sValue.remove_prefix(3);
+        const std::size_t nSeparator = sValue.find(';');
+        if (nSeparator == std::string_view::npos)
+        {
+            return;
+        }
+        if (m_tEventCallback)
+        {
+            TerminalEvent tEvent;
+            tEvent.selection.assign(sValue.substr(0, nSeparator));
+            tEvent.encoded_data.assign(sValue.substr(nSeparator + 1));
+            m_tEventCallback(tEvent);
         }
     }
 
-    void Resize(std::size_t rows, std::size_t columns) {
-        rows = std::max<std::size_t>(1, rows);
-        columns = std::max<std::size_t>(1, columns);
+    void Resize(std::size_t nRows, std::size_t nColumns)
+    {
+        nRows = std::max<std::size_t>(1, nRows);
+        nColumns = std::max<std::size_t>(1, nColumns);
         // 只暂存两套当前屏幕及将要恢复的一屏历史，不复制整个回滚区。
         // 紧凑行展开/补列、vector插入全部成功之前，原屏幕、历史和尺寸保持不变。
-        auto next_main = main_screen;
-        auto next_alternate = alternate_screen;
-        auto next_main_cursor = main_cursor;
-        auto next_alternate_cursor = alternate_cursor;
-        std::vector<TerminalLine> pushed;
-        if (!alternate && next_main.size() > rows)
-            pushed.reserve(next_main.size() - rows);
-        std::size_t restored{};
-        const auto prepare =
-            [&](std::vector<TerminalLine>& screen, CursorPosition& cursor, bool preserve_history) {
-                screen.reserve(std::max(rows, screen.size()));
-                for (auto& line : screen)
-                    if (line.cells.size() < columns)
-                        line.cells.resize(columns);
-                while (screen.size() > rows) {
-                    auto removed = std::move(screen.front());
-                    screen.erase(screen.begin());
-                    if (preserve_history) {
-                        const TerminalCell blank{};
-                        while (!removed.cells.empty() && removed.cells.back() == blank)
-                            removed.cells.pop_back();
-                        removed.cells.CompactForHistory();
-                        pushed.push_back(std::move(removed));
-                    }
-                    if (cursor.row > 0)
-                        --cursor.row;
+        auto tNextMain = m_arMainScreen;
+        auto tNextAlternate = m_arAlternateScreen;
+        auto tNextMainCursor = m_tMainCursor;
+        auto tNextAlternateCursor = m_tAlternateCursor;
+        std::vector<TerminalLine> arPushed;
+        if (!m_bAlternate && tNextMain.size() > nRows)
+        {
+            arPushed.reserve(tNextMain.size() - nRows);
+        }
+        std::size_t nRestored{};
+        const auto tPrepare = [&](std::vector<TerminalLine> &arScreen, CursorPosition &tCursor, bool bPreserveHistory)
+        {
+            arScreen.reserve(std::max(nRows, arScreen.size()));
+            for (auto &tLine : arScreen)
+            {
+                if (tLine.cells.size() < nColumns)
+                {
+                    tLine.cells.resize(nColumns);
                 }
-                while (screen.size() < rows) {
-                    if (preserve_history && restored < history.size()) {
-                        auto recovered = history[history.size() - 1 - restored];
-                        recovered.cells.resize(std::max(columns, recovered.cells.size()));
-                        screen.insert(screen.begin(), std::move(recovered));
-                        ++restored;
-                        ++cursor.row;
-                    } else
-                        screen.push_back(BlankLine(columns));
-                }
-                cursor.row = std::min(cursor.row, rows - 1);
-                cursor.column = std::min(cursor.column, columns - 1);
-            };
-        prepare(next_main, next_main_cursor, !alternate);
-        prepare(next_alternate, next_alternate_cursor, false);
-
-        std::size_t appended{};
-        auto next_bytes = history_bytes;
-        auto next_records = history_records;
-        try {
-            for (auto& line : pushed) {
-                const bool new_record = history.empty() || !line.continuation;
-                const auto bytes = LineBytes(line);
-                history.push_back(std::move(line));
-                ++appended;
-                next_bytes += bytes;
-                next_records += new_record;
             }
-        } catch (...) {
-            while (appended != 0) {
-                --appended;
-                history.pop_back();
+            while (arScreen.size() > nRows)
+            {
+                auto tRemoved = std::move(arScreen.front());
+                arScreen.erase(arScreen.begin());
+                if (bPreserveHistory)
+                {
+                    const TerminalCell tBlank{};
+                    while (!tRemoved.cells.empty() && tRemoved.cells.back() == tBlank)
+                    {
+                        tRemoved.cells.pop_back();
+                    }
+                    tRemoved.cells.CompactForHistory();
+                    arPushed.push_back(std::move(tRemoved));
+                }
+                if (tCursor.row > 0)
+                {
+                    --tCursor.row;
+                }
+            }
+            while (arScreen.size() < nRows)
+            {
+                if (bPreserveHistory && nRestored < m_arHistory.size())
+                {
+                    auto tRecovered = m_arHistory[m_arHistory.size() - 1 - nRestored];
+                    tRecovered.cells.resize(std::max(nColumns, tRecovered.cells.size()));
+                    arScreen.insert(arScreen.begin(), std::move(tRecovered));
+                    ++nRestored;
+                    ++tCursor.row;
+                }
+                else
+                {
+                    arScreen.push_back(BlankLine(nColumns));
+                }
+            }
+            tCursor.row = std::min(tCursor.row, nRows - 1);
+            tCursor.column = std::min(tCursor.column, nColumns - 1);
+        };
+        tPrepare(tNextMain, tNextMainCursor, !m_bAlternate);
+        tPrepare(tNextAlternate, tNextAlternateCursor, false);
+
+        std::size_t nAppended{};
+        auto tNextBytes = m_nHistoryBytes;
+        auto tNextRecords = m_nHistoryRecords;
+        try
+        {
+            for (auto &tLine : arPushed)
+            {
+                const bool bNewRecord = m_arHistory.empty() || !tLine.continuation;
+                const auto tBytes = LineBytes(tLine);
+                m_arHistory.push_back(std::move(tLine));
+                ++nAppended;
+                tNextBytes += tBytes;
+                tNextRecords += bNewRecord;
+            }
+        }
+        catch (...)
+        {
+            while (nAppended != 0)
+            {
+                --nAppended;
+                m_arHistory.pop_back();
             }
             throw;
         }
         // 收缩和恢复不会在同一次主屏重排中同时发生。之后只有无分配提交操作。
-        history_bytes = next_bytes;
-        history_records = next_records;
-        while (restored != 0) {
-            --restored;
+        m_nHistoryBytes = tNextBytes;
+        m_nHistoryRecords = tNextRecords;
+        while (nRestored != 0)
+        {
+            --nRestored;
             AccountHistoryPopBack();
-            history.pop_back();
+            m_arHistory.pop_back();
         }
-        main_screen.swap(next_main);
-        alternate_screen.swap(next_alternate);
-        main_cursor = next_main_cursor;
-        alternate_cursor = next_alternate_cursor;
-        row_count = rows;
-        column_count = columns;
-        wrap_pending = false;
+        m_arMainScreen.swap(tNextMain);
+        m_arAlternateScreen.swap(tNextAlternate);
+        m_tMainCursor = tNextMainCursor;
+        m_tAlternateCursor = tNextAlternateCursor;
+        m_nRowCount = nRows;
+        m_nColumnCount = nColumns;
+        m_bWrapPending = false;
         TrimHistory();
     }
 
-    void Reset() {
-        main_screen = MakeScreen(row_count, column_count);
-        alternate_screen = MakeScreen(row_count, column_count);
-        main_cursor = {};
-        alternate_cursor = {};
-        saved_cursor = {};
-        history.clear();
-        history_bytes = 0;
-        history_records = 0;
-        attributes = {};
-        ++history_head_revision;
-        parse_state = ParseState::Ground;
-        control.clear();
-        utf8_value = 0;
-        utf8_minimum = 0;
-        utf8_remaining = 0;
-        alternate = false;
-        bracketed_paste = false;
-        application_cursor_keys = false;
-        mouse = MouseMode::None;
-        sgr_mouse = false;
-        wrap_pending = false;
+    void Reset()
+    {
+        m_arMainScreen = MakeScreen(m_nRowCount, m_nColumnCount);
+        m_arAlternateScreen = MakeScreen(m_nRowCount, m_nColumnCount);
+        m_tMainCursor = {};
+        m_tAlternateCursor = {};
+        m_tSavedCursor = {};
+        m_arHistory.clear();
+        m_nHistoryBytes = 0;
+        m_nHistoryRecords = 0;
+        m_tAttributes = {};
+        ++m_nHistoryHeadRevision;
+        m_tParseState = ParseState::Ground;
+        m_sControl.clear();
+        m_nUtf8Value = 0;
+        m_nUtf8Minimum = 0;
+        m_nUtf8Remaining = 0;
+        m_bAlternate = false;
+        m_bBracketedPaste = false;
+        m_bApplicationCursorKeys = false;
+        m_tMouse = MouseMode::None;
+        m_bSgrMouse = false;
+        m_bWrapPending = false;
     }
 
-    void EnableStateTrackingOnly() {
-        state_tracking_only = true;
-        row_count = 1;
-        column_count = 1;
-        main_screen = MakeScreen(1, 1);
-        alternate_screen = MakeScreen(1, 1);
-        main_cursor = {};
-        alternate_cursor = {};
-        saved_cursor = {};
-        history.clear();
-        history_bytes = 0;
-        history_records = 0;
-        attributes = {};
-        ++history_head_revision;
-        parse_state = ParseState::Ground;
-        control.clear();
-        utf8_value = 0;
-        utf8_minimum = 0;
-        utf8_remaining = 0;
-        alternate = false;
-        bracketed_paste = false;
-        application_cursor_keys = false;
-        mouse = MouseMode::None;
-        sgr_mouse = false;
-        wrap_pending = false;
+    void EnableStateTrackingOnly()
+    {
+        m_bStateTrackingOnly = true;
+        m_nRowCount = 1;
+        m_nColumnCount = 1;
+        m_arMainScreen = MakeScreen(1, 1);
+        m_arAlternateScreen = MakeScreen(1, 1);
+        m_tMainCursor = {};
+        m_tAlternateCursor = {};
+        m_tSavedCursor = {};
+        m_arHistory.clear();
+        m_nHistoryBytes = 0;
+        m_nHistoryRecords = 0;
+        m_tAttributes = {};
+        ++m_nHistoryHeadRevision;
+        m_tParseState = ParseState::Ground;
+        m_sControl.clear();
+        m_nUtf8Value = 0;
+        m_nUtf8Minimum = 0;
+        m_nUtf8Remaining = 0;
+        m_bAlternate = false;
+        m_bBracketedPaste = false;
+        m_bApplicationCursorKeys = false;
+        m_tMouse = MouseMode::None;
+        m_bSgrMouse = false;
+        m_bWrapPending = false;
     }
 
-    void PushExternalHistory(TerminalLine line) {
+    void PushExternalHistory(TerminalLine tLine)
+    {
         // 外部原生屏幕已经提供实际使用列；这里不能再把真实ASCII空格当填充删除。
-        line.cells.CompactForHistory();
-        const bool new_record = history.empty() || !line.continuation;
-        const auto bytes = LineBytes(line);
-        history.push_back(std::move(line));
-        history_bytes += bytes;
-        history_records += new_record;
+        tLine.cells.CompactForHistory();
+        const bool bNewRecord = m_arHistory.empty() || !tLine.continuation;
+        const auto tBytes = LineBytes(tLine);
+        m_arHistory.push_back(std::move(tLine));
+        m_nHistoryBytes += tBytes;
+        m_nHistoryRecords += bNewRecord;
         TrimHistory();
     }
 };
 
-TerminalBuffer::TerminalBuffer(std::size_t rows, std::size_t columns)
-    : impl_(new Impl(rows, columns)) {}
-TerminalBuffer::~TerminalBuffer() {
-    delete impl_;
+TerminalBuffer::TerminalBuffer(std::size_t nRows, std::size_t nColumns) : m_pImpl(new Impl(nRows, nColumns))
+{
+}
+TerminalBuffer::~TerminalBuffer()
+{
+    delete m_pImpl;
 }
 
-TerminalBuffer::TerminalBuffer(TerminalBuffer&& other) noexcept
-    : impl_(std::exchange(other.impl_, nullptr)) {}
+TerminalBuffer::TerminalBuffer(TerminalBuffer &&tOther) noexcept : m_pImpl(std::exchange(tOther.m_pImpl, nullptr))
+{
+}
 
-TerminalBuffer& TerminalBuffer::operator=(TerminalBuffer&& other) noexcept {
-    if (this != &other) {
-        delete impl_;
-        impl_ = std::exchange(other.impl_, nullptr);
+TerminalBuffer &TerminalBuffer::operator=(TerminalBuffer &&tOther) noexcept
+{
+    if (this != &tOther)
+    {
+        delete m_pImpl;
+        m_pImpl = std::exchange(tOther.m_pImpl, nullptr);
     }
     return *this;
 }
 
-void TerminalBuffer::feed(std::string_view bytes) {
-    impl_->Feed(bytes);
+void TerminalBuffer::feed(std::string_view sBytes)
+{
+    m_pImpl->Feed(sBytes);
 }
-void TerminalBuffer::discard_incomplete_text() noexcept {
-    impl_->utf8_value = 0;
-    impl_->utf8_minimum = 0;
-    impl_->utf8_remaining = 0;
+void TerminalBuffer::discard_incomplete_text() noexcept
+{
+    m_pImpl->m_nUtf8Value = 0;
+    m_pImpl->m_nUtf8Minimum = 0;
+    m_pImpl->m_nUtf8Remaining = 0;
 }
-std::string TerminalBuffer::take_output() {
+std::string TerminalBuffer::take_output()
+{
     return {};
 }
-void TerminalBuffer::resize(std::size_t rows, std::size_t columns) {
-    impl_->Resize(rows, columns);
+void TerminalBuffer::resize(std::size_t nRows, std::size_t nColumns)
+{
+    m_pImpl->Resize(nRows, nColumns);
 }
-void TerminalBuffer::reset() {
-    impl_->Reset();
+void TerminalBuffer::reset()
+{
+    m_pImpl->Reset();
 }
-void TerminalBuffer::set_event_callback(TerminalEventCallback callback) {
-    impl_->event_callback = std::move(callback);
+void TerminalBuffer::set_event_callback(TerminalEventCallback tCallback)
+{
+    m_pImpl->m_tEventCallback = std::move(tCallback);
 }
-void TerminalBuffer::enable_state_tracking_only() {
-    impl_->EnableStateTrackingOnly();
+void TerminalBuffer::enable_state_tracking_only()
+{
+    m_pImpl->EnableStateTrackingOnly();
 }
-void TerminalBuffer::push_scrollback_line(TerminalLine line) {
-    impl_->PushExternalHistory(std::move(line));
+void TerminalBuffer::push_scrollback_line(TerminalLine tLine)
+{
+    m_pImpl->PushExternalHistory(std::move(tLine));
 }
-bool TerminalBuffer::pop_scrollback_line(std::size_t maximum_columns, TerminalLine& line) {
-    if (impl_->history.empty() || impl_->history.back().cells.size() > maximum_columns)
+bool TerminalBuffer::pop_scrollback_line(std::size_t nMaximumColumns, TerminalLine &tLine)
+{
+    if (m_pImpl->m_arHistory.empty() || m_pImpl->m_arHistory.back().cells.size() > nMaximumColumns)
+    {
         return false;
-    impl_->AccountHistoryPopBack();
-    line = std::move(impl_->history.back());
-    impl_->history.pop_back();
+    }
+    m_pImpl->AccountHistoryPopBack();
+    tLine = std::move(m_pImpl->m_arHistory.back());
+    m_pImpl->m_arHistory.pop_back();
     return true;
 }
-void TerminalBuffer::replace_scrollback(std::deque<TerminalLine> lines) {
-    impl_->history.swap(lines);
-    ++impl_->history_head_revision;
-    impl_->history_bytes = 0;
-    impl_->history_records = 0;
-    for (auto& line : impl_->history) {
-        line.cells.CompactForHistory();
-        impl_->history_bytes += Impl::LineBytes(line);
-        if (impl_->history_records == 0 || !line.continuation)
-            ++impl_->history_records;
+void TerminalBuffer::replace_scrollback(std::deque<TerminalLine> arLines)
+{
+    m_pImpl->m_arHistory.swap(arLines);
+    ++m_pImpl->m_nHistoryHeadRevision;
+    m_pImpl->m_nHistoryBytes = 0;
+    m_pImpl->m_nHistoryRecords = 0;
+    for (auto &tLine : m_pImpl->m_arHistory)
+    {
+        tLine.cells.CompactForHistory();
+        m_pImpl->m_nHistoryBytes += Impl::LineBytes(tLine);
+        if (m_pImpl->m_nHistoryRecords == 0 || !tLine.continuation)
+        {
+            ++m_pImpl->m_nHistoryRecords;
+        }
     }
-    impl_->TrimHistory();
+    m_pImpl->TrimHistory();
 }
-void TerminalBuffer::set_scrollback_byte_limit(const std::size_t bytes) {
-    impl_->history_byte_limit = std::min(bytes, kMaximumScrollbackBytes);
-    impl_->TrimHistory();
+void TerminalBuffer::set_scrollback_byte_limit(const std::size_t nBytes)
+{
+    m_pImpl->m_nHistoryByteLimit = std::min(nBytes, kMaximumScrollbackBytes);
+    m_pImpl->TrimHistory();
 }
-std::size_t TerminalBuffer::scrollback_byte_limit() const noexcept {
-    return impl_->history_byte_limit;
+std::size_t TerminalBuffer::scrollback_byte_limit() const noexcept
+{
+    return m_pImpl->m_nHistoryByteLimit;
 }
-std::uint64_t TerminalBuffer::scrollback_head_revision() const noexcept {
-    return impl_->history_head_revision;
+std::uint64_t TerminalBuffer::scrollback_head_revision() const noexcept
+{
+    return m_pImpl->m_nHistoryHeadRevision;
 }
-std::size_t TerminalBuffer::rows() const noexcept {
-    return impl_->row_count;
+std::size_t TerminalBuffer::rows() const noexcept
+{
+    return m_pImpl->m_nRowCount;
 }
-std::size_t TerminalBuffer::columns() const noexcept {
-    return impl_->column_count;
+std::size_t TerminalBuffer::columns() const noexcept
+{
+    return m_pImpl->m_nColumnCount;
 }
-CursorPosition TerminalBuffer::cursor() const noexcept {
-    return impl_->ActiveCursor();
+CursorPosition TerminalBuffer::cursor() const noexcept
+{
+    return m_pImpl->ActiveCursor();
 }
-const TerminalCell& TerminalBuffer::cell(std::size_t row, std::size_t column) const {
-    if (row >= rows() || column >= columns()) {
+const TerminalCell &TerminalBuffer::cell(std::size_t nRow, std::size_t nColumn) const
+{
+    if (nRow >= rows() || nColumn >= columns())
+    {
         throw std::out_of_range("terminal cell is outside the visible screen");
     }
     // 活动屏幕必须返回真实可写单元格的稳定引用，而不是const历史索引的按值解码结果。
-    TerminalCell& live_cell = impl_->ActiveScreen()[row].cells[column];
-    return live_cell;
+    TerminalCell &tLiveCell = m_pImpl->ActiveScreen()[nRow].cells[nColumn];
+    return tLiveCell;
 }
-const std::vector<TerminalLine>& TerminalBuffer::screen() const noexcept {
-    return impl_->ActiveScreen();
+const std::vector<TerminalLine> &TerminalBuffer::screen() const noexcept
+{
+    return m_pImpl->ActiveScreen();
 }
-const std::deque<TerminalLine>& TerminalBuffer::scrollback() const noexcept {
-    return impl_->history;
+const std::deque<TerminalLine> &TerminalBuffer::scrollback() const noexcept
+{
+    return m_pImpl->m_arHistory;
 }
-std::size_t TerminalBuffer::scrollback_line_count() const noexcept {
-    return impl_->history.size();
+std::size_t TerminalBuffer::scrollback_line_count() const noexcept
+{
+    return m_pImpl->m_arHistory.size();
 }
-std::size_t TerminalBuffer::scrollback_bytes() const noexcept {
-    return impl_->history_bytes;
+std::size_t TerminalBuffer::scrollback_bytes() const noexcept
+{
+    return m_pImpl->m_nHistoryBytes;
 }
-bool TerminalBuffer::alternate_screen_active() const noexcept {
-    return impl_->alternate;
+bool TerminalBuffer::alternate_screen_active() const noexcept
+{
+    return m_pImpl->m_bAlternate;
 }
-bool TerminalBuffer::bracketed_paste_enabled() const noexcept {
-    return impl_->bracketed_paste;
+bool TerminalBuffer::bracketed_paste_enabled() const noexcept
+{
+    return m_pImpl->m_bBracketedPaste;
 }
-bool TerminalBuffer::application_cursor_keys_enabled() const noexcept {
-    return impl_->application_cursor_keys;
+bool TerminalBuffer::application_cursor_keys_enabled() const noexcept
+{
+    return m_pImpl->m_bApplicationCursorKeys;
 }
-MouseMode TerminalBuffer::mouse_mode() const noexcept {
-    return impl_->mouse;
+MouseMode TerminalBuffer::mouse_mode() const noexcept
+{
+    return m_pImpl->m_tMouse;
 }
-bool TerminalBuffer::sgr_mouse_encoding_enabled() const noexcept {
-    return impl_->sgr_mouse;
+bool TerminalBuffer::sgr_mouse_encoding_enabled() const noexcept
+{
+    return m_pImpl->m_bSgrMouse;
 }
-bool TerminalBuffer::control_sequence_incomplete() const noexcept {
-    return impl_->parse_state != Impl::ParseState::Ground || impl_->utf8_remaining != 0;
+bool TerminalBuffer::control_sequence_incomplete() const noexcept
+{
+    return m_pImpl->m_tParseState != Impl::ParseState::Ground || m_pImpl->m_nUtf8Remaining != 0;
 }
 
 } // namespace SLink::terminal

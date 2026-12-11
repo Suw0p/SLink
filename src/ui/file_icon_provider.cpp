@@ -9,113 +9,137 @@
 #include <string>
 #include <unordered_map>
 
-namespace SLink::ui::file_icons {
-namespace {
+namespace SLink::ui::file_icons
+{
+namespace
+{
 
-constexpr std::size_t kMaximumCachedFileExtensions = 256;
-constexpr std::size_t kMaximumCachedPaths = 512;
+constexpr std::size_t nKMaximumCachedFileExtensions = 256;
+constexpr std::size_t nKMaximumCachedPaths = 512;
 
-std::unordered_map<std::wstring, int>& ExtensionCache() {
-    static std::unordered_map<std::wstring, int> cache;
-    return cache;
+std::unordered_map<std::wstring, int> &ExtensionCache()
+{
+    static std::unordered_map<std::wstring, int> arCache;
+    return arCache;
 }
 
-std::unordered_map<std::wstring, int>& PathCache() {
-    static std::unordered_map<std::wstring, int> cache;
-    return cache;
+std::unordered_map<std::wstring, int> &PathCache()
+{
+    static std::unordered_map<std::wstring, int> arCache;
+    return arCache;
 }
 
 } // namespace
 
-const SystemFileIcons& SharedSystemFileIcons() {
-    static const SystemFileIcons icons = [] {
-        SystemFileIcons result;
-        SHFILEINFOW shell_info{};
-        result.image_list = reinterpret_cast<HIMAGELIST>(
+const SystemFileIcons &SharedSystemFileIcons()
+{
+    static const SystemFileIcons tIcons = []
+    {
+        SystemFileIcons tResult;
+        SHFILEINFOW tShellInfo{};
+        tResult.image_list = reinterpret_cast<HIMAGELIST>(
             SHGetFileInfoW(L"folder",
                            FILE_ATTRIBUTE_DIRECTORY,
-                           &shell_info,
-                           sizeof(shell_info),
+                           &tShellInfo,
+                           sizeof(tShellInfo),
                            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES));
-        result.folder = shell_info.iIcon;
+        tResult.folder = tShellInfo.iIcon;
 
-        SHSTOCKICONINFO stock_file{sizeof(stock_file)};
-        if (SUCCEEDED(SHGetStockIconInfo(
-                SIID_DOCNOASSOC, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &stock_file))) {
-            result.file = stock_file.iSysImageIndex;
-        } else {
-            shell_info = {};
+        SHSTOCKICONINFO tStockFile{sizeof(tStockFile)};
+        if (SUCCEEDED(SHGetStockIconInfo(SIID_DOCNOASSOC, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &tStockFile)))
+        {
+            tResult.file = tStockFile.iSysImageIndex;
+        }
+        else
+        {
+            tShellInfo = {};
             SHGetFileInfoW(L".file",
                            FILE_ATTRIBUTE_NORMAL,
-                           &shell_info,
-                           sizeof(shell_info),
+                           &tShellInfo,
+                           sizeof(tShellInfo),
                            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
-            result.file = shell_info.iIcon;
+            tResult.file = tShellInfo.iIcon;
         }
-        return result;
+        return tResult;
     }();
-    return icons;
+    return tIcons;
 }
 
-int IconForFileName(const std::wstring_view name) {
-    const SystemFileIcons& icons = SharedSystemFileIcons();
-    std::wstring extension = std::filesystem::path(name).extension().wstring();
-    std::transform(extension.begin(), extension.end(), extension.begin(), [](const wchar_t value) {
-        return static_cast<wchar_t>(std::towlower(value));
-    });
-    if (extension.empty())
-        return icons.file;
-
-    auto& cache = ExtensionCache();
-    if (const auto found = cache.find(extension); found != cache.end()) {
-        return found->second;
+int IconForFileName(const std::wstring_view sName)
+{
+    const SystemFileIcons &tIcons = SharedSystemFileIcons();
+    std::wstring sExtension = std::filesystem::path(sName).extension().wstring();
+    std::transform(sExtension.begin(),
+                   sExtension.end(),
+                   sExtension.begin(),
+                   [](const wchar_t chValue)
+                   {
+                       return static_cast<wchar_t>(std::towlower(chValue));
+                   });
+    if (sExtension.empty())
+    {
+        return tIcons.file;
     }
-    if (cache.size() >= kMaximumCachedFileExtensions)
-        return icons.file;
 
-    SHFILEINFOW shell_info{};
-    const DWORD_PTR result =
-        SHGetFileInfoW(extension.c_str(),
-                       FILE_ATTRIBUTE_NORMAL,
-                       &shell_info,
-                       sizeof(shell_info),
-                       SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
-    const int icon = result != 0 ? shell_info.iIcon : icons.file;
-    cache.emplace(std::move(extension), icon);
-    return icon;
+    auto &tCache = ExtensionCache();
+    if (const auto tFound = tCache.find(sExtension); tFound != tCache.end())
+    {
+        return tFound->second;
+    }
+    if (tCache.size() >= nKMaximumCachedFileExtensions)
+    {
+        return tIcons.file;
+    }
+
+    SHFILEINFOW tShellInfo{};
+    const DWORD_PTR tResult = SHGetFileInfoW(sExtension.c_str(),
+                                             FILE_ATTRIBUTE_NORMAL,
+                                             &tShellInfo,
+                                             sizeof(tShellInfo),
+                                             SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+    const int nIcon = tResult != 0 ? tShellInfo.iIcon : tIcons.file;
+    tCache.emplace(std::move(sExtension), nIcon);
+    return nIcon;
 }
 
-int IconForPath(const std::wstring_view path) {
-    const SystemFileIcons& icons = SharedSystemFileIcons();
-    if (path.empty())
-        return icons.file;
+int IconForPath(const std::wstring_view sPath)
+{
+    const SystemFileIcons &tIcons = SharedSystemFileIcons();
+    if (sPath.empty())
+    {
+        return tIcons.file;
+    }
 
     // FileUri deliberately stores local paths with generic '/' separators.
     // The Windows shell icon resolver does not resolve real .lnk files when
     // given that form (it returns no system-image-list index), so convert at
     // the Shell API boundary while keeping the application URI unchanged.
-    auto native_path = std::filesystem::path(path).make_preferred().wstring();
-    std::wstring key(native_path);
-    std::ranges::transform(key, key.begin(), [](const wchar_t value) {
-        return static_cast<wchar_t>(std::towlower(value));
-    });
-    auto& cache = PathCache();
-    if (const auto found = cache.find(key); found != cache.end()) {
-        return found->second;
+    auto tNativePath = std::filesystem::path(sPath).make_preferred().wstring();
+    std::wstring sKey(tNativePath);
+    std::ranges::transform(sKey,
+                           sKey.begin(),
+                           [](const wchar_t chValue)
+                           {
+                               return static_cast<wchar_t>(std::towlower(chValue));
+                           });
+    auto &tCache = PathCache();
+    if (const auto tFound = tCache.find(sKey); tFound != tCache.end())
+    {
+        return tFound->second;
     }
 
-    SHFILEINFOW shell_info{};
-    const DWORD_PTR result =
-        SHGetFileInfoW(native_path.c_str(),
-                       0,
-                       &shell_info,
-                       sizeof(shell_info),
-                       SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_ADDOVERLAYS);
-    const int icon = result != 0 ? shell_info.iIcon : icons.file;
-    if (cache.size() < kMaximumCachedPaths) {
-        cache.emplace(std::move(key), icon);
+    SHFILEINFOW tShellInfo{};
+    const DWORD_PTR tResult = SHGetFileInfoW(tNativePath.c_str(),
+                                             0,
+                                             &tShellInfo,
+                                             sizeof(tShellInfo),
+                                             SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_ADDOVERLAYS);
+    const int nIcon = tResult != 0 ? tShellInfo.iIcon : tIcons.file;
+    if (tCache.size() < nKMaximumCachedPaths)
+    {
+        tCache.emplace(std::move(sKey), nIcon);
     }
-    return icon;
+    return nIcon;
 }
 
 } // namespace SLink::ui::file_icons

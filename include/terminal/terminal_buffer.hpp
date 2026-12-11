@@ -10,10 +10,13 @@
 #include <string_view>
 #include <vector>
 
-namespace SLink::terminal {
+namespace SLink::terminal
+{
 
-struct TerminalColor {
-    enum class Kind : std::uint8_t {
+struct TerminalColor
+{
+    enum class Kind : std::uint8_t
+    {
         Default,
         Indexed,
         Rgb,
@@ -27,10 +30,11 @@ struct TerminalColor {
 
     static TerminalColor Indexed(std::uint8_t value) noexcept;
     static TerminalColor Rgb(std::uint8_t red, std::uint8_t green, std::uint8_t blue) noexcept;
-    friend bool operator==(const TerminalColor&, const TerminalColor&) = default;
+    friend bool operator==(const TerminalColor &, const TerminalColor &) = default;
 };
 
-struct CellAttributes {
+struct CellAttributes
+{
     TerminalColor foreground;
     TerminalColor background;
     std::uint8_t bold : 1 {};
@@ -39,15 +43,16 @@ struct CellAttributes {
     std::uint8_t inverse : 1 {};
     std::uint8_t strike : 1 {};
 
-    friend bool operator==(const CellAttributes&, const CellAttributes&) = default;
+    friend bool operator==(const CellAttributes &, const CellAttributes &) = default;
 };
 
-struct TerminalCell {
+struct TerminalCell
+{
     char32_t codepoint{U' '};
     CellAttributes attributes;
     std::uint8_t width{1};
 
-    friend bool operator==(const TerminalCell&, const TerminalCell&) = default;
+    friend bool operator==(const TerminalCell &, const TerminalCell &) = default;
 };
 
 // 回滚区可能保存数百万个单元格，修改字段时必须关注结构体大小，避免每个终端额外
@@ -58,9 +63,11 @@ static_assert(sizeof(TerminalCell) <= 16,
 
 // 活动屏幕使用可写单元格；进入历史后可切成Unicode标量、宽度位图和样式段。
 // const读取按值解码单个单元格，不创建整行/整段历史的隐藏展开缓存。
-class TerminalCells final {
+class TerminalCells final
+{
 public:
-    class const_iterator {
+    class const_iterator
+    {
     public:
         using value_type = TerminalCell;
         using difference_type = std::ptrdiff_t;
@@ -69,89 +76,108 @@ public:
         using iterator_category = std::random_access_iterator_tag;
 
         const_iterator() = default;
-        reference operator*() const noexcept {
-            return (*owner_)[index_];
+        reference operator*() const noexcept
+        {
+            return (*m_pOwner)[m_nIndex];
         }
-        reference operator[](difference_type offset) const noexcept {
+        reference operator[](difference_type offset) const noexcept
+        {
             return *(*this + offset);
         }
-        const_iterator& operator++() noexcept {
-            ++index_;
+        const_iterator &operator++() noexcept
+        {
+            ++m_nIndex;
             return *this;
         }
-        const_iterator operator++(int) noexcept {
+        const_iterator operator++(int) noexcept
+        {
             auto old = *this;
             ++*this;
             return old;
         }
-        const_iterator& operator--() noexcept {
-            --index_;
+        const_iterator &operator--() noexcept
+        {
+            --m_nIndex;
             return *this;
         }
-        const_iterator operator--(int) noexcept {
+        const_iterator operator--(int) noexcept
+        {
             auto old = *this;
             --*this;
             return old;
         }
-        const_iterator& operator+=(difference_type offset) noexcept {
-            index_ = static_cast<std::size_t>(static_cast<difference_type>(index_) + offset);
+        const_iterator &operator+=(difference_type offset) noexcept
+        {
+            m_nIndex = static_cast<std::size_t>(static_cast<difference_type>(m_nIndex) + offset);
             return *this;
         }
-        const_iterator& operator-=(difference_type offset) noexcept {
+        const_iterator &operator-=(difference_type offset) noexcept
+        {
             return *this += -offset;
         }
-        friend const_iterator operator+(const_iterator value, difference_type offset) noexcept {
+        friend const_iterator operator+(const_iterator value, difference_type offset) noexcept
+        {
             return value += offset;
         }
-        friend const_iterator operator+(difference_type offset, const_iterator value) noexcept {
+        friend const_iterator operator+(difference_type offset, const_iterator value) noexcept
+        {
             return value += offset;
         }
-        friend const_iterator operator-(const_iterator value, difference_type offset) noexcept {
+        friend const_iterator operator-(const_iterator value, difference_type offset) noexcept
+        {
             return value -= offset;
         }
-        friend difference_type operator-(const_iterator left, const_iterator right) noexcept {
-            return static_cast<difference_type>(left.index_) -
-                   static_cast<difference_type>(right.index_);
+        friend difference_type operator-(const_iterator left, const_iterator right) noexcept
+        {
+            return static_cast<difference_type>(left.m_nIndex) - static_cast<difference_type>(right.m_nIndex);
         }
-        friend bool operator==(const const_iterator&, const const_iterator&) = default;
-        friend bool operator<(const_iterator left, const_iterator right) noexcept {
-            return left.index_ < right.index_;
+        friend bool operator==(const const_iterator &, const const_iterator &) = default;
+        friend bool operator<(const_iterator left, const_iterator right) noexcept
+        {
+            return left.m_nIndex < right.m_nIndex;
         }
-        friend bool operator>(const_iterator left, const_iterator right) noexcept {
+        friend bool operator>(const_iterator left, const_iterator right) noexcept
+        {
             return right < left;
         }
-        friend bool operator<=(const_iterator left, const_iterator right) noexcept {
+        friend bool operator<=(const_iterator left, const_iterator right) noexcept
+        {
             return !(right < left);
         }
-        friend bool operator>=(const_iterator left, const_iterator right) noexcept {
+        friend bool operator>=(const_iterator left, const_iterator right) noexcept
+        {
             return !(left < right);
         }
 
     private:
         friend class TerminalCells;
-        const_iterator(const TerminalCells* owner, std::size_t index) noexcept
-            : owner_(owner), index_(index) {}
-        const TerminalCells* owner_{};
-        std::size_t index_{};
+        const_iterator(const TerminalCells *owner, std::size_t index) noexcept : m_pOwner(owner), m_nIndex(index)
+        {
+        }
+        const TerminalCells *m_pOwner{};
+        std::size_t m_nIndex{};
     };
 
     TerminalCells();
     ~TerminalCells();
-    TerminalCells(const TerminalCells&);
-    TerminalCells& operator=(const TerminalCells&);
-    TerminalCells(TerminalCells&&) noexcept;
-    TerminalCells& operator=(TerminalCells&&) noexcept;
+    TerminalCells(const TerminalCells &);
+    TerminalCells &operator=(const TerminalCells &);
+    TerminalCells(TerminalCells &&) noexcept;
+    TerminalCells &operator=(TerminalCells &&) noexcept;
     std::size_t size() const noexcept;
     std::size_t capacity() const noexcept;
-    bool empty() const noexcept {
+    bool empty() const noexcept
+    {
         return size() == 0;
     }
     TerminalCell operator[](std::size_t index) const noexcept;
-    TerminalCell& operator[](std::size_t index);
-    TerminalCell back() const noexcept {
+    TerminalCell &operator[](std::size_t index);
+    TerminalCell back() const noexcept
+    {
         return (*this)[size() - 1];
     }
-    TerminalCell& back() {
+    TerminalCell &back()
+    {
         return (*this)[size() - 1];
     }
     void reserve(std::size_t size);
@@ -159,11 +185,13 @@ public:
     void push_back(TerminalCell value);
     void pop_back();
     void clear() noexcept;
-    void swap(std::vector<TerminalCell>& other);
-    const_iterator begin() const noexcept {
+    void swap(std::vector<TerminalCell> &other);
+    const_iterator begin() const noexcept
+    {
         return {this, 0};
     }
-    const_iterator end() const noexcept {
+    const_iterator end() const noexcept
+    {
         return {this, size()};
     }
     std::vector<TerminalCell>::iterator begin();
@@ -171,44 +199,50 @@ public:
     // 压缩是优化而非功能前提，内存不足/高熵样式不节省时保留原始表示。
     void CompactForHistory() noexcept;
     std::size_t storage_bytes() const noexcept;
-    bool compact() const noexcept {
-        return packed_ != nullptr;
+    bool compact() const noexcept
+    {
+        return m_pPacked != nullptr;
     }
-    friend bool operator==(const TerminalCells& left, const TerminalCells& right) noexcept;
+    friend bool operator==(const TerminalCells &left, const TerminalCells &right) noexcept;
 
 private:
     struct Packed;
     void EnsureDense();
-    std::vector<TerminalCell> dense_;
-    std::unique_ptr<Packed> packed_;
+    std::vector<TerminalCell> m_arDense;
+    std::unique_ptr<Packed> m_pPacked;
 };
 
-struct TerminalLine {
+struct TerminalLine
+{
     TerminalCells cells;
     bool wrapped{};
     // 当前行是上一行自动折行的延续；不包括用户输出的 CR/LF。
     bool continuation{};
 };
 
-struct CursorPosition {
+struct CursorPosition
+{
     std::size_t row{};
     std::size_t column{};
     bool visible{true};
 };
 
-enum class MouseMode {
+enum class MouseMode
+{
     None,
     Normal,
     ButtonEvent,
     AnyEvent,
 };
 
-enum class TerminalEventType {
+enum class TerminalEventType
+{
     Osc52ClipboardRequest,
     WorkingDirectoryReport,
 };
 
-struct TerminalEvent {
+struct TerminalEvent
+{
     TerminalEventType type{TerminalEventType::Osc52ClipboardRequest};
     std::string selection;
     std::string encoded_data;
@@ -218,13 +252,14 @@ struct TerminalEvent {
     std::string reported_directory;
 };
 
-using TerminalEventCallback = std::function<void(const TerminalEvent&)>;
+using TerminalEventCallback = std::function<void(const TerminalEvent &)>;
 
 // 有界终端模型。备用解析器只实现安全且常用的 ANSI/CSI 序列，未知或畸形控制序列
 // 直接忽略。OSC 52 仅转为安全事件，OSC 7 仅转为只读目录声明；本层不读写剪贴板、
 // 不访问 file URL 指向的本地或远端文件系统。
 // 行数和字节数同时设限，防止超长宽字符行绕过单纯的行数限制。
-class TerminalBuffer final {
+class TerminalBuffer final
+{
 public:
     // 按原始逻辑行计数；显示折行不额外消耗记录额度，实际内存仍受字节上限限制。
     static constexpr std::size_t kMaximumScrollbackLines = 10'000;
@@ -233,10 +268,10 @@ public:
     explicit TerminalBuffer(std::size_t rows = 24, std::size_t columns = 80);
     ~TerminalBuffer();
 
-    TerminalBuffer(const TerminalBuffer&) = delete;
-    TerminalBuffer& operator=(const TerminalBuffer&) = delete;
-    TerminalBuffer(TerminalBuffer&&) noexcept;
-    TerminalBuffer& operator=(TerminalBuffer&&) noexcept;
+    TerminalBuffer(const TerminalBuffer &) = delete;
+    TerminalBuffer &operator=(const TerminalBuffer &) = delete;
+    TerminalBuffer(TerminalBuffer &&) noexcept;
+    TerminalBuffer &operator=(TerminalBuffer &&) noexcept;
 
     void feed(std::string_view bytes);
     // 字符集切换只丢弃尚未完成的UTF-8文本尾部，不输出替换符、不取消ANSI控制串，
@@ -252,7 +287,7 @@ public:
     void enable_state_tracking_only();
     void push_scrollback_line(TerminalLine line);
     // 扩大屏幕时取回最近的完整历史行；放不下时不弹出，避免截断旧行。
-    bool pop_scrollback_line(std::size_t maximum_columns, TerminalLine& line);
+    bool pop_scrollback_line(std::size_t maximum_columns, TerminalLine &line);
     // 一次提交已按原预算整理的历史；不改变会话模式和事件解析状态。
     void replace_scrollback(std::deque<TerminalLine> lines);
     void set_scrollback_byte_limit(std::size_t bytes);
@@ -261,9 +296,9 @@ public:
     [[nodiscard]] std::size_t rows() const noexcept;
     [[nodiscard]] std::size_t columns() const noexcept;
     [[nodiscard]] CursorPosition cursor() const noexcept;
-    [[nodiscard]] const TerminalCell& cell(std::size_t row, std::size_t column) const;
-    [[nodiscard]] const std::vector<TerminalLine>& screen() const noexcept;
-    [[nodiscard]] const std::deque<TerminalLine>& scrollback() const noexcept;
+    [[nodiscard]] const TerminalCell &cell(std::size_t row, std::size_t column) const;
+    [[nodiscard]] const std::vector<TerminalLine> &screen() const noexcept;
+    [[nodiscard]] const std::deque<TerminalLine> &scrollback() const noexcept;
     [[nodiscard]] std::size_t scrollback_line_count() const noexcept;
     [[nodiscard]] std::size_t scrollback_bytes() const noexcept;
     // 队首淘汰、清空或替换历史会改变绝对行下标；UI不能继续使用旧选区坐标。
@@ -280,7 +315,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_;
+    Impl *m_pImpl;
 };
 
 } // namespace SLink::terminal

@@ -4,11 +4,13 @@
 #include <string>
 #include <utility>
 
-namespace SLink {
+namespace SLink
+{
 
 // 核心层统一错误分类。消息用于面向用户或日志的补充说明，业务判断必须依赖 ErrorCode，
 // 不应解析消息文本。
-enum class ErrorCode {
+enum class ErrorCode
+{
     none,
     invalid_argument,
     not_found,
@@ -23,60 +25,79 @@ enum class ErrorCode {
     protocol_error,
 };
 
-class Status {
+class Status
+{
 public:
     Status() = default;
-    Status(ErrorCode code, std::wstring message) : code_(code), message_(std::move(message)) {}
+    Status(ErrorCode code, std::wstring message) : m_tCode(code), m_sMessage(std::move(message))
+    {
+    }
 
-    [[nodiscard]] static Status ok() {
+    [[nodiscard]] static Status ok()
+    {
         return {};
     }
-    [[nodiscard]] bool is_ok() const noexcept {
-        return code_ == ErrorCode::none;
+    [[nodiscard]] bool is_ok() const noexcept
+    {
+        return m_tCode == ErrorCode::none;
     }
-    [[nodiscard]] explicit operator bool() const noexcept {
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
         return is_ok();
     }
-    [[nodiscard]] ErrorCode code() const noexcept {
-        return code_;
+    [[nodiscard]] ErrorCode code() const noexcept
+    {
+        return m_tCode;
     }
-    [[nodiscard]] const std::wstring& message() const noexcept {
-        return message_;
+    [[nodiscard]] const std::wstring &message() const noexcept
+    {
+        return m_sMessage;
     }
 
 private:
-    ErrorCode code_{ErrorCode::none};
-    std::wstring message_;
+    ErrorCode m_tCode{ErrorCode::none};
+    std::wstring m_sMessage;
 };
 
-template <typename T> class Result {
+template <typename T> class Result
+{
 public:
     // Result 要么持有 T，要么持有失败 Status；调用 value() 前必须检查 bool/has_value。
-    Result(T value) : value_(std::move(value)) {}
-    Result(Status status) : status_(std::move(status)) {}
-
-    [[nodiscard]] bool has_value() const noexcept {
-        return value_.has_value();
+    Result(T value) : m_tValue(std::move(value))
+    {
     }
-    [[nodiscard]] explicit operator bool() const noexcept {
+    Result(Status status) : m_tStatus(std::move(status))
+    {
+    }
+
+    [[nodiscard]] bool has_value() const noexcept
+    {
+        return m_tValue.has_value();
+    }
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
         return has_value();
     }
-    [[nodiscard]] T& value() & {
-        return *value_;
+    [[nodiscard]] T &value() &
+    {
+        return *m_tValue;
     }
-    [[nodiscard]] const T& value() const& {
-        return *value_;
+    [[nodiscard]] const T &value() const &
+    {
+        return *m_tValue;
     }
-    [[nodiscard]] T&& value() && {
-        return std::move(*value_);
+    [[nodiscard]] T &&value() &&
+    {
+        return std::move(*m_tValue);
     }
-    [[nodiscard]] const Status& status() const noexcept {
-        return status_;
+    [[nodiscard]] const Status &status() const noexcept
+    {
+        return m_tStatus;
     }
 
 private:
-    std::optional<T> value_;
-    Status status_;
+    std::optional<T> m_tValue;
+    Status m_tStatus;
 };
 
 } // namespace SLink

@@ -12,351 +12,477 @@
 #include <utility>
 #include <vector>
 
-namespace SLink::terminal {
-namespace {
+namespace SLink::terminal
+{
+namespace
+{
 
 using TimePoint = std::chrono::steady_clock::time_point;
 using Digest = CompletionRankingFeedback::Digest;
 
-struct DigestHash {
-    std::size_t operator()(const Digest& digest) const noexcept {
-        std::size_t result = 1469598103934665603ULL;
-        for (const auto byte : digest)
-            result = (result ^ byte) * 1099511628211ULL;
-        return result;
+struct TDigestHash
+{
+    std::size_t operator()(const Digest &tDigest) const noexcept
+    {
+        std::size_t nResult = 1469598103934665603ULL;
+        for (const auto tByte : tDigest)
+        {
+            nResult = (nResult ^ tByte) * 1099511628211ULL;
+        }
+        return nResult;
     }
 };
 
-bool ValidInputs(const HistoryContext& context,
-                 std::string_view cwd,
-                 std::string_view command) noexcept {
-    return !context.server_id.empty() && context.server_id.size() <= 256 &&
-           !context.username.empty() && context.username.size() <= 256 &&
-           !context.target_identity.empty() && context.target_identity.size() <= 4096 &&
-           !cwd.empty() && cwd.front() == '/' && cwd.size() <= 32768 && !command.empty() &&
-           command.size() <= CommandHistoryService::kMaximumCommandBytes;
+bool ValidInputs(const HistoryContext &tContext, std::string_view sCwd, std::string_view sCommand) noexcept
+{
+    return !tContext.server_id.empty() && tContext.server_id.size() <= 256 && !tContext.username.empty() &&
+           tContext.username.size() <= 256 && !tContext.target_identity.empty() &&
+           tContext.target_identity.size() <= 4096 && !sCwd.empty() && sCwd.front() == '/' && sCwd.size() <= 32768 &&
+           !sCommand.empty() && sCommand.size() <= CommandHistoryService::kMaximumCommandBytes;
 }
 
 } // namespace
 
-std::uint8_t CompletionFrequencyWeight(std::uint64_t use_count) noexcept {
-    std::uint8_t weight{};
-    while (use_count > 1 && weight < 5) {
-        use_count >>= 1;
-        ++weight;
+std::uint8_t CompletionFrequencyWeight(std::uint64_t nUseCount) noexcept
+{
+    std::uint8_t nWeight{};
+    while (nUseCount > 1 && nWeight < 5)
+    {
+        nUseCount >>= 1;
+        ++nWeight;
     }
-    return weight;
+    return nWeight;
 }
 
-struct CompletionRankingFeedback::Impl {
-    struct PenaltyEntry {
-        Digest server{}, scope{};
-        std::uint8_t level{};
-        TimePoint expires{}, updated{};
+struct CompletionRankingFeedback::Impl
+{
+    struct PenaltyEntry
+    {
+        Digest m_tServer{}, m_tScope{};
+        std::uint8_t m_nLevel{};
+        TimePoint m_tExpires{}, m_tUpdated{};
     };
-    struct ScopeEntry {
-        Digest server{}, last_candidate{};
-        std::uint8_t streak{};
-        TimePoint expires{}, updated{};
+    struct ScopeEntry
+    {
+        Digest m_tServer{}, m_tLastCandidate{};
+        std::uint8_t m_nStreak{};
+        TimePoint m_tExpires{}, m_tUpdated{};
     };
 
     mutable std::mutex mutex;
-    mutable std::unordered_map<Digest, PenaltyEntry, DigestHash> entries;
-    mutable std::unordered_map<Digest, ScopeEntry, DigestHash> scopes;
-    Clock clock;
-    BCRYPT_ALG_HANDLE algorithm{};
-    DWORD object_length{};
-    std::array<unsigned char, 32> salt{};
+    mutable std::unordered_map<Digest, PenaltyEntry, TDigestHash> m_arEntries;
+    mutable std::unordered_map<Digest, ScopeEntry, TDigestHash> m_arScopes;
+    Clock m_tClock;
+    BCRYPT_ALG_HANDLE m_tAlgorithm{};
+    DWORD m_nObjectLength{};
+    std::array<unsigned char, 32> m_arSalt{};
 
-    explicit Impl(Clock now) : clock(std::move(now)) {
-        if (!clock)
-            clock = [] {
+    explicit Impl(Clock tNow) : m_tClock(std::move(tNow))
+    {
+        if (!m_tClock)
+        {
+            m_tClock = []
+            {
                 return std::chrono::steady_clock::now();
             };
-        if (BCryptOpenAlgorithmProvider(
-                &algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) < 0)
+        }
+        if (BCryptOpenAlgorithmProvider(&m_tAlgorithm, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) <
+            0)
+        {
             return;
-        DWORD received{};
-        if (BCryptGetProperty(algorithm,
+        }
+        DWORD nReceived{};
+        if (BCryptGetProperty(m_tAlgorithm,
                               BCRYPT_OBJECT_LENGTH,
-                              reinterpret_cast<PUCHAR>(&object_length),
-                              sizeof(object_length),
-                              &received,
+                              reinterpret_cast<PUCHAR>(&m_nObjectLength),
+                              sizeof(m_nObjectLength),
+                              &nReceived,
                               0) < 0 ||
-            received != sizeof(object_length) || object_length == 0 || object_length > 64 * 1024 ||
-            BCryptGenRandom(nullptr,
-                            salt.data(),
-                            static_cast<ULONG>(salt.size()),
-                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
-            BCryptCloseAlgorithmProvider(algorithm, 0);
-            algorithm = nullptr;
+            nReceived != sizeof(m_nObjectLength) || m_nObjectLength == 0 || m_nObjectLength > 64 * 1024 ||
+            BCryptGenRandom(
+                nullptr, m_arSalt.data(), static_cast<ULONG>(m_arSalt.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        {
+            BCryptCloseAlgorithmProvider(m_tAlgorithm, 0);
+            m_tAlgorithm = nullptr;
         }
     }
-    ~Impl() {
-        if (algorithm)
-            BCryptCloseAlgorithmProvider(algorithm, 0);
-        SecureZeroMemory(salt.data(), salt.size());
+    ~Impl()
+    {
+        if (m_tAlgorithm)
+        {
+            BCryptCloseAlgorithmProvider(m_tAlgorithm, 0);
+        }
+        SecureZeroMemory(m_arSalt.data(), m_arSalt.size());
     }
 
-    std::optional<Digest> Hash(std::string_view domain,
-                               std::initializer_list<std::string_view> parts) const {
-        if (!algorithm)
+    std::optional<Digest> Hash(std::string_view sDomain, std::initializer_list<std::string_view> sParts) const
+    {
+        if (!m_tAlgorithm)
+        {
             return {};
-        std::vector<unsigned char> object(object_length);
-        struct ObjectWiper {
-            std::vector<unsigned char>& bytes;
-            ~ObjectWiper() {
+        }
+        std::vector<unsigned char> arObject(m_nObjectLength);
+        struct TObjectWiper
+        {
+            std::vector<unsigned char> &bytes;
+            ~TObjectWiper()
+            {
                 SecureZeroMemory(bytes.data(), bytes.size());
             }
-        } wipe{object};
-        struct HashOwner {
-            BCRYPT_HASH_HANDLE value{};
-            ~HashOwner() {
-                if (value)
-                    BCryptDestroyHash(value);
+        } tWipe{arObject};
+        struct THashOwner
+        {
+            BCRYPT_HASH_HANDLE m_tValue{};
+            ~THashOwner()
+            {
+                if (m_tValue)
+                {
+                    BCryptDestroyHash(m_tValue);
+                }
             }
-        } hash;
-        if (BCryptCreateHash(algorithm,
-                             &hash.value,
-                             object.data(),
-                             object_length,
-                             const_cast<PUCHAR>(salt.data()),
-                             static_cast<ULONG>(salt.size()),
+        } tHash;
+        if (BCryptCreateHash(m_tAlgorithm,
+                             &tHash.m_tValue,
+                             arObject.data(),
+                             m_nObjectLength,
+                             const_cast<PUCHAR>(m_arSalt.data()),
+                             static_cast<ULONG>(m_arSalt.size()),
                              0) < 0)
+        {
             return {};
-        const auto append = [&](std::string_view text) {
-            std::array<unsigned char, 8> length{};
-            for (std::size_t index = 0; index < length.size(); ++index)
-                length[index] = static_cast<unsigned char>(
-                    static_cast<std::uint64_t>(text.size()) >> (index * 8));
-            return BCryptHashData(
-                       hash.value, length.data(), static_cast<ULONG>(length.size()), 0) >= 0 &&
-                   (text.empty() ||
-                    BCryptHashData(hash.value,
-                                   reinterpret_cast<PUCHAR>(const_cast<char*>(text.data())),
-                                   static_cast<ULONG>(text.size()),
-                                   0) >= 0);
+        }
+        const auto tAppend = [&](std::string_view sText)
+        {
+            std::array<unsigned char, 8> arLength{};
+            for (std::size_t nIndex = 0; nIndex < arLength.size(); ++nIndex)
+            {
+                arLength[nIndex] = static_cast<unsigned char>(static_cast<std::uint64_t>(sText.size()) >> (nIndex * 8));
+            }
+            return BCryptHashData(tHash.m_tValue, arLength.data(), static_cast<ULONG>(arLength.size()), 0) >= 0 &&
+                   (sText.empty() || BCryptHashData(tHash.m_tValue,
+                                                    reinterpret_cast<PUCHAR>(const_cast<char *>(sText.data())),
+                                                    static_cast<ULONG>(sText.size()),
+                                                    0) >= 0);
         };
-        if (!append(domain))
+        if (!tAppend(sDomain))
+        {
             return {};
-        for (const auto part : parts)
-            if (part.size() > (std::numeric_limits<ULONG>::max)() || !append(part))
+        }
+        for (const auto tPart : sParts)
+        {
+            if (tPart.size() > (std::numeric_limits<ULONG>::max)() || !tAppend(tPart))
+            {
                 return {};
-        Digest digest{};
-        if (BCryptFinishHash(hash.value, digest.data(), static_cast<ULONG>(digest.size()), 0) < 0)
+            }
+        }
+        Digest tDigest{};
+        if (BCryptFinishHash(tHash.m_tValue, tDigest.data(), static_cast<ULONG>(tDigest.size()), 0) < 0)
+        {
             return {};
-        return digest;
+        }
+        return tDigest;
     }
 
-    void Prune(TimePoint now) const {
-        std::erase_if(entries, [now](const auto& item) {
-            return now >= item.second.expires;
-        });
-        std::erase_if(scopes, [now](const auto& item) {
-            return now >= item.second.expires;
-        });
+    void Prune(TimePoint tNow) const
+    {
+        std::erase_if(m_arEntries,
+                      [tNow](const auto &tItem)
+                      {
+                          return tNow >= tItem.second.m_tExpires;
+                      });
+        std::erase_if(m_arScopes,
+                      [tNow](const auto &tItem)
+                      {
+                          return tNow >= tItem.second.m_tExpires;
+                      });
     }
 
-    void EvictScope() {
-        if (scopes.empty())
+    void EvictScope()
+    {
+        if (m_arScopes.empty())
+        {
             return;
-        const auto oldest =
-            std::min_element(scopes.begin(), scopes.end(), [](const auto& a, const auto& b) {
-                return a.second.updated < b.second.updated;
-            });
-        const auto scope = oldest->first;
-        scopes.erase(oldest);
-        std::erase_if(entries, [&](const auto& item) {
-            return item.second.scope == scope;
-        });
+        }
+        const auto tOldest = std::min_element(m_arScopes.begin(),
+                                              m_arScopes.end(),
+                                              [](const auto &tA, const auto &tB)
+                                              {
+                                                  return tA.second.m_tUpdated < tB.second.m_tUpdated;
+                                              });
+        const auto tScope = tOldest->first;
+        m_arScopes.erase(tOldest);
+        std::erase_if(m_arEntries,
+                      [&](const auto &tItem)
+                      {
+                          return tItem.second.m_tScope == tScope;
+                      });
     }
 };
 
-CompletionRankingFeedback::CompletionRankingFeedback(Clock clock) noexcept {
-    try {
-        impl_ = std::make_unique<Impl>(std::move(clock));
-    } catch (...) {
+CompletionRankingFeedback::CompletionRankingFeedback(Clock tClock) noexcept
+{
+    try
+    {
+        m_pImpl = std::make_unique<Impl>(std::move(tClock));
+    }
+    catch (...)
+    {
         // 临时反馈不可用只降级为普通排序，不能影响终端创建或输入。
     }
 }
 CompletionRankingFeedback::~CompletionRankingFeedback() = default;
 
-CompletionRankingFeedback::Token CompletionRankingFeedback::MakeToken(
-    const HistoryContext& context, std::string_view cwd, std::string_view command) const noexcept {
-    try {
-        if (!impl_ || !ValidInputs(context, cwd, command))
+CompletionRankingFeedback::Token CompletionRankingFeedback::MakeToken(const HistoryContext &tContext,
+                                                                      std::string_view sCwd,
+                                                                      std::string_view sCommand) const noexcept
+{
+    try
+    {
+        if (!m_pImpl || !ValidInputs(tContext, sCwd, sCommand))
+        {
             return {};
-        std::scoped_lock lock(impl_->mutex);
-        auto server = impl_->Hash("completion-server-v1", {context.server_id});
-        auto scope =
-            impl_->Hash("completion-scope-v1",
-                        {context.server_id, context.username, context.target_identity, cwd});
-        if (!server || !scope)
+        }
+        std::scoped_lock tLock(m_pImpl->mutex);
+        auto tServer = m_pImpl->Hash("completion-server-v1", {tContext.server_id});
+        auto tScope = m_pImpl->Hash("completion-scope-v1",
+                                    {tContext.server_id, tContext.username, tContext.target_identity, sCwd});
+        if (!tServer || !tScope)
+        {
             return {};
-        const auto scope_bytes =
-            std::string_view(reinterpret_cast<const char*>(scope->data()), scope->size());
-        auto candidate = impl_->Hash("completion-candidate-v1", {scope_bytes, command});
-        if (!candidate)
+        }
+        const auto tScopeBytes = std::string_view(reinterpret_cast<const char *>(tScope->data()), tScope->size());
+        auto tCandidate = m_pImpl->Hash("completion-candidate-v1", {tScopeBytes, sCommand});
+        if (!tCandidate)
+        {
             return {};
-        return {*server, *scope, *candidate, true};
-    } catch (...) {
+        }
+        return {*tServer, *tScope, *tCandidate, true};
+    }
+    catch (...)
+    {
         return {};
     }
 }
 
-std::uint8_t CompletionRankingFeedback::Penalty(const Token& token) const noexcept {
-    try {
-        if (!impl_ || !token.valid)
+std::uint8_t CompletionRankingFeedback::Penalty(const Token &tToken) const noexcept
+{
+    try
+    {
+        if (!m_pImpl || !tToken.valid)
+        {
             return 0;
-        std::scoped_lock lock(impl_->mutex);
-        impl_->Prune(impl_->clock());
-        const auto found = impl_->entries.find(token.candidate);
-        if (found == impl_->entries.end() || found->second.scope != token.scope ||
-            found->second.server != token.server)
+        }
+        std::scoped_lock tLock(m_pImpl->mutex);
+        m_pImpl->Prune(m_pImpl->m_tClock());
+        const auto tFound = m_pImpl->m_arEntries.find(tToken.candidate);
+        if (tFound == m_pImpl->m_arEntries.end() || tFound->second.m_tScope != tToken.scope ||
+            tFound->second.m_tServer != tToken.server)
+        {
             return 0;
-        return found->second.level;
-    } catch (...) {
+        }
+        return tFound->second.m_nLevel;
+    }
+    catch (...)
+    {
         return 0;
     }
 }
 
 std::vector<CompletionRankingFeedback::Evaluation> CompletionRankingFeedback::EvaluateBatch(
-    const HistoryContext& context,
-    std::string_view cwd,
-    std::span<const std::string_view> commands) const noexcept {
-    try {
+    const HistoryContext &tContext, std::string_view sCwd, std::span<const std::string_view> arCommands) const noexcept
+{
+    try
+    {
         // 三个来源最多69项。API仍显式有界，不能被误用于整库批量保留令牌。
-        if (!impl_ || commands.size() > 128)
+        if (!m_pImpl || arCommands.size() > 128)
+        {
             return {};
-        std::vector<Evaluation> result(commands.size());
-        if (commands.empty() || !ValidInputs(context, cwd, "probe"))
-            return result;
-        std::scoped_lock lock(impl_->mutex);
-        const auto server = impl_->Hash("completion-server-v1", {context.server_id});
-        const auto scope =
-            impl_->Hash("completion-scope-v1",
-                        {context.server_id, context.username, context.target_identity, cwd});
-        if (!server || !scope)
-            return {};
-        impl_->Prune(impl_->clock());
-        const auto scope_bytes =
-            std::string_view(reinterpret_cast<const char*>(scope->data()), scope->size());
-        for (std::size_t index = 0; index < commands.size(); ++index) {
-            const auto command = commands[index];
-            if (command.empty() || command.size() > CommandHistoryService::kMaximumCommandBytes)
-                continue;
-            const auto candidate = impl_->Hash("completion-candidate-v1", {scope_bytes, command});
-            if (!candidate)
-                continue;
-            auto& evaluated = result[index];
-            evaluated.token = {*server, *scope, *candidate, true};
-            const auto found = impl_->entries.find(*candidate);
-            if (found != impl_->entries.end() && found->second.server == *server &&
-                found->second.scope == *scope)
-                evaluated.penalty = found->second.level;
         }
-        return result;
-    } catch (...) {
+        std::vector<Evaluation> arResult(arCommands.size());
+        if (arCommands.empty() || !ValidInputs(tContext, sCwd, "probe"))
+        {
+            return arResult;
+        }
+        std::scoped_lock tLock(m_pImpl->mutex);
+        const auto tServer = m_pImpl->Hash("completion-server-v1", {tContext.server_id});
+        const auto tScope = m_pImpl->Hash("completion-scope-v1",
+                                          {tContext.server_id, tContext.username, tContext.target_identity, sCwd});
+        if (!tServer || !tScope)
+        {
+            return {};
+        }
+        m_pImpl->Prune(m_pImpl->m_tClock());
+        const auto tScopeBytes = std::string_view(reinterpret_cast<const char *>(tScope->data()), tScope->size());
+        for (std::size_t nIndex = 0; nIndex < arCommands.size(); ++nIndex)
+        {
+            const auto tCommand = arCommands[nIndex];
+            if (tCommand.empty() || tCommand.size() > CommandHistoryService::kMaximumCommandBytes)
+            {
+                continue;
+            }
+            const auto tCandidate = m_pImpl->Hash("completion-candidate-v1", {tScopeBytes, tCommand});
+            if (!tCandidate)
+            {
+                continue;
+            }
+            auto &tEvaluated = arResult[nIndex];
+            tEvaluated.token = {*tServer, *tScope, *tCandidate, true};
+            const auto tFound = m_pImpl->m_arEntries.find(*tCandidate);
+            if (tFound != m_pImpl->m_arEntries.end() && tFound->second.m_tServer == *tServer &&
+                tFound->second.m_tScope == *tScope)
+            {
+                tEvaluated.penalty = tFound->second.m_nLevel;
+            }
+        }
+        return arResult;
+    }
+    catch (...)
+    {
         return {};
     }
 }
 
-void CompletionRankingFeedback::Reject(const Token& token) noexcept {
-    try {
-        if (!impl_ || !impl_->algorithm || !token.valid)
+void CompletionRankingFeedback::Reject(const Token &tToken) noexcept
+{
+    try
+    {
+        if (!m_pImpl || !m_pImpl->m_tAlgorithm || !tToken.valid)
+        {
             return;
-        std::scoped_lock lock(impl_->mutex);
-        const auto now = impl_->clock();
-        impl_->Prune(now);
-        auto found = impl_->scopes.find(token.scope);
-        if (found == impl_->scopes.end()) {
-            if (impl_->scopes.size() >= kMaximumScopes)
-                impl_->EvictScope();
-            found = impl_->scopes.emplace(token.scope, Impl::ScopeEntry{}).first;
         }
-        auto& scope = found->second;
-        scope.streak =
-            scope.streak && scope.last_candidate == token.candidate
-                ? (std::min)(std::uint8_t{4}, static_cast<std::uint8_t>(scope.streak + 1))
-                : std::uint8_t{1};
-        scope.server = token.server;
-        scope.last_candidate = token.candidate;
-        scope.updated = now;
-        scope.expires = now + kLifetime;
-        if (scope.streak < 2)
-            return;
-        auto entry = impl_->entries.find(token.candidate);
-        if (entry == impl_->entries.end()) {
-            if (impl_->entries.size() >= kMaximumEntries) {
-                const auto oldest = std::min_element(
-                    impl_->entries.begin(), impl_->entries.end(), [](const auto& a, const auto& b) {
-                        return a.second.updated < b.second.updated;
-                    });
-                impl_->entries.erase(oldest);
+        std::scoped_lock tLock(m_pImpl->mutex);
+        const auto tNow = m_pImpl->m_tClock();
+        m_pImpl->Prune(tNow);
+        auto tFound = m_pImpl->m_arScopes.find(tToken.scope);
+        if (tFound == m_pImpl->m_arScopes.end())
+        {
+            if (m_pImpl->m_arScopes.size() >= kMaximumScopes)
+            {
+                m_pImpl->EvictScope();
             }
-            entry = impl_->entries.emplace(token.candidate, Impl::PenaltyEntry{}).first;
+            tFound = m_pImpl->m_arScopes.emplace(tToken.scope, Impl::ScopeEntry{}).first;
         }
-        auto& penalty = entry->second;
-        penalty.server = token.server;
-        penalty.scope = token.scope;
-        penalty.level = (std::max)(penalty.level, static_cast<std::uint8_t>(scope.streak - 1));
-        penalty.updated = now;
-        penalty.expires = now + kLifetime;
-    } catch (...) {
+        auto &tScope = tFound->second;
+        tScope.m_nStreak = tScope.m_nStreak && tScope.m_tLastCandidate == tToken.candidate
+                               ? (std::min)(std::uint8_t{4}, static_cast<std::uint8_t>(tScope.m_nStreak + 1))
+                               : std::uint8_t{1};
+        tScope.m_tServer = tToken.server;
+        tScope.m_tLastCandidate = tToken.candidate;
+        tScope.m_tUpdated = tNow;
+        tScope.m_tExpires = tNow + kLifetime;
+        if (tScope.m_nStreak < 2)
+        {
+            return;
+        }
+        auto tEntry = m_pImpl->m_arEntries.find(tToken.candidate);
+        if (tEntry == m_pImpl->m_arEntries.end())
+        {
+            if (m_pImpl->m_arEntries.size() >= kMaximumEntries)
+            {
+                const auto tOldest = std::min_element(m_pImpl->m_arEntries.begin(),
+                                                      m_pImpl->m_arEntries.end(),
+                                                      [](const auto &tA, const auto &tB)
+                                                      {
+                                                          return tA.second.m_tUpdated < tB.second.m_tUpdated;
+                                                      });
+                m_pImpl->m_arEntries.erase(tOldest);
+            }
+            tEntry = m_pImpl->m_arEntries.emplace(tToken.candidate, Impl::PenaltyEntry{}).first;
+        }
+        auto &tPenalty = tEntry->second;
+        tPenalty.m_tServer = tToken.server;
+        tPenalty.m_tScope = tToken.scope;
+        tPenalty.m_nLevel = (std::max)(tPenalty.m_nLevel, static_cast<std::uint8_t>(tScope.m_nStreak - 1));
+        tPenalty.m_tUpdated = tNow;
+        tPenalty.m_tExpires = tNow + kLifetime;
+    }
+    catch (...)
+    {
         // 错过一次反馈优于拒绝用户输入；所有持久状态仍只包含摘要。
     }
 }
 
-void CompletionRankingFeedback::Accept(const Token& token) noexcept {
-    try {
-        if (!impl_ || !token.valid)
-            return;
-        std::scoped_lock lock(impl_->mutex);
-        impl_->entries.erase(token.candidate);
-        impl_->scopes.erase(token.scope);
-    } catch (...) {}
-}
-
-void CompletionRankingFeedback::Clear() noexcept {
-    try {
-        if (!impl_)
-            return;
-        std::scoped_lock lock(impl_->mutex);
-        impl_->entries.clear();
-        impl_->scopes.clear();
-    } catch (...) {}
-}
-
-void CompletionRankingFeedback::RemoveServer(std::string_view server_id) noexcept {
-    try {
-        if (!impl_)
-            return;
-        std::scoped_lock lock(impl_->mutex);
-        const auto server = impl_->Hash("completion-server-v1", {server_id});
-        if (!server) {
-            impl_->entries.clear();
-            impl_->scopes.clear();
+void CompletionRankingFeedback::Accept(const Token &tToken) noexcept
+{
+    try
+    {
+        if (!m_pImpl || !tToken.valid)
+        {
             return;
         }
-        std::erase_if(impl_->entries, [&](const auto& item) {
-            return item.second.server == *server;
-        });
-        std::erase_if(impl_->scopes, [&](const auto& item) {
-            return item.second.server == *server;
-        });
-    } catch (...) {
+        std::scoped_lock tLock(m_pImpl->mutex);
+        m_pImpl->m_arEntries.erase(tToken.candidate);
+        m_pImpl->m_arScopes.erase(tToken.scope);
+    }
+    catch (...)
+    {
+    }
+}
+
+void CompletionRankingFeedback::Clear() noexcept
+{
+    try
+    {
+        if (!m_pImpl)
+        {
+            return;
+        }
+        std::scoped_lock tLock(m_pImpl->mutex);
+        m_pImpl->m_arEntries.clear();
+        m_pImpl->m_arScopes.clear();
+    }
+    catch (...)
+    {
+    }
+}
+
+void CompletionRankingFeedback::RemoveServer(std::string_view sServerId) noexcept
+{
+    try
+    {
+        if (!m_pImpl)
+        {
+            return;
+        }
+        std::scoped_lock tLock(m_pImpl->mutex);
+        const auto tServer = m_pImpl->Hash("completion-server-v1", {sServerId});
+        if (!tServer)
+        {
+            m_pImpl->m_arEntries.clear();
+            m_pImpl->m_arScopes.clear();
+            return;
+        }
+        std::erase_if(m_pImpl->m_arEntries,
+                      [&](const auto &tItem)
+                      {
+                          return tItem.second.m_tServer == *tServer;
+                      });
+        std::erase_if(m_pImpl->m_arScopes,
+                      [&](const auto &tItem)
+                      {
+                          return tItem.second.m_tServer == *tServer;
+                      });
+    }
+    catch (...)
+    {
         Clear();
     }
 }
 
-CompletionRankingFeedback::Stats CompletionRankingFeedback::stats() const noexcept {
-    try {
-        if (!impl_)
+CompletionRankingFeedback::Stats CompletionRankingFeedback::stats() const noexcept
+{
+    try
+    {
+        if (!m_pImpl)
+        {
             return {};
-        std::scoped_lock lock(impl_->mutex);
-        impl_->Prune(impl_->clock());
-        return {impl_->entries.size(), impl_->scopes.size(), impl_->algorithm != nullptr};
-    } catch (...) {
+        }
+        std::scoped_lock tLock(m_pImpl->mutex);
+        m_pImpl->Prune(m_pImpl->m_tClock());
+        return {m_pImpl->m_arEntries.size(), m_pImpl->m_arScopes.size(), m_pImpl->m_tAlgorithm != nullptr};
+    }
+    catch (...)
+    {
         return {};
     }
 }

@@ -7,13 +7,16 @@
 #include <utility>
 #include <windowsx.h>
 
-namespace SLink::ui::detail {
+namespace SLink::ui::detail
+{
 
 // 两个页面共用有界、非模态的查找条。只保存查询条件，不接触文件、SSH 或正文。
 // 按钮仍使用现有自绘层，原生 EDIT 负责 Unicode、IME 和剪贴板输入。
-class FindBar final {
+class CFindBar final
+{
 public:
-    enum class Action {
+    enum class Action
+    {
         Next,
         Previous,
         Replace,
@@ -21,441 +24,546 @@ public:
         Changed,
         Closed
     };
-    std::function<void(Action)> action;
+    std::function<void(Action)> m_tAction;
 
-    bool Create(HWND parent, HINSTANCE instance, bool allow_replace) {
-        destroying_ = false;
-        allow_replace_ = allow_replace;
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = WindowProc;
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"SLink.FindBar";
-        if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    bool Create(HWND hParent, HINSTANCE instance, bool bAllowReplace)
+    {
+        m_bDestroying = false;
+        m_bAllowReplace = bAllowReplace;
+        WNDCLASSW tWc{};
+        tWc.lpfnWndProc = WindowProc;
+        tWc.hInstance = instance;
+        tWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        tWc.lpszClassName = L"SLink.FindBar";
+        if (!RegisterClassW(&tWc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        {
             return false;
-        window_ = CreateWindowExW(0,
-                                  wc.lpszClassName,
-                                  L"查找",
-                                  WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                                  0,
-                                  0,
-                                  0,
-                                  0,
-                                  parent,
-                                  nullptr,
-                                  instance,
-                                  this);
-        if (!window_ || !surface_.Initialize(window_)) {
+        }
+        m_hWindow = CreateWindowExW(0,
+                                    tWc.lpszClassName,
+                                    L"查找",
+                                    WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    hParent,
+                                    nullptr,
+                                    instance,
+                                    this);
+        if (!m_hWindow || !m_tSurface.Initialize(m_hWindow))
+        {
             AbortCreate();
             return false;
         }
-        for (int id : {1, 2}) {
-            HWND edit = CreateWindowExW(0,
-                                        L"EDIT",
-                                        L"",
-                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        window_,
-                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                        instance,
-                                        nullptr);
-            if (!edit) {
+        for (int nId : {1, 2})
+        {
+            HWND hEdit = CreateWindowExW(0,
+                                         L"EDIT",
+                                         L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                         0,
+                                         0,
+                                         0,
+                                         0,
+                                         m_hWindow,
+                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(nId)),
+                                         instance,
+                                         nullptr);
+            if (!hEdit)
+            {
                 AbortCreate();
                 return false;
             }
-            (id == 1 ? query_ : replacement_) = edit;
-            SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
-            SendMessageW(
-                edit, EM_SETCUEBANNER, 0, reinterpret_cast<LPARAM>(id == 1 ? L"查找" : L"替换为"));
-            SetWindowSubclass(edit, EditProc, 1, reinterpret_cast<DWORD_PTR>(this));
-            ApplySelfDrawnTheme(edit);
+            (nId == 1 ? m_tQuery : m_tReplacement) = hEdit;
+            SendMessageW(hEdit, EM_SETLIMITTEXT, 4096, 0);
+            SendMessageW(hEdit, EM_SETCUEBANNER, 0, reinterpret_cast<LPARAM>(nId == 1 ? L"查找" : L"替换为"));
+            SetWindowSubclass(hEdit, EditProc, 1, reinterpret_cast<DWORD_PTR>(this));
+            ApplySelfDrawnTheme(hEdit);
         }
         ApplyTheme();
         return true;
     }
 
-    void Show(bool replace, HWND return_focus) {
-        const bool changed = !visible_ || (allow_replace_ && replace && !replace_);
-        if (!visible_ || replace)
-            replace_ = allow_replace_ && replace;
-        return_focus_ = return_focus;
-        visible_ = true;
-        const bool had_error = std::exchange(error_, false);
-        if (changed && action)
-            action(Action::Changed); // 宿主据此重新放置查找条。
-        else if (changed)
-            ShowWindow(window_, SW_SHOWNOACTIVATE);
-        else if (had_error)
+    void Show(bool bReplace, HWND hReturnFocus)
+    {
+        const bool bChanged = !m_tVisible || (m_bAllowReplace && bReplace && !m_bReplace);
+        if (!m_tVisible || bReplace)
+        {
+            m_bReplace = m_bAllowReplace && bReplace;
+        }
+        m_tReturnFocus = hReturnFocus;
+        m_tVisible = true;
+        const bool bHadError = std::exchange(m_bError, false);
+        if (bChanged && m_tAction)
+        {
+            m_tAction(Action::Changed); // 宿主据此重新放置查找条。
+        }
+        else if (bChanged)
+        {
+            ShowWindow(m_hWindow, SW_SHOWNOACTIVATE);
+        }
+        else if (bHadError)
+        {
             Layout(false);
-        if (GetFocus() != query_)
-            SetFocus(query_);
-        SendMessageW(query_, EM_SETSEL, 0, -1);
+        }
+        if (GetFocus() != m_tQuery)
+        {
+            SetFocus(m_tQuery);
+        }
+        SendMessageW(m_tQuery, EM_SETSEL, 0, -1);
     }
-    void Hide(bool restore_focus = true) {
-        visible_ = false;
-        ShowWindow(window_, SW_HIDE);
-        if (restore_focus && return_focus_ && IsWindow(return_focus_))
-            SetFocus(return_focus_);
-        if (action)
-            action(Action::Closed);
+    void Hide(bool bRestoreFocus = true)
+    {
+        m_tVisible = false;
+        ShowWindow(m_hWindow, SW_HIDE);
+        if (bRestoreFocus && m_tReturnFocus && IsWindow(m_tReturnFocus))
+        {
+            SetFocus(m_tReturnFocus);
+        }
+        if (m_tAction)
+        {
+            m_tAction(Action::Closed);
+        }
     }
-    bool visible() const noexcept {
-        return visible_;
+    bool Visible() const noexcept
+    {
+        return m_tVisible;
     }
-    bool match_case() const noexcept {
-        return case_;
+    bool MatchCase() const noexcept
+    {
+        return m_bCase;
     }
-    bool regex() const noexcept {
-        return regex_ && regex_enabled_;
+    bool Regex() const noexcept
+    {
+        return m_bRegex && m_bRegexEnabled;
     }
-    void EnableRegex(bool enabled) {
-        if (std::exchange(regex_enabled_, enabled) != enabled)
+    void EnableRegex(bool bEnabled)
+    {
+        if (std::exchange(m_bRegexEnabled, bEnabled) != bEnabled)
+        {
             Layout(false);
+        }
     }
-    HWND hwnd() const noexcept {
-        return window_;
+    HWND Hwnd() const noexcept
+    {
+        return m_hWindow;
     }
-    std::wstring query() const {
-        return Text(query_);
+    std::wstring query() const
+    {
+        return Text(m_tQuery);
     }
-    std::wstring replacement() const {
-        return Text(replacement_);
+    std::wstring Replacement() const
+    {
+        return Text(m_tReplacement);
     }
-    void Status(std::wstring, bool error = false) {
-        if (std::exchange(error_, error) != error)
+    void Status(std::wstring, bool bError = false)
+    {
+        if (std::exchange(m_bError, bError) != bError)
+        {
             Layout(false);
+        }
     }
-    int height() const {
-        return ScaleForDpi(replace_ ? 72 : 40, WindowDpi(window_));
+    int Height() const
+    {
+        return ScaleForDpi(m_bReplace ? 72 : 40, WindowDpi(m_hWindow));
     }
-    void Place(int left, int top, int width) {
-        if (!window_ || !visible_)
+    void Place(int nLeft, int nTop, int nWidth)
+    {
+        if (!m_hWindow || !m_tVisible)
+        {
             return;
-        RECT previous{};
-        GetWindowRect(window_, &previous);
-        MapWindowPoints(HWND_DESKTOP, GetParent(window_), reinterpret_cast<POINT*>(&previous), 2);
-        const RECT current{left, top, left + width, top + height()};
-        const bool changed = !EqualRect(&previous, &current) || !IsWindowVisible(window_);
-        if (!changed && region_size_.cx == width && region_size_.cy == height())
+        }
+        RECT tPrevious{};
+        GetWindowRect(m_hWindow, &tPrevious);
+        MapWindowPoints(HWND_DESKTOP, GetParent(m_hWindow), reinterpret_cast<POINT *>(&tPrevious), 2);
+        const RECT tCurrent{nLeft, nTop, nLeft + nWidth, nTop + Height()};
+        const bool bChanged = !EqualRect(&tPrevious, &tCurrent) || !IsWindowVisible(m_hWindow);
+        if (!bChanged && m_tRegionSize.cx == nWidth && m_tRegionSize.cy == Height())
+        {
             return;
-        placing_ = true;
-        SetWindowPos(window_,
+        }
+        m_bPlacing = true;
+        SetWindowPos(m_hWindow,
                      HWND_TOP,
-                     left,
-                     top,
-                     std::max(0, width),
-                     height(),
+                     nLeft,
+                     nTop,
+                     std::max(0, nWidth),
+                     Height(),
                      SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
-        if (region_size_.cx != width || region_size_.cy != height()) {
-            const int radius = ScaleForDpi(14, WindowDpi(window_));
-            HRGN region = CreateRoundRectRgn(0, 0, width + 1, height() + 1, radius, radius);
-            if (region && !SetWindowRgn(window_, region, FALSE))
-                DeleteObject(region);
-            region_size_ = {width, height()};
+        if (m_tRegionSize.cx != nWidth || m_tRegionSize.cy != Height())
+        {
+            const int nRadius = ScaleForDpi(14, WindowDpi(m_hWindow));
+            HRGN hRegion = CreateRoundRectRgn(0, 0, nWidth + 1, Height() + 1, nRadius, nRadius);
+            if (hRegion && !SetWindowRgn(m_hWindow, hRegion, FALSE))
+            {
+                DeleteObject(hRegion);
+            }
+            m_tRegionSize = {nWidth, Height()};
         }
         Layout();
-        placing_ = false;
-        RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
-        if (!EqualRect(&previous, &current) && !IsRectEmpty(&previous))
-            RedrawWindow(GetParent(window_),
-                         &previous,
-                         nullptr,
-                         RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+        m_bPlacing = false;
+        RedrawWindow(m_hWindow, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+        if (!EqualRect(&tPrevious, &tCurrent) && !IsRectEmpty(&tPrevious))
+        {
+            RedrawWindow(GetParent(m_hWindow), &tPrevious, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+        }
     }
-    void ApplyTheme() {
-        if (!window_)
+    void ApplyTheme()
+    {
+        if (!m_hWindow)
+        {
             return;
-        const auto dpi = WindowDpi(window_);
-        HFONT next = CreateFontW(-ScaleForDpi(14, dpi),
-                                 0,
-                                 0,
-                                 0,
-                                 FW_NORMAL,
-                                 FALSE,
-                                 FALSE,
-                                 FALSE,
-                                 DEFAULT_CHARSET,
-                                 0,
-                                 0,
-                                 CLEARTYPE_QUALITY,
-                                 0,
-                                 L"Segoe UI");
-        for (HWND edit : {query_, replacement_}) {
-            ApplySelfDrawnTheme(edit);
-            SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(next), TRUE);
         }
-        if (font_)
-            DeleteObject(font_);
-        font_ = next;
-        surface_.DpiChanged();
+        const auto tDpi = WindowDpi(m_hWindow);
+        HFONT hNext = CreateFontW(-ScaleForDpi(14, tDpi),
+                                  0,
+                                  0,
+                                  0,
+                                  FW_NORMAL,
+                                  FALSE,
+                                  FALSE,
+                                  FALSE,
+                                  DEFAULT_CHARSET,
+                                  0,
+                                  0,
+                                  CLEARTYPE_QUALITY,
+                                  0,
+                                  L"Segoe UI");
+        for (HWND hEdit : {m_tQuery, m_tReplacement})
+        {
+            ApplySelfDrawnTheme(hEdit);
+            SendMessageW(hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(hNext), TRUE);
+        }
+        if (m_hFont)
+        {
+            DeleteObject(m_hFont);
+        }
+        m_hFont = hNext;
+        m_tSurface.DpiChanged();
         Layout();
     }
-    ~FindBar() {
-        destroying_ = true;
-        if (window_ && IsWindow(window_))
-            DestroyWindow(window_);
-        if (font_)
-            DeleteObject(font_);
+    ~CFindBar()
+    {
+        m_bDestroying = true;
+        if (m_hWindow && IsWindow(m_hWindow))
+        {
+            DestroyWindow(m_hWindow);
+        }
+        if (m_hFont)
+        {
+            DeleteObject(m_hFont);
+        }
     }
 
 private:
-    void AbortCreate() {
-        if (window_)
-            DestroyWindow(window_);
-        window_ = query_ = replacement_ = nullptr;
+    void AbortCreate()
+    {
+        if (m_hWindow)
+        {
+            DestroyWindow(m_hWindow);
+        }
+        m_hWindow = m_tQuery = m_tReplacement = nullptr;
     }
-    HWND window_{}, query_{}, replacement_{}, return_focus_{};
-    HFONT font_{};
-    SIZE region_size_{};
-    UiSurface surface_;
-    bool allow_replace_{}, replace_{}, visible_{}, case_{}, regex_{};
-    bool regex_enabled_{true};
-    bool error_{};
-    bool destroying_{};
-    bool placing_{};
+    HWND m_hWindow{}, m_tQuery{}, m_tReplacement{}, m_tReturnFocus{};
+    HFONT m_hFont{};
+    SIZE m_tRegionSize{};
+    UiSurface m_tSurface;
+    bool m_bAllowReplace{};
+    bool m_bReplace{};
+    bool m_tVisible{};
+    bool m_bCase{};
+    bool m_bRegex{};
+    bool m_bRegexEnabled{true};
+    bool m_bError{};
+    bool m_bDestroying{};
+    bool m_bPlacing{};
 
-    static std::wstring Text(HWND edit) {
-        std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(edit)) + 1, L'\0');
-        text.resize(static_cast<std::size_t>(
-            GetWindowTextW(edit, text.data(), static_cast<int>(text.size()))));
-        return text;
+    static std::wstring Text(HWND hEdit)
+    {
+        std::wstring sText(static_cast<std::size_t>(GetWindowTextLengthW(hEdit)) + 1, L'\0');
+        sText.resize(static_cast<std::size_t>(GetWindowTextW(hEdit, sText.data(), static_cast<int>(sText.size()))));
+        return sText;
     }
-    void Invoke(Action value) {
-        if (action)
-            action(value);
-    }
-    void PositionInput(HWND control, int left, int top, int width, int height) {
-        RECT previous{};
-        GetWindowRect(control, &previous);
-        MapWindowPoints(HWND_DESKTOP, window_, reinterpret_cast<POINT*>(&previous), 2);
-        const RECT desired{left, top, left + width, top + height};
-        if (!EqualRect(&previous, &desired)) {
-            MoveWindow(control, left, top, width, height, FALSE);
-            InvalidateRect(control, nullptr, FALSE);
+    void Invoke(Action tValue)
+    {
+        if (m_tAction)
+        {
+            m_tAction(tValue);
         }
     }
-    void Layout(bool update_controls = true) {
-        if (!query_ || !window_ || destroying_)
+    void PositionInput(HWND hControl, int nLeft, int nTop, int nWidth, int nHeight)
+    {
+        RECT tPrevious{};
+        GetWindowRect(hControl, &tPrevious);
+        MapWindowPoints(HWND_DESKTOP, m_hWindow, reinterpret_cast<POINT *>(&tPrevious), 2);
+        const RECT tDesired{nLeft, nTop, nLeft + nWidth, nTop + nHeight};
+        if (!EqualRect(&tPrevious, &tDesired))
+        {
+            MoveWindow(hControl, nLeft, nTop, nWidth, nHeight, FALSE);
+            InvalidateRect(hControl, nullptr, FALSE);
+        }
+    }
+    void Layout(bool bUpdateControls = true)
+    {
+        if (!m_tQuery || !m_hWindow || m_bDestroying)
+        {
             return;
-        RECT rc{};
-        GetClientRect(window_, &rc);
-        const float scale = WindowDpi(window_) / 96.0F;
-        const float width = rc.right / scale;
+        }
+        RECT tRc{};
+        GetClientRect(m_hWindow, &tRc);
+        const float fScale = WindowDpi(m_hWindow) / 96.0F;
+        const float fWidth = tRc.right / fScale;
         // 窄分屏只收起上下箭头，大小写/正则状态仍可见，不隐藏已经启用的选项。
-        const bool compact = width < 200;
-        const float input_left = allow_replace_ ? 24.0F : 6.0F;
-        const float end = std::max(input_left + 24, width - 8 - (compact ? 24 : 72));
-        const float option_width = allow_replace_ ? 48.0F : 24.0F;
-        const float text_end = std::max(input_left + 10, end - option_width - 2);
-        const float replace_end = std::max(input_left + 20, std::min(end, width - 56));
-        if (update_controls) {
-            PositionInput(query_,
-                          static_cast<int>((input_left + 6) * scale),
-                          static_cast<int>(10 * scale),
-                          std::max(1, static_cast<int>((text_end - input_left - 8) * scale)),
-                          static_cast<int>(20 * scale));
+        const bool bCompact = fWidth < 200;
+        const float fInputLeft = m_bAllowReplace ? 24.0F : 6.0F;
+        const float fEnd = std::max(fInputLeft + 24, fWidth - 8 - (bCompact ? 24 : 72));
+        const float fOptionWidth = m_bAllowReplace ? 48.0F : 24.0F;
+        const float fTextEnd = std::max(fInputLeft + 10, fEnd - fOptionWidth - 2);
+        const float fReplaceEnd = std::max(fInputLeft + 20, std::min(fEnd, fWidth - 56));
+        if (bUpdateControls)
+        {
+            PositionInput(m_tQuery,
+                          static_cast<int>((fInputLeft + 6) * fScale),
+                          static_cast<int>(10 * fScale),
+                          std::max(1, static_cast<int>((fTextEnd - fInputLeft - 8) * fScale)),
+                          static_cast<int>(20 * fScale));
             // 搜索和替换输入框始终一起创建、预布局。展开只提交高度和可见性，
             // 不在旧客户区先绘一遍替换区，也不触发子控件同步擦背景。
-            PositionInput(replacement_,
-                          static_cast<int>((input_left + 6) * scale),
-                          static_cast<int>(42 * scale),
-                          std::max(1, static_cast<int>((replace_end - input_left - 12) * scale)),
-                          static_cast<int>(20 * scale));
-            const bool replacement_visible =
-                (GetWindowLongPtrW(replacement_, GWL_STYLE) & WS_VISIBLE) != 0;
-            if (replacement_visible != replace_)
-                SetWindowPos(replacement_,
+            PositionInput(m_tReplacement,
+                          static_cast<int>((fInputLeft + 6) * fScale),
+                          static_cast<int>(42 * fScale),
+                          std::max(1, static_cast<int>((fReplaceEnd - fInputLeft - 12) * fScale)),
+                          static_cast<int>(20 * fScale));
+            const bool bReplacementVisible = (GetWindowLongPtrW(m_tReplacement, GWL_STYLE) & WS_VISIBLE) != 0;
+            if (bReplacementVisible != m_bReplace)
+            {
+                SetWindowPos(m_tReplacement,
                              nullptr,
                              0,
                              0,
                              0,
                              0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                                 SWP_NOREDRAW | (replace_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW |
+                                 (m_bReplace ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+            }
         }
-        surface_.ClearElements();
-        surface_.Add(
-            {.role = UiRole::card,
-             .bounds = UiRect(scale, scale, (width - 1) * scale, (replace_ ? 71 : 39) * scale)});
-        surface_.Add({.role = UiRole::input_field,
-                      .bounds = UiRect(input_left * scale, 6 * scale, end * scale, 34 * scale),
-                      .selected = GetFocus() == query_,
-                      .error = error_});
-        const auto button = [&](int id,
-                                float x,
-                                float y,
-                                float w,
-                                std::wstring text,
-                                bool selected = false,
-                                UiIcon icon = UiIcon::none) -> UiElement& {
-            return surface_.Add(
-                {.id = id,
-                 .role = UiRole::search_button,
-                 .bounds = UiRect(x * scale, y * scale, (x + w) * scale, (y + 26) * scale),
-                 .text = std::move(text),
-                 .icon = icon,
-                 .alignment = UiTextAlign::center,
-                 .selected = selected,
-                 .compact_text = true});
+        m_tSurface.ClearElements();
+        m_tSurface.Add({.role = UiRole::card,
+                        .bounds = UiRect(fScale, fScale, (fWidth - 1) * fScale, (m_bReplace ? 71 : 39) * fScale)});
+        m_tSurface.Add({.role = UiRole::input_field,
+                        .bounds = UiRect(fInputLeft * fScale, 6 * fScale, fEnd * fScale, 34 * fScale),
+                        .selected = GetFocus() == m_tQuery,
+                        .error = m_bError});
+        const auto tButton = [&](int nId,
+                                 float fX,
+                                 float fY,
+                                 float fW,
+                                 std::wstring sText,
+                                 bool bSelected = false,
+                                 UiIcon tIcon = UiIcon::none) -> UiElement &
+        {
+            return m_tSurface.Add({.id = nId,
+                                   .role = UiRole::search_button,
+                                   .bounds = UiRect(fX * fScale, fY * fScale, (fX + fW) * fScale, (fY + 26) * fScale),
+                                   .text = std::move(sText),
+                                   .icon = tIcon,
+                                   .alignment = UiTextAlign::center,
+                                   .selected = bSelected,
+                                   .compact_text = true});
         };
-        if (allow_replace_)
-            button(17, 2, 6, 20, replace_ ? L"⌄" : L"›");
-        button(12, end - option_width, 8, 24, L"Aa", case_);
-        if (allow_replace_)
-            button(13, end - 24, 8, 24, L".*", regex()).enabled = regex_enabled_;
-        float x = end + 2;
-        if (!compact) {
-            button(10, x, 8, 24, L"↑");
-            x += 24;
-            button(11, x, 8, 24, L"↓");
-            x += 24;
+        if (m_bAllowReplace)
+        {
+            tButton(17, 2, 6, 20, m_bReplace ? L"⌄" : L"›");
         }
-        button(14, x, 8, 24, L"×");
-        if (replace_) {
-            surface_.Add(
-                {.role = UiRole::input_field,
-                 .bounds = UiRect(input_left * scale, 38 * scale, replace_end * scale, 66 * scale),
-                 .selected = GetFocus() == replacement_});
-            button(15, replace_end + 2, 38, 24, L"", false, UiIcon::replace_one);
-            button(16, replace_end + 26, 38, 24, L"", false, UiIcon::replace_all);
+        tButton(12, fEnd - fOptionWidth, 8, 24, L"Aa", m_bCase);
+        if (m_bAllowReplace)
+        {
+            tButton(13, fEnd - 24, 8, 24, L".*", Regex()).enabled = m_bRegexEnabled;
         }
-        InvalidateRect(window_, nullptr, FALSE);
+        float fX = fEnd + 2;
+        if (!bCompact)
+        {
+            tButton(10, fX, 8, 24, L"↑");
+            fX += 24;
+            tButton(11, fX, 8, 24, L"↓");
+            fX += 24;
+        }
+        tButton(14, fX, 8, 24, L"×");
+        if (m_bReplace)
+        {
+            m_tSurface.Add({.role = UiRole::input_field,
+                            .bounds = UiRect(fInputLeft * fScale, 38 * fScale, fReplaceEnd * fScale, 66 * fScale),
+                            .selected = GetFocus() == m_tReplacement});
+            tButton(15, fReplaceEnd + 2, 38, 24, L"", false, UiIcon::replace_one);
+            tButton(16, fReplaceEnd + 26, 38, 24, L"", false, UiIcon::replace_all);
+        }
+        InvalidateRect(m_hWindow, nullptr, FALSE);
     }
     static LRESULT CALLBACK
-    EditProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR data) {
-        auto* self = reinterpret_cast<FindBar*>(data);
-        if (message == WM_GETDLGCODE)
+    EditProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam, UINT_PTR, DWORD_PTR tData)
+    {
+        auto *pSelf = reinterpret_cast<CFindBar *>(tData);
+        if (nMessage == WM_GETDLGCODE)
+        {
             return DLGC_WANTALLKEYS;
-        if (message == WM_SETFOCUS || message == WM_KILLFOCUS) {
-            const auto result = DefSubclassProc(window, message, wparam, lparam);
-            self->Layout(false);
-            return result;
         }
-        if (message == WM_KEYDOWN) {
-            if ((GetKeyState(VK_CONTROL) & 0x8000) && (wparam == 'F' || wparam == 'H')) {
-                if (self->allow_replace_ && wparam == 'F')
-                    self->Show(false, self->return_focus_);
+        if (nMessage == WM_SETFOCUS || nMessage == WM_KILLFOCUS)
+        {
+            const auto tResult = DefSubclassProc(hWindow, nMessage, nWparam, nLparam);
+            pSelf->Layout(false);
+            return tResult;
+        }
+        if (nMessage == WM_KEYDOWN)
+        {
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && (nWparam == 'F' || nWparam == 'H'))
+            {
+                if (pSelf->m_bAllowReplace && nWparam == 'F')
+                {
+                    pSelf->Show(false, pSelf->m_tReturnFocus);
+                }
                 return 0;
             }
-            if (wparam == VK_ESCAPE) {
-                self->Hide();
+            if (nWparam == VK_ESCAPE)
+            {
+                pSelf->Hide();
                 return 0;
             }
-            if (wparam == VK_RETURN || wparam == VK_F3) {
-                self->Invoke((GetKeyState(VK_SHIFT) & 0x8000) ? Action::Previous : Action::Next);
+            if (nWparam == VK_RETURN || nWparam == VK_F3)
+            {
+                pSelf->Invoke((GetKeyState(VK_SHIFT) & 0x8000) ? Action::Previous : Action::Next);
                 return 0;
             }
-            if (wparam == VK_TAB) {
-                SetFocus(window == self->query_ && self->replace_ ? self->replacement_
-                                                                  : self->query_);
+            if (nWparam == VK_TAB)
+            {
+                SetFocus(hWindow == pSelf->m_tQuery && pSelf->m_bReplace ? pSelf->m_tReplacement : pSelf->m_tQuery);
                 return 0;
             }
         }
-        if (message == WM_CHAR && (wparam == VK_RETURN || wparam == VK_ESCAPE || wparam == VK_TAB))
+        if (nMessage == WM_CHAR && (nWparam == VK_RETURN || nWparam == VK_ESCAPE || nWparam == VK_TAB))
+        {
             return 0;
-        if (message == WM_CHAR && (GetKeyState(VK_CONTROL) & 0x8000) &&
-            (wparam == 6 || wparam == 8))
+        }
+        if (nMessage == WM_CHAR && (GetKeyState(VK_CONTROL) & 0x8000) && (nWparam == 6 || nWparam == 8))
+        {
             return 0;
-        if (message == WM_NCDESTROY)
-            RemoveWindowSubclass(window, EditProc, 1);
-        return DefSubclassProc(window, message, wparam, lparam);
+        }
+        if (nMessage == WM_NCDESTROY)
+        {
+            RemoveWindowSubclass(hWindow, EditProc, 1);
+        }
+        return DefSubclassProc(hWindow, nMessage, nWparam, nLparam);
     }
-    static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-        auto* self = reinterpret_cast<FindBar*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-        if (message == WM_NCCREATE) {
-            self = static_cast<FindBar*>(reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams);
-            self->window_ = window;
-            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    static LRESULT CALLBACK WindowProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM nLparam)
+    {
+        auto *pSelf = reinterpret_cast<CFindBar *>(GetWindowLongPtrW(hWindow, GWLP_USERDATA));
+        if (nMessage == WM_NCCREATE)
+        {
+            pSelf = static_cast<CFindBar *>(reinterpret_cast<CREATESTRUCTW *>(nLparam)->lpCreateParams);
+            pSelf->m_hWindow = hWindow;
+            SetWindowLongPtrW(hWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pSelf));
         }
-        if (!self)
-            return DefWindowProcW(window, message, wparam, lparam);
-        switch (message) {
+        if (!pSelf)
+        {
+            return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
+        }
+        switch (nMessage)
+        {
         case WM_DESTROY:
-            self->destroying_ = true;
+            pSelf->m_bDestroying = true;
             return 0;
         case WM_NCDESTROY:
-            self->window_ = nullptr;
-            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            pSelf->m_hWindow = nullptr;
+            SetWindowLongPtrW(hWindow, GWLP_USERDATA, 0);
             break;
         case WM_PAINT:
-            self->surface_.Paint(UiColor(kPanelColor));
+            pSelf->m_tSurface.Paint(UiColor(kPanelColor));
             return 0;
-        case WM_PRINTCLIENT: {
-            RECT rc{};
-            GetClientRect(window, &rc);
-            self->surface_.PaintTo(reinterpret_cast<HDC>(wparam), rc, UiColor(kPanelColor));
+        case WM_PRINTCLIENT:
+        {
+            RECT tRc{};
+            GetClientRect(hWindow, &tRc);
+            pSelf->m_tSurface.PaintTo(reinterpret_cast<HDC>(nWparam), tRc, UiColor(kPanelColor));
             return 0;
         }
         case WM_ERASEBKGND:
             return 1;
         case WM_SIZE:
-            self->surface_.Resize(LOWORD(lparam), HIWORD(lparam));
-            if (!self->placing_)
-                self->Layout();
+            pSelf->m_tSurface.Resize(LOWORD(nLparam), HIWORD(nLparam));
+            if (!pSelf->m_bPlacing)
+            {
+                pSelf->Layout();
+            }
             return 0;
         case WM_MOUSEMOVE:
-            self->surface_.PointerMove({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            pSelf->m_tSurface.PointerMove({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
             return 0;
         case WM_MOUSELEAVE:
-            self->surface_.PointerLeave();
+            pSelf->m_tSurface.PointerLeave();
             return 0;
         case WM_LBUTTONDOWN:
-            self->surface_.PointerDown({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
+            pSelf->m_tSurface.PointerDown({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)});
             return 0;
         case WM_LBUTTONUP:
-            if (auto id = self->surface_.PointerUp({GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)})) {
-                switch (*id) {
+            if (auto tId = pSelf->m_tSurface.PointerUp({GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)}))
+            {
+                switch (*tId)
+                {
                 case 10:
-                    self->Invoke(Action::Previous);
+                    pSelf->Invoke(Action::Previous);
                     break;
                 case 11:
-                    self->Invoke(Action::Next);
+                    pSelf->Invoke(Action::Next);
                     break;
                 case 12:
-                    self->case_ = !self->case_;
-                    self->error_ = false;
-                    self->Layout(false);
+                    pSelf->m_bCase = !pSelf->m_bCase;
+                    pSelf->m_bError = false;
+                    pSelf->Layout(false);
                     break;
                 case 13:
-                    self->regex_ = !self->regex_;
-                    self->error_ = false;
-                    self->Layout(false);
+                    pSelf->m_bRegex = !pSelf->m_bRegex;
+                    pSelf->m_bError = false;
+                    pSelf->Layout(false);
                     break;
                 case 14:
-                    self->Hide();
+                    pSelf->Hide();
                     break;
                 case 15:
-                    self->Invoke(Action::Replace);
+                    pSelf->Invoke(Action::Replace);
                     break;
                 case 16:
-                    self->Invoke(Action::ReplaceAll);
+                    pSelf->Invoke(Action::ReplaceAll);
                     break;
                 case 17:
-                    self->replace_ = !self->replace_;
-                    if (self->action)
-                        self->Invoke(Action::Changed);
+                    pSelf->m_bReplace = !pSelf->m_bReplace;
+                    if (pSelf->m_tAction)
+                    {
+                        pSelf->Invoke(Action::Changed);
+                    }
                     else
-                        self->Layout();
-                    SetFocus(self->query_);
+                    {
+                        pSelf->Layout();
+                    }
+                    SetFocus(pSelf->m_tQuery);
                     break;
                 }
             }
             return 0;
         case WM_COMMAND:
-            if (HIWORD(wparam) == EN_CHANGE) {
-                if (std::exchange(self->error_, false))
-                    self->Layout(false);
+            if (HIWORD(nWparam) == EN_CHANGE)
+            {
+                if (std::exchange(pSelf->m_bError, false))
+                {
+                    pSelf->Layout(false);
+                }
             }
             return 0;
         case WM_CTLCOLOREDIT:
-            SetTextColor(reinterpret_cast<HDC>(wparam), kTextColor);
-            SetBkColor(reinterpret_cast<HDC>(wparam), kWindowColor);
+            SetTextColor(reinterpret_cast<HDC>(nWparam), kTextColor);
+            SetBkColor(reinterpret_cast<HDC>(nWparam), kWindowColor);
             return reinterpret_cast<LRESULT>(WindowThemeBrush());
         }
-        return DefWindowProcW(window, message, wparam, lparam);
+        return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     }
 };
 } // namespace SLink::ui::detail
