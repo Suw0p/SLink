@@ -118,6 +118,52 @@ struct CompletionCandidateBatch {
     std::vector<Entry> entries;
     std::vector<CompletionValidationTarget> targets;
     std::uint64_t cache_revision{};
+    // 全轮最多32个唯一目标，每次仍只提交5个；无效候选不占后续补足名额。
+    static constexpr std::size_t kMaximumTargets = 32;
+    static constexpr std::size_t kMaximumTargetBytes = 5 * 32768;
+    std::size_t target_bytes{};
+    std::vector<signed char> checked;
+    std::vector<std::chrono::steady_clock::time_point> checked_at;
+    std::chrono::steady_clock::time_point first_checked{}, deadline{};
+    std::vector<std::size_t> NextTargets(bool cache_current = true) {
+        checked.resize(targets.size(), -1);
+        checked_at.resize(targets.size());
+        const auto now = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < checked.size(); ++i)
+            if (checked[i] == 1 && checked_at[i] != std::chrono::steady_clock::time_point{} &&
+                now >= checked_at[i] + std::chrono::seconds(2))
+                checked[i] = 0; // 慢批次不能让过期项占据前五名，也不反复验证同一目标。
+        std::vector<std::size_t> next;
+        std::size_t ready{};
+        for (const auto& entry : entries) {
+            if (entry.from_cache && !cache_current)
+                continue;
+            if (std::ranges::any_of(entry.validation_indices, [&](auto i) {
+                    return i && checked[*i] == 0;
+                }))
+                continue;
+            bool complete = true;
+            for (const auto i : entry.validation_indices)
+                if (i && checked[*i] < 0) {
+                    complete = false;
+                    if (std::ranges::find(next, *i) == next.end()) {
+                        next.push_back(*i);
+                        if (next.size() == 5)
+                            return next;
+                    }
+                }
+            if (complete && ++ready == 5)
+                break;
+        }
+        return next;
+    }
+    std::vector<bool> Validated() const {
+        std::vector<bool> values;
+        values.reserve(checked.size());
+        for (auto value : checked)
+            values.push_back(value == 1);
+        return values;
+    }
     // 同路径且校验语义相同的候选共用一个本轮结果；配额按唯一目标计算，不跨轮缓存。
     // 配额不足会回滚该候选新增的目标；分配异常由查询入口中止整轮，不继续使用此批次。
     bool AddTargets(std::span<const terminal::CompletionPathCandidate> paths,
@@ -125,6 +171,8 @@ struct CompletionCandidateBatch {
         indices = {};
         if (paths.size() > indices.size())
             return false;
+        if (targets.empty())
+            targets.reserve(kMaximumTargets); // 仅路径查询分配；避免扩容搬移路径明文。
         const auto previous_size = targets.size();
         for (std::size_t index = 0; index < paths.size(); ++index) {
             const auto& path = paths[index];
@@ -139,12 +187,15 @@ struct CompletionCandidateBatch {
             const auto found = std::find(targets.begin(), targets.end(), target);
             if (found != targets.end()) {
                 indices[index] = static_cast<std::size_t>(found - targets.begin());
-            } else if (targets.size() < indices.size()) {
+            } else if (targets.size() < kMaximumTargets &&
+                       target.path.size() <= kMaximumTargetBytes - target_bytes) {
                 indices[index] = targets.size();
                 targets.push_back(std::move(target));
+                target_bytes += targets.back().path.size();
             } else {
                 while (targets.size() > previous_size) {
                     auto& text = targets.back().path;
+                    target_bytes -= text.size();
                     if (!text.empty())
                         SecureZeroMemory(text.data(), text.size());
                     targets.pop_back();
@@ -251,6 +302,7 @@ struct PaneSession {
     terminal::HistoryContext history_context;
     bool history_revoked{};
     bool history_query_pending{};
+    bool has_path_suggestions{};
     std::shared_ptr<std::atomic_bool> history_query_cancel;
     std::weak_ptr<int> history_query_lifetime;
     std::uint64_t history_query_serial{};
@@ -787,7 +839,9 @@ struct TerminalSessionController::Impl {
                     command_history && command_history->preferences().enabled &&
                     current->state.load(std::memory_order_acquire) ==
                         PaneConnectionState::Connected) {
-                    InvalidateRelatedValidation(current->profile.id);
+                    // 入队时和新prompt出现时是两个不同边界：rm执行途中，其他标签可能
+                    // 再次验证到旧文件；结束时必须再撤销一次，不能把两次通知合并掉。
+                    InvalidateRelatedValidation(current->profile.id, current->terminal);
                     completion_feedback.Accept(completion_feedback.MakeToken(
                         current->history_context, submitted.directory.path, command));
                     (void)command_history->Record(
@@ -829,11 +883,17 @@ struct TerminalSessionController::Impl {
         }
     }
 
-    void InvalidateRelatedValidation(std::string_view server_id) {
+    void InvalidateRelatedValidation(std::string_view server_id,
+                                     ui::TerminalControl* origin = nullptr) {
         if (completion_validation)
             completion_validation->InvalidateResults(server_id);
         for (auto& pane : sessions) {
             if (pane->profile.id != server_id)
+                continue;
+            // 同服务器的提交仍使路径结果失效，但不能闪掉别的标签已发布的纯命令建议。
+            // 历史仍在查询中时尚不知是否含路径，按保守策略撤销；配置/文件事件无origin。
+            if (origin && pane->terminal != origin && !pane->history_query_pending &&
+                !pane->has_path_suggestions)
                 continue;
             ++pane->validation_generation;
             pane->CancelHistoryQuery();
@@ -841,6 +901,7 @@ struct TerminalSessionController::Impl {
             pane->history_query_pending = false;
             pane->history_query_snapshot.reset();
             pane->terminal->ClearCompletionSuggestion();
+            pane->has_path_suggestions = false;
         }
     }
 
@@ -931,6 +992,7 @@ struct TerminalSessionController::Impl {
         const std::weak_ptr weak_pane = pane.lifetime;
         auto* terminal = pane.terminal;
         std::vector<ui::TerminalControl::CompletionSuggestion> candidates;
+        bool has_paths{};
         candidates.reserve(batch->entries.size());
         for (const auto& entry : batch->entries) {
             if (std::ranges::any_of(entry.validation_indices, [&](const auto index) {
@@ -949,8 +1011,15 @@ struct TerminalSessionController::Impl {
                 std::ranges::any_of(entry.validation_indices, [](const auto index) {
                     return index.has_value();
                 });
-            const auto expires_at = path_candidate ? validated_at + std::chrono::seconds(2)
+            auto entry_checked_at = std::chrono::steady_clock::time_point::max();
+            for (auto i : entry.validation_indices)
+                if (i && *i < batch->checked_at.size())
+                    entry_checked_at = (std::min)(entry_checked_at, batch->checked_at[*i]);
+            if (entry_checked_at == std::chrono::steady_clock::time_point::max())
+                entry_checked_at = validated_at;
+            const auto expires_at = path_candidate ? entry_checked_at + std::chrono::seconds(2)
                                                    : std::chrono::steady_clock::time_point{};
+            has_paths |= path_candidate;
             candidates.emplace_back(
                 owned_suffix->text,
                 [this,
@@ -1027,8 +1096,138 @@ struct TerminalSessionController::Impl {
                 });
             candidates.back().expires_at = expires_at;
         }
+        pane.has_path_suggestions = has_paths;
         terminal->SetCompletionSuggestions(
             std::move(candidates), snapshot->input_revision, snapshot->prefix);
+    }
+
+    // 逐批补足排序靠前的有效候选。每批5目标、整轮32目标，2秒后不再开启新批次。
+    void ContinuePathValidation(PaneSession& pane,
+                                std::uint64_t generation,
+                                std::uint64_t serial,
+                                std::uint64_t revision,
+                                std::uint64_t validation_generation,
+                                std::shared_ptr<ui::TerminalCompletionSnapshot> snapshot,
+                                std::shared_ptr<CompletionCandidateBatch> batch,
+                                std::shared_ptr<int> query_lifetime) {
+        if (!QueryIsCurrent(pane, generation, serial, revision, validation_generation, *snapshot)) {
+            PublishCandidates(pane,
+                              generation,
+                              serial,
+                              revision,
+                              validation_generation,
+                              snapshot,
+                              batch,
+                              {},
+                              true);
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (batch->deadline == std::chrono::steady_clock::time_point{})
+            batch->deadline = now + std::chrono::seconds(2);
+        auto indices =
+            batch->NextTargets(cached_paths && cached_paths->revision() == batch->cache_revision);
+        const bool final = indices.empty() || now >= batch->deadline;
+        PublishCandidates(pane,
+                          generation,
+                          serial,
+                          revision,
+                          validation_generation,
+                          snapshot,
+                          batch,
+                          batch->Validated(),
+                          final,
+                          batch->first_checked);
+        if (final)
+            return;
+        std::vector<CompletionValidationTarget> targets;
+        for (auto i : indices)
+            targets.push_back(batch->targets[i]);
+        const std::weak_ptr weak_controller = callback_lifetime;
+        const std::weak_ptr weak_pane = pane.lifetime;
+        auto* terminal = pane.terminal;
+        const bool accepted = completion_validation->Request(
+            pane.completion_pane_id,
+            {pane.profile, pane.history_context, 0},
+            std::move(targets),
+            [this,
+             weak_controller,
+             weak_pane,
+             terminal,
+             generation,
+             serial,
+             revision,
+             validation_generation,
+             snapshot,
+             batch,
+             query_lifetime,
+             indices = std::move(indices)](auto result) {
+                if (weak_controller.expired() || weak_pane.expired())
+                    return;
+                auto* active = Find(*terminal);
+                if (!active)
+                    return;
+                if (!QueryIsCurrent(
+                        *active, generation, serial, revision, validation_generation, *snapshot)) {
+                    PublishCandidates(*active,
+                                      generation,
+                                      serial,
+                                      revision,
+                                      validation_generation,
+                                      snapshot,
+                                      batch,
+                                      {},
+                                      true);
+                    return;
+                }
+                active->home_query_lifetime.reset();
+                if (result.status && result.valid.size() == indices.size()) {
+                    if (batch->first_checked == std::chrono::steady_clock::time_point{})
+                        batch->first_checked = result.validated_at;
+                    else
+                        batch->first_checked =
+                            (std::min)(batch->first_checked, result.validated_at);
+                    for (std::size_t n = 0; n < indices.size(); ++n) {
+                        batch->checked[indices[n]] = result.valid[n] ? 1 : 0;
+                        batch->checked_at[indices[n]] = result.validated_at;
+                    }
+                    if (!result.verified_home.empty() && result.verified_home.front() == '/' &&
+                        active->completion_home != result.verified_home) {
+                        active->completion_home = std::move(result.verified_home);
+                        terminal->SetCompletionVerifiedHomeDirectory(active->completion_home);
+                    }
+                    ContinuePathValidation(*active,
+                                           generation,
+                                           serial,
+                                           revision,
+                                           validation_generation,
+                                           snapshot,
+                                           batch,
+                                           query_lifetime);
+                } else {
+                    PublishCandidates(*active,
+                                      generation,
+                                      serial,
+                                      revision,
+                                      validation_generation,
+                                      snapshot,
+                                      batch,
+                                      batch->Validated(),
+                                      true,
+                                      batch->first_checked);
+                }
+            });
+        if (!accepted)
+            PublishCandidates(pane,
+                              generation,
+                              serial,
+                              revision,
+                              validation_generation,
+                              snapshot,
+                              batch,
+                              batch->Validated(),
+                              true,
+                              batch->first_checked);
     }
 
     // 补全协调 4/4：合并历史/目录缓存/内置命令，排序去重后执行本轮元数据校验。
@@ -1235,6 +1434,8 @@ struct TerminalSessionController::Impl {
                                 return a.frequency > b.frequency;
                             return a.last_used > b.last_used;
                         });
+                    // 来源已被各自配额限制；一次预留避免增长时反复分配/搬移命令正文。
+                    batch->entries.reserve(inputs.size());
                     std::size_t generic_count{};
                     const auto append = [&](const std::string& candidate,
                                             bool from_cache,
@@ -1283,8 +1484,11 @@ struct TerminalSessionController::Impl {
                             return;
                         else
                             ++generic_count;
-                        batch->entries.push_back(
-                            {candidate, from_cache, validation_indices, feedback});
+                        auto& entry = batch->entries.emplace_back();
+                        entry.command = candidate;
+                        entry.from_cache = from_cache;
+                        entry.validation_indices = validation_indices;
+                        entry.feedback = feedback;
                     };
                     for (const auto& item : inputs)
                         append(*item.command,
@@ -1303,65 +1507,14 @@ struct TerminalSessionController::Impl {
                                           {});
                         return;
                     }
-                    // 普通候选先发布；慢连接只影响依赖远端存在性的路径候选。
-                    PublishCandidates(*current,
-                                      generation,
-                                      serial,
-                                      revision,
-                                      validation_generation,
-                                      snapshot,
-                                      batch,
-                                      {},
-                                      false);
-                    const bool accepted = completion_validation->Request(
-                        current->completion_pane_id,
-                        {current->profile, current->history_context, 0},
-                        batch->targets,
-                        [this,
-                         weak_controller,
-                         weak_pane,
-                         terminal,
-                         generation,
-                         revision,
-                         serial,
-                         validation_generation,
-                         snapshot,
-                         batch,
-                         query_lifetime](auto checked) {
-                            if (weak_controller.expired() || weak_pane.expired())
-                                return;
-                            auto* active = Find(*terminal);
-                            if (!active || active->generation != generation ||
-                                active->history_query_serial != serial)
-                                return;
-                            active->home_query_lifetime.reset();
-                            if (checked.status && !checked.verified_home.empty() &&
-                                checked.verified_home.front() == '/' &&
-                                active->completion_home != checked.verified_home) {
-                                active->completion_home = std::move(checked.verified_home);
-                                terminal->SetCompletionVerifiedHomeDirectory(
-                                    active->completion_home);
-                            }
-                            PublishCandidates(*active,
-                                              generation,
-                                              serial,
-                                              revision,
-                                              validation_generation,
-                                              snapshot,
-                                              batch,
-                                              checked.status ? checked.valid : std::vector<bool>{},
-                                              true,
-                                              checked.validated_at);
-                        });
-                    if (!accepted)
-                        PublishCandidates(*current,
-                                          generation,
-                                          serial,
-                                          revision,
-                                          validation_generation,
-                                          snapshot,
-                                          batch,
-                                          {});
+                    ContinuePathValidation(*current,
+                                           generation,
+                                           serial,
+                                           revision,
+                                           validation_generation,
+                                           snapshot,
+                                           batch,
+                                           query_lifetime);
                 });
             },
             terminal::CommandHistoryService::kMaximumSuggestionCandidates,
@@ -1568,7 +1721,7 @@ struct TerminalSessionController::Impl {
         if (event.origin == ui::TerminalInputOrigin::User &&
             (interrupt || event.bytes.find_first_of("\r\n") != std::string_view::npos)) {
             try {
-                InvalidateRelatedValidation(pane.profile.id);
+                InvalidateRelatedValidation(pane.profile.id, pane.terminal);
             } catch (...) {
                 OutputDebugStringW(
                     L"SLink: input accepted; completion invalidation was deferred.\n");

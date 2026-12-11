@@ -28,7 +28,9 @@ namespace SLink::terminal {
 #ifdef SLINK_HISTORY_TEST_EPILOGUE
 namespace test_hooks {
 void HistoryWorkerEpilogue();
-}
+void HistorySuggestionScanned();
+void HistorySuggestionCacheHit();
+} // namespace test_hooks
 #endif
 namespace {
 using storage::SecureBuffer;
@@ -561,6 +563,22 @@ struct CommandHistoryService::Impl {
     Clock::time_point deadline{Clock::time_point::max()};
     Clock::time_point retry_not_before{Clock::time_point::min()};
     Clock::time_point cleanup_deadline{Clock::time_point::max()};
+    // 查询缓存仅由历史线程访问；保留原始密文行和加密前缀，不常驻命令明文。
+    struct SuggestionCache {
+        std::string scope, query;
+        Cipher prefix;
+        std::vector<Row> rows;
+        std::size_t limit{}, bytes{};
+        bool complete{};
+        std::uint64_t epoch{}, sequence{};
+        sqlite3_int64 sql_changes{};
+        Clock::time_point created;
+    };
+    std::vector<SuggestionCache> suggestion_cache;
+    static constexpr std::size_t kSuggestionCacheBytes = 256 * 1024;
+    void ClearSuggestionCache() noexcept {
+        std::vector<SuggestionCache>{}.swap(suggestion_cache);
+    }
 
     ~Impl() {
         // 工厂后续分配失败时，也先停止线程，再销毁数据库与密钥。
@@ -647,6 +665,7 @@ struct CommandHistoryService::Impl {
         workers.clear();
     }
     void Finalize() {
+        ClearSuggestionCache();
         if (!db)
             return;
         SensitiveOperationScope sensitive;
@@ -697,6 +716,7 @@ struct CommandHistoryService::Impl {
                     // 只在SQLite唯一所有者线程回收pager；释放之后重新检查队列，
                     // 与同时到来的请求形成屏障，绝不遗失已接受的工作。
                     lock.unlock();
+                    ClearSuggestionCache();
                     sqlite3_exec(db, "PRAGMA shrink_memory", nullptr, nullptr, nullptr);
                     sqlite3_db_release_memory(db);
                     lock.lock();
@@ -1011,6 +1031,7 @@ struct CommandHistoryService::Impl {
         }
     }
     void Accept(CommandHistoryItem item, bool persistent) {
+        ClearSuggestionCache(); // 入队sequence可先于FIFO中的本次写入变化；写入边界仍须撤销。
         ItemWiper item_wiper{item};
         if (storage_paused)
             throw std::runtime_error("history storage paused");
@@ -1096,9 +1117,63 @@ struct CommandHistoryService::Impl {
                                                 const std::string& prefix,
                                                 std::size_t limit,
                                                 const SuggestionCancellation& cancellation) {
+        if (storage_paused)
+            throw std::runtime_error("history storage paused");
         std::vector<CommandHistoryItem> results;
         ItemsWiper result_wiper{results};
         SecureBuffer scratch;
+        std::vector<std::string> namespaces;
+        std::string scope;
+        for (const auto& context : contexts) {
+            namespaces.push_back(Namespace(key.bytes(), context));
+            scope += namespaces.back(); // 每项固定64字符，分区顺序也属于查询身份。
+        }
+        scope = Digest(queue_key.bytes(), "suggestion-scope-v1", {scope, cwd});
+        const auto query = Digest(queue_key.bytes(), "suggestion-query-v1", {scope, prefix});
+        std::uint64_t current_epoch{}, current_sequence{};
+        {
+            std::lock_guard lock(mutex);
+            current_epoch = epoch;
+            current_sequence = sequence;
+        }
+        std::erase_if(suggestion_cache, [&](const auto& cached) {
+            return cached.epoch != current_epoch || cached.sequence != current_sequence ||
+                   cached.sql_changes != sqlite3_total_changes64(db) ||
+                   Clock::now() - cached.created >= std::chrono::seconds(5);
+        });
+        for (const auto& cached : suggestion_cache) {
+            if (cached.scope != scope || cached.limit < limit)
+                continue;
+            bool reusable = cached.query == query;
+            if (!reusable && cached.complete) {
+                auto prior = Decrypt(queue_key.bytes(), cached.prefix, "suggestion-prefix-v1");
+                reusable = prior && prefix.starts_with(std::string_view(
+                                        reinterpret_cast<const char*>(prior->bytes().data()),
+                                        cached.prefix.bytes.size() - 16));
+            }
+            if (!reusable)
+                continue;
+            for (const auto& row : cached.rows) {
+                if (IsCancelled(cancellation))
+                    return {};
+                auto item = Decode(row, scratch);
+                if (!item)
+                    continue;
+                ItemWiper wipe{*item};
+                if (item->command.starts_with(prefix) && item->command != prefix &&
+                    results.size() < limit)
+                    results.push_back(std::move(*item));
+            }
+#ifdef SLINK_HISTORY_TEST_EPILOGUE
+            test_hooks::HistorySuggestionCacheHit();
+#endif
+            result_wiper.active = false;
+            return results;
+        }
+#ifdef SLINK_HISTORY_TEST_EPILOGUE
+        test_hooks::HistorySuggestionScanned();
+#endif
+        bool truncated{};
         const auto better = [&cwd](const CommandHistoryItem& a, const CommandHistoryItem& b) {
             if (!cwd.empty() && (a.cwd == cwd) != (b.cwd == cwd))
                 return a.cwd == cwd;
@@ -1139,15 +1214,24 @@ struct CommandHistoryService::Impl {
                                                return existing.command == item->command;
                                            })
                             : results.end();
-                    if (duplicate != results.end()) {
+                    const bool replaced = duplicate != results.end();
+                    if (replaced) {
                         if (!better(*item, *duplicate))
                             return;
                         Wipe(*duplicate);
                         *duplicate = std::move(*item);
                     } else
                         results.push_back(std::move(*item));
-                    std::sort(results.begin(), results.end(), better);
+                    // 固定小候选集按插入顺序调整，不为每条命中重新全排序。
+                    for (std::size_t i = results.size();
+                         i > 1 && better(results[i - 1], results[i - 2]);
+                         --i)
+                        std::swap(results[i - 1], results[i - 2]);
+                    // 替换跨分区重复项可能改变中间位置；只有这条路径需要完整排序。
+                    if (replaced)
+                        std::sort(results.begin(), results.end(), better);
                     if (results.size() > limit) {
+                        truncated = true;
                         Wipe(results.back());
                         results.pop_back();
                     }
@@ -1157,6 +1241,45 @@ struct CommandHistoryService::Impl {
             if (!completed)
                 return {}; // result_wiper 擦除取消前已收集的有界候选。
         }
+        // 缓存失败只降级本轮复用，不能丢弃已经找到的建议。
+        try {
+            SuggestionCache cached;
+            cached.scope = scope;
+            cached.query = query;
+            cached.limit = limit;
+            cached.complete = !truncated;
+            cached.epoch = current_epoch;
+            cached.sequence = current_sequence;
+            cached.sql_changes = sqlite3_total_changes64(db);
+            cached.created = Clock::now();
+            cached.prefix = Encrypt(queue_key.bytes(),
+                                    std::as_bytes(std::span(prefix.data(), prefix.size())),
+                                    "suggestion-prefix-v1");
+            cached.rows.reserve(results.size());
+            cached.bytes = sizeof(SuggestionCache) + cached.scope.capacity() +
+                           cached.query.capacity() + cached.prefix.bytes.capacity() +
+                           cached.rows.capacity() * sizeof(Row);
+            for (const auto& item : results) {
+                auto row = runtime.find(item.id);
+                auto saved = row != runtime.end() ? std::optional<Row>(row->second) : Get(item.id);
+                if (!saved)
+                    throw std::runtime_error("history cache row unavailable");
+                cached.bytes += saved->cipher.bytes.capacity() + saved->id.capacity() +
+                                saved->ns.capacity() + saved->server.capacity() + 3;
+                if (cached.bytes > kSuggestionCacheBytes)
+                    throw std::length_error("history query cache budget");
+                cached.rows.push_back(std::move(*saved));
+            }
+            std::size_t bytes = cached.bytes;
+            for (const auto& old : suggestion_cache)
+                bytes += old.bytes;
+            while (!suggestion_cache.empty() &&
+                   (suggestion_cache.size() >= 4 || bytes > kSuggestionCacheBytes)) {
+                bytes -= suggestion_cache.front().bytes;
+                suggestion_cache.erase(suggestion_cache.begin());
+            }
+            suggestion_cache.push_back(std::move(cached));
+        } catch (...) {}
         result_wiper.active = false;
         return results;
     }
@@ -1781,6 +1904,7 @@ bool CommandHistoryService::Delete(std::vector<std::string> ids, StatusCallback 
             impl_->tombstones[id] = impl_->sequence;
         impl_->jobs.emplace_back(
             [impl = impl_.get(), ids = std::move(ids), done = std::move(done)]() mutable {
+                impl->ClearSuggestionCache();
                 StorageStatus status;
                 try {
                     Sql(impl->db, "BEGIN IMMEDIATE");
@@ -1838,6 +1962,7 @@ bool CommandHistoryService::ClearContexts(std::optional<std::vector<HistoryConte
             ++impl_->policy_epoch;
         impl_->jobs.emplace_back(
             [impl = impl_.get(), contexts = std::move(contexts), done = std::move(done)]() mutable {
+                impl->ClearSuggestionCache();
                 StorageStatus status;
                 try {
                     if (!contexts)

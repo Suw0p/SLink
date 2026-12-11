@@ -1,6 +1,8 @@
 // 补全校验调度：只管理请求代次、身份隔离、连接限额与工作线程，不直接操作 SSH/SFTP。
 #include "app/completion_validation_service.hpp"
 
+#include <sodium.h>
+
 #include <Windows.h>
 #include <algorithm>
 #include <array>
@@ -65,6 +67,11 @@ struct CompletionValidationService::Impl {
         std::shared_ptr<std::atomic_bool> cancellation{std::make_shared<std::atomic_bool>(false)};
     };
     struct Slot {
+        struct CachedResult {
+            std::array<unsigned char, 32> digest{};
+            bool valid{};
+            Clock::time_point checked;
+        };
         std::string key;
         std::string server_id;
         bool busy{};
@@ -72,6 +79,9 @@ struct CompletionValidationService::Impl {
         std::shared_ptr<std::atomic_bool> active_cancellation;
         Clock::time_point last_used{Clock::now()};
         std::unique_ptr<ICompletionMetadataConnection> connection;
+        // 每连接最多64项，仅存临时加盐摘要，不保存路径明文。代次防止失效后的迟到回填。
+        std::vector<CachedResult> results;
+        std::uint64_t results_generation{};
     };
     struct Client {
         std::string key;
@@ -99,6 +109,7 @@ struct CompletionValidationService::Impl {
         std::unordered_map<std::string, std::shared_ptr<Slot>> slots;
         std::unordered_map<std::string, Clock::time_point> cooldown;
         std::unordered_set<std::string> retiring_keys;
+        std::array<unsigned char, 32> cache_salt{};
     };
 
     struct WorkerSignal {
@@ -169,6 +180,7 @@ struct CompletionValidationService::Impl {
         state->dispatcher = std::move(dispatcher);
         state->factory = std::move(factory);
         state->options = options;
+        randombytes_buf(state->cache_salt.data(), state->cache_salt.size());
         // 创建std::thread之后不得再因registry扩容失败而析构joinable临时对象。
         workers.reserve(options.maximum_connections);
     }
@@ -377,13 +389,83 @@ struct CompletionValidationService::Impl {
                     }
                     if (slot->connection && !IsCancelled(request->cancellation)) {
                         result.verified_home = slot->connection->verified_home();
-                        auto checked =
-                            slot->connection->Validate(request->targets,
-                                                       Clock::now() + state->options.query_timeout,
-                                                       request->cancellation);
+                        // 连续输入及其他标签的同路径请求只复用很短的已完成元数据结果。
+                        // 时间戳保持原值，命中缓存不能把原来的两秒接受期限向后续期。
+                        std::vector<CompletionValidationTarget> missing;
+                        std::vector<std::size_t> indices;
+                        std::vector<std::array<unsigned char, 32>> digests;
+                        std::vector<bool> values(request->targets.size());
+                        auto oldest = Clock::time_point::max();
+                        std::uint64_t cache_generation{};
+                        for (const auto& target : request->targets) {
+                            std::array<unsigned char, 32> digest{};
+                            crypto_generichash_state hash;
+                            crypto_generichash_init(&hash,
+                                                    state->cache_salt.data(),
+                                                    state->cache_salt.size(),
+                                                    digest.size());
+                            crypto_generichash_update(
+                                &hash,
+                                reinterpret_cast<const unsigned char*>(target.path.data()),
+                                target.path.size());
+                            const unsigned char semantics[]{
+                                static_cast<unsigned char>(target.expected_kind),
+                                static_cast<unsigned char>(target.allow_directory),
+                                static_cast<unsigned char>(target.requirement)};
+                            crypto_generichash_update(&hash, semantics, sizeof(semantics));
+                            crypto_generichash_final(&hash, digest.data(), digest.size());
+                            digests.push_back(digest);
+                        }
+                        {
+                            std::scoped_lock lock(state->mutex);
+                            cache_generation = slot->results_generation;
+                            const auto now = Clock::now();
+                            std::erase_if(slot->results, [now](const auto& item) {
+                                return now - item.checked >= (item.valid ? 500ms : 250ms);
+                            });
+                            for (std::size_t i = 0; i < request->targets.size(); ++i) {
+                                const auto found = std::ranges::find(
+                                    slot->results, digests[i], &Slot::CachedResult::digest);
+                                if (found != slot->results.end()) {
+                                    values[i] = found->valid;
+                                    oldest = (std::min)(oldest, found->checked);
+                                } else {
+                                    missing.push_back(request->targets[i]);
+                                    indices.push_back(i);
+                                }
+                            }
+                        }
+                        auto checked = missing.empty() && !request->targets.empty()
+                                           ? Result<std::vector<bool>>(std::vector<bool>{})
+                                           : slot->connection->Validate(
+                                                 missing,
+                                                 Clock::now() + state->options.query_timeout,
+                                                 request->cancellation);
+                        if (checked && checked.value().size() == indices.size()) {
+                            const auto checked_at = Clock::now();
+                            if (!indices.empty() || request->targets.empty())
+                                oldest = (std::min)(oldest, checked_at);
+                            std::scoped_lock lock(state->mutex);
+                            for (std::size_t n = 0; n < indices.size(); ++n) {
+                                const auto i = indices[n];
+                                values[i] = checked.value()[n];
+                                if (cache_generation == slot->results_generation &&
+                                    !slot->invalidated && !request->stale->load() &&
+                                    !IsCancelled(request->cancellation)) {
+                                    if (slot->results.size() == 64)
+                                        slot->results.erase(slot->results.begin());
+                                    try {
+                                        slot->results.push_back(
+                                            {digests[i], values[i], checked_at});
+                                    } catch (...) {
+                                    } // 可选复用失败不能撤销已经成功的本次元数据结果。
+                                }
+                            }
+                            checked = std::move(values);
+                        }
                         if (checked && checked.value().size() == request->targets.size()) {
                             result.valid = std::move(checked).value();
-                            result.validated_at = Clock::now();
+                            result.validated_at = oldest;
                             result.status = Status::ok();
                         } else if (!checked)
                             result.status = checked.status();
@@ -781,6 +863,8 @@ CompletionValidationService::Diagnostics CompletionValidationService::Diagnostic
     result.pending_requests = impl_->state->pending.size();
     result.clients = impl_->state->clients.size();
     result.latest_requests = impl_->state->latest.size();
+    for (const auto& [key, slot] : impl_->state->slots)
+        result.cached_results += slot->results.size();
     return result;
 }
 
@@ -800,6 +884,11 @@ void CompletionValidationService::Cancel(std::uint64_t pane_id) noexcept {
 void CompletionValidationService::InvalidateResults(std::string_view server_id) noexcept {
     const auto state = impl_->state;
     std::scoped_lock lock(state->mutex);
+    for (auto& [key, slot] : state->slots)
+        if (slot->server_id == server_id) {
+            ++slot->results_generation;
+            std::vector<Impl::Slot::CachedResult>{}.swap(slot->results);
+        }
     for (const auto& [pane, latest] : state->latest) {
         const auto client = state->clients.find(pane);
         if (client != state->clients.end() && client->second.server_id == server_id)

@@ -432,7 +432,7 @@ struct ClientCommandTracker::Impl {
         if (identity.empty())
             identity = std::move(candidate.identity);
         if (!pending_report_directory.empty()) {
-            if (MatchesReportHost(identity, pending_report_host))
+            if (pending_report_host.empty() || MatchesReportHost(identity, pending_report_host))
                 (void)directory.ObserveReportedDirectory(pending_report_directory);
             Wipe(pending_report_host);
             Wipe(pending_report_directory);
@@ -820,9 +820,38 @@ void ClientCommandTracker::SetVerifiedHomeDirectory(std::string_view home) {
 bool ClientCommandTracker::ObserveWorkingDirectoryReport(std::string_view host,
                                                          std::string_view path) {
     auto& current = *impl_;
-    if (current.identity_changed || !ValidReportHost(host) ||
+    if (current.identity_changed || (!host.empty() && !ValidReportHost(host)) ||
         !IsValidReportedWorkingDirectory(path))
         return false;
+    // 无hostname的OSC633/1337只能依附已确认身份；输出中途收到时等下一次空prompt，
+    // 不能利用报告建立新身份、恢复sudo后的home资格或解除身份切换锁。
+    if (host.empty()) {
+        if (current.identity.empty())
+            return false;
+        if (current.state == Impl::State::Editing &&
+            (!current.confirmed || !current.text.empty())) {
+            // 输入期的上报描述提交前的目录，不得在命令结束后重放，否则迟到的
+            // “/work”会覆盖随后cd sub推演出的“/work/sub”。矛盾时只撤销旧目录，
+            // 保留普通输入/回显跟踪；等待执行后的报告或新prompt重新建立目录。
+            auto normalized = path;
+            while (normalized.size() > 1 && normalized.back() == '/')
+                normalized.remove_suffix(1);
+            if (current.directory.snapshot().path != normalized)
+                current.directory.Invalidate();
+            Wipe(current.pending_report_host);
+            Wipe(current.pending_report_directory);
+            ++current.revision;
+            return true;
+        }
+        if (current.state != Impl::State::Editing || !current.confirmed || !current.text.empty()) {
+            std::string next(path);
+            Wipe(current.pending_report_host);
+            Wipe(current.pending_report_directory);
+            current.pending_report_directory.swap(next);
+            ++current.revision;
+            return true;
+        }
+    }
     if (current.identity.empty()) {
         std::string new_host(host), new_directory(path);
         Wipe(current.pending_report_host);
@@ -832,9 +861,12 @@ bool ClientCommandTracker::ObserveWorkingDirectoryReport(std::string_view host,
         ++current.revision;
         return true;
     }
-    if (!MatchesReportHost(current.identity, host) ||
+    if ((!host.empty() && !MatchesReportHost(current.identity, host)) ||
         !current.directory.ObserveReportedDirectory(path))
         return false;
+    // 新的即时报告已经生效，不能让更早暂存的报告在下一prompt反向覆盖它。
+    Wipe(current.pending_report_host);
+    Wipe(current.pending_report_directory);
     ++current.revision;
     return true;
 }

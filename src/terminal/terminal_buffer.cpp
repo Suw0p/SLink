@@ -279,6 +279,49 @@ bool ParseWorkingDirectoryReport(std::string_view url, TerminalEvent& event) {
     return true;
 }
 
+// 兼容远端已启用的VS Code/iTerm2目录声明，不发送或安装shell integration脚本。
+// https://code.visualstudio.com/docs/terminal/shell-integration
+bool ParsePropertyDirectoryReport(std::string_view value, TerminalEvent& event) {
+    constexpr std::string_view vscode = "633;P;Cwd=";
+    constexpr std::string_view iterm = "1337;CurrentDir=";
+    const bool escaped = value.starts_with(vscode);
+    if (!escaped && !value.starts_with(iterm))
+        return false;
+    value.remove_prefix(escaped ? vscode.size() : iterm.size());
+    if (escaped)
+        value = value.substr(0, value.find(';')); // 可选nonce不是本客户端签发的，不能当认证。
+    if (value.empty() || value.size() > 32768)
+        return false;
+    std::string path;
+    const auto hex = [](char c) {
+        return c >= '0' && c <= '9'   ? c - '0'
+               : c >= 'a' && c <= 'f' ? c - 'a' + 10
+               : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                      : -1;
+    };
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        char c = value[i];
+        if (escaped && c == '\\') {
+            if (++i == value.size())
+                return false;
+            if (value[i] == '\\')
+                c = '\\';
+            else if (value[i] == 'x' && i + 2 < value.size() && hex(value[i + 1]) >= 0 &&
+                     hex(value[i + 2]) >= 0) {
+                c = static_cast<char>(hex(value[i + 1]) * 16 + hex(value[i + 2]));
+                i += 2;
+            } else
+                return false;
+        }
+        path.push_back(c);
+    }
+    if (path.empty() || path.front() != '/' || path.starts_with("//") || !SafeCwdUtf8(path))
+        return false;
+    event.type = TerminalEventType::WorkingDirectoryReport;
+    event.reported_directory = std::move(path);
+    return true;
+}
+
 std::size_t CodepointWidth(char32_t codepoint) noexcept {
     if (codepoint == 0) {
         return 0;
@@ -1028,6 +1071,14 @@ struct TerminalBuffer::Impl {
     }
 
     void HandleOsc(std::string_view value) {
+        if (value.starts_with("633;P;Cwd=") || value.starts_with("1337;CurrentDir=")) {
+            try {
+                TerminalEvent event;
+                if (event_callback && ParsePropertyDirectoryReport(value, event))
+                    event_callback(event);
+            } catch (...) {} // 非必需元数据不能中断正常字符/控制序列的处理。
+            return;
+        }
         if (value.starts_with("7;")) {
             try {
                 if (event_callback) {

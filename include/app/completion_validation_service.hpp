@@ -106,6 +106,7 @@ private:
         std::size_t running_workers{}, registered_threads{}, connections{}, retiring{};
         std::size_t pending_requests{}, clients{}, latest_requests{};
         std::size_t native_finished_threads{};
+        std::size_t cached_results{};
     };
     [[nodiscard]] Diagnostics DiagnosticsForTests() const;
     struct Impl;

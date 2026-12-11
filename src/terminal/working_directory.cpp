@@ -429,7 +429,9 @@ enum class KnownPathCommand {
     Grep,
     Head,
     Tail,
-    Less
+    Less,
+    WordCount,
+    Stat
 };
 
 KnownPathCommand KnownCommand(std::string_view word) noexcept {
@@ -437,24 +439,22 @@ KnownPathCommand KnownCommand(std::string_view word) noexcept {
         word.remove_prefix(9);
     else if (word.starts_with("/bin/"))
         word.remove_prefix(5);
-    if (word == "cat")
-        return KnownPathCommand::Cat;
-    if (word == "mkdir")
-        return KnownPathCommand::Mkdir;
-    if (word == "touch")
-        return KnownPathCommand::Touch;
-    if (word == "cp")
-        return KnownPathCommand::Copy;
-    if (word == "mv")
-        return KnownPathCommand::Move;
-    if (word == "grep")
-        return KnownPathCommand::Grep;
-    if (word == "head")
-        return KnownPathCommand::Head;
-    if (word == "tail")
-        return KnownPathCommand::Tail;
-    if (word == "less")
-        return KnownPathCommand::Less;
+    // 按语法家族注册；新增命令必须明确参数角色，不能把任意裸参数猜成路径。
+    constexpr std::pair<std::string_view, KnownPathCommand> commands[]{
+        {"cat", KnownPathCommand::Cat},
+        {"mkdir", KnownPathCommand::Mkdir},
+        {"touch", KnownPathCommand::Touch},
+        {"cp", KnownPathCommand::Copy},
+        {"mv", KnownPathCommand::Move},
+        {"grep", KnownPathCommand::Grep},
+        {"head", KnownPathCommand::Head},
+        {"tail", KnownPathCommand::Tail},
+        {"less", KnownPathCommand::Less},
+        {"wc", KnownPathCommand::WordCount},
+        {"stat", KnownPathCommand::Stat}};
+    for (const auto& [name, kind] : commands)
+        if (word == name)
+            return kind;
     return KnownPathCommand::None;
 }
 
@@ -465,6 +465,66 @@ struct LiteralArgument {
 
 std::vector<CompletionPathCandidate> UnsupportedTargets() {
     return {{CompletionPathKind::Unsupported, {}, false}};
+}
+
+// wc/stat共享“选项值不是文件、其余操作数必须存在”的家族；仅支持GNU常用字面语法。
+std::vector<CompletionPathCandidate>
+AnalyzeSimpleReadTargets(const LiteralWords& words,
+                         KnownPathCommand command,
+                         const WorkingDirectorySnapshot& directory,
+                         std::string_view home) {
+    std::vector<CompletionPathCandidate> targets;
+    if (words.words[0].find('/') != std::string::npos)
+        targets.push_back(AnalyzeParsedPathCandidate(words, directory, home, false));
+    bool ended{};
+    const bool stat = command == KnownPathCommand::Stat;
+    for (std::size_t i = 1; i < words.count; ++i) {
+        const auto word = words.arguments[i];
+        if (!ended && word == "--") {
+            ended = true;
+            continue;
+        }
+        if (!ended && word.size() > 1 && word.front() == '-') {
+            if (word == "--help" || word == "--version")
+                return targets; // 不读取操作数，但显式程序路径仍须存在。
+            if (word.starts_with("--")) {
+                const auto equal = word.find('=');
+                const auto name = word.substr(0, equal);
+                const bool takes_value =
+                    stat && (name == "--format" || name == "--printf" || name == "--cached");
+                if (takes_value) {
+                    if (equal == word.npos && ++i == words.count)
+                        return UnsupportedTargets();
+                } else if (equal != word.npos ||
+                           (stat ? (name != "--dereference" && name != "--file-system" &&
+                                    name != "--terse")
+                                 : (name != "--bytes" && name != "--chars" && name != "--lines" &&
+                                    name != "--max-line-length" && name != "--words")))
+                    return UnsupportedTargets();
+            } else {
+                for (std::size_t n = 1; n < word.size(); ++n) {
+                    if (stat && word[n] == 'c') {
+                        if (n + 1 == word.size() && ++i == words.count)
+                            return UnsupportedTargets();
+                        break; // -c后余下字节或下一个词均为格式字符串，不校验为文件。
+                    }
+                    if ((stat ? std::string_view("Lft") : std::string_view("cmlLw"))
+                            .find(word[n]) == std::string_view::npos)
+                        return UnsupportedTargets();
+                }
+            }
+            continue;
+        }
+        if (!stat && word == "-")
+            continue; // wc的标准输入，不是cwd下的“-”文件。
+        if (word.empty() || targets.size() == kMaximumCompletionPathTargets)
+            return UnsupportedTargets();
+        targets.push_back(
+            {CompletionPathKind::FileArgument,
+             Resolve(word, directory, home, words.argument_home[i]).value_or(std::string{}),
+             word.front() != '/' && !(words.argument_home[i] && word.front() == '~')});
+    }
+    return targets;
 }
 
 // 只读工具也不能把所有参数都当路径：grep 的首个操作数通常是模式，而 -n/-c 等
@@ -735,6 +795,8 @@ AnalyzeKnownCommandTargets(const LiteralWords& words,
         return {};
     if (words.count > words.arguments.size())
         return UnsupportedTargets();
+    if (command == KnownPathCommand::WordCount || command == KnownPathCommand::Stat)
+        return AnalyzeSimpleReadTargets(words, command, directory, home);
     if (command == KnownPathCommand::Grep || command == KnownPathCommand::Head ||
         command == KnownPathCommand::Tail || command == KnownPathCommand::Less)
         return AnalyzeReadCommandTargets(words, command, directory, home, known_path_argument);

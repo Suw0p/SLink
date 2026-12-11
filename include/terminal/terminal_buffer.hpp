@@ -212,7 +212,8 @@ struct TerminalEvent {
     TerminalEventType type{TerminalEventType::Osc52ClipboardRequest};
     std::string selection;
     std::string encoded_data;
-    // OSC 7 的只读声明，不是本地主机文件 URL，更不能改变已验证 SSH 身份。
+    // OSC7/633/1337的被动声明，不是本地文件URL，更不能改变SSH身份。
+    // 633/1337没有hostname，reported_host为空；调用方必须依附已确认的prompt身份。
     std::string reported_host;
     std::string reported_directory;
 };
