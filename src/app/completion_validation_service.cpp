@@ -236,6 +236,7 @@ struct CompletionValidationService::Impl
         {
             return;
         }
+        // 工作完成到 UI 消费之间仍可能换目录、关闭标签或发起新查询，投递后必须再次验代。
         const std::weak_ptr tWeak = pState;
         try
         {

@@ -181,6 +181,8 @@ struct OriginalDocumentText
     TextEncoding encoding{TextEncoding::Utf8};
 };
 
+// 文档同时拥有当前文本、保存基线和恢复缓存；不拥有 UI，访问由控制器按服务器队列串行化。
+// 返回的文本引用不能跨越内容更新或冷文档回收保存；异步传递应使用 SharedText 快照。
 class RemoteDocument
 {
 public:
@@ -209,7 +211,8 @@ public:
     // 打开时的远端修订基线全部保留，下一次保存仍会执行冲突检查。
     EditorStatus RebindEndpoint(std::shared_ptr<transfer::IFileEndpoint> endpoint);
 
-    // UI 每次编辑后调用（可在 UI 层防抖），同步更新程序目录内的恢复缓存及 dirty 元数据。
+    // 由控制器将 UI 编辑快照排入后台后调用，同步更新恢复缓存及 dirty 元数据；
+    // 本方法可能执行文件 I/O，不应直接放在窗口消息处理路径中。
     EditorStatus UpdateText(std::string utf8_or_original_bytes, std::optional<TextEncoding> encoding = std::nullopt);
     EditorResult<SaveResult> Save(SaveMode mode = SaveMode::CheckForConflict);
     // 在同一端点内原子写入另一个 URI。成功后同时更新文档 URI 和恢复缓存标识。

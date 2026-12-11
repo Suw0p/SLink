@@ -280,6 +280,7 @@ struct EditorWorkScheduler::Impl
                     const auto tNow = std::chrono::steady_clock::now();
                     auto tRunnable = m_arWork.end();
                     std::optional<std::chrono::steady_clock::time_point> tNextDue;
+                    // 只从当前可用 lane 中选最早到期项；同服务器串行，其他服务器不被其占锁阻塞。
                     for (auto tItem = m_arWork.begin(); tItem != m_arWork.end(); ++tItem)
                     {
                         if (!LaneAvailable(tItem->m_sLane))
@@ -345,6 +346,7 @@ struct EditorWorkScheduler::Impl
             }
             try
             {
+                // 业务 I/O 不持调度锁；任务失败也必须释放 lane，让后续保存/关闭继续运行。
                 tAction();
             }
             catch (...)

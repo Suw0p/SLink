@@ -1467,6 +1467,7 @@ struct EditorController::Impl
         }
     }
 
+    // 重连仅替换连接端点，不重载文档内容；未保存文本与原始保存基线必须保留。
     void RebindEndpoint(std::string sServerId, std::shared_ptr<transfer::IFileEndpoint> pEndpoint)
     {
         if (GetCurrentThreadId() != m_nUiThreadId)
@@ -2474,6 +2475,8 @@ struct EditorController::Impl
         ::SLink::ui::ShowMessageDialog(m_tPage.hwnd(), sMessage.c_str(), L"远端差异", MB_OK | MB_ICONINFORMATION);
     }
 
+    // 后台按用户决策分别处理丢弃、保存和保留草稿；保存冲突/失败不能强制关闭标签。
+    // bClose=false 用于退出预检，只完成内容处理，待所有文档决策成功后统一关闭。
     static editor::EditorStatus CompleteClose(TPendingClose &tPending, bool bClose = true)
     try
     {

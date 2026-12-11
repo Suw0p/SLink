@@ -156,6 +156,7 @@ std::vector<TransferFileRow> PrepareDirectoryRows(const transfer::FileUri &tLoca
         {
             continue;
         }
+        // 行快照有独立显示上限，避免巨大目录一次占满 UI 内存；不限制传输任务扫描。
         if (arRows.size() >= 100000)
         {
             break;
@@ -191,6 +192,7 @@ std::vector<TransferFileRow> PrepareDirectoryRows(const transfer::FileUri &tLoca
         tRow.owner = FromUtf8(tEntry.stat.owner);
         arRows.push_back(std::move(tRow));
     }
+    // 上级目录是导航入口，不参与普通文件排序，始终固定在首行。
     const std::size_t nSortBegin = !arRows.empty() && arRows.front().name == L".." ? 1 : 0;
     std::stable_sort(arRows.begin() + static_cast<std::ptrdiff_t>(nSortBegin),
                      arRows.end(),

@@ -36,6 +36,7 @@ public:
     {
         return {data_, size_};
     }
+    // 只清零内容，容量与锁页分配继续有效；释放由析构或移动赋值负责。
     void clear() noexcept;
 
 private:

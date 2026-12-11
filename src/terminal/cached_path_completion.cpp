@@ -696,6 +696,7 @@ struct CachedPathCompletion::Impl
         return tResult;
     }
 
+    // 目录快照是短期提示依据，不是文件存在性承诺；过期后递增修订号使旧候选失效。
     void Prune(TimePoint tNow) const
     {
         for (auto &[key, session] : m_arSessions)

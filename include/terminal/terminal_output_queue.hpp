@@ -44,6 +44,7 @@ public:
     {
         std::size_t bytes{}, blocks{}, capacity_bytes{};
     };
+    // accepted 只表示接收成功；notify 表示调用方需要承担本轮 UI 唤醒责任。
     struct Admission
     {
         bool accepted{}, notify{};
@@ -56,6 +57,7 @@ public:
 
     Admission Push(Kind kind, std::string_view bytes);
     Admission ChangeEncoding(TerminalEncoding encoding, bool enqueue_event = true);
+    // 一次最多提取 kParseBytes；字节块可拆分，但编码事件仍保持相对顺序。
     bool Take(Item &item, bool &overflow);
     bool Finish();
     void NotificationFailed() noexcept;

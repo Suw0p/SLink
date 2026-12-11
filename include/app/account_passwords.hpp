@@ -14,6 +14,7 @@ namespace SLink::app
 storage::StorageResult<storage::SecureBuffer>
 ReadAccountPassword(storage::ApplicationRepository &repository, storage::Vault &vault, const std::string &server_id);
 
+// 模态查看窗口借用仓储和 Vault；两者必须存活到窗口关闭。明文不得写入日志或普通设置。
 void ShowAccountPasswordsDialog(HWND owner, storage::ApplicationRepository &repository, storage::Vault &vault);
 
 } // namespace SLink::app

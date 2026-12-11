@@ -42,6 +42,7 @@ bool TransferPaneHistory::Navigate(const bool bForward, const Request &tRequest)
     {
         return false;
     }
+    // 请求回调可能同步触发 Record；临时标记阻止把后退/前进再次记成新导航。
     m_bReplaying = true;
     bool bRequested{};
     try
@@ -54,6 +55,7 @@ bool TransferPaneHistory::Navigate(const bool bForward, const Request &tRequest)
         throw;
     }
     m_bReplaying = false;
+    // 仅当请求被接受才提交游标；拒绝或抛异常时保留原历史位置。
     if (bRequested)
     {
         m_nIndex = nTarget;

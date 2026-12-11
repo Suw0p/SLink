@@ -27,6 +27,7 @@ struct TFileClipboardApi
     decltype(&DragQueryFileW) m_tQuery{&DragQueryFileW};
 };
 
+// 仅 SetClipboardData 成功才转交内存所有权；失败路径仍由本函数释放。
 bool CopyFilePathsToClipboard(HWND hOwner,
                               std::span<const std::wstring> arPaths,
                               const TFileClipboardApi &tApi = {}) noexcept;

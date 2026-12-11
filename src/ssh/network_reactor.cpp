@@ -347,6 +347,7 @@ public:
             const auto tWaitMs =
                 static_cast<int>(std::min<std::int64_t>(tRemaining.count(), std::numeric_limits<int>::max()));
 
+            // 同时等待网络与本地唤醒，取消/新输入不必等网络超时才能被工作线程处理。
             WSAPOLLFD tDescriptors[2]{};
             tDescriptors[0].fd = tSocketValue;
             if (tDirections == WaitDirection::none || has_direction(tDirections, WaitDirection::read))

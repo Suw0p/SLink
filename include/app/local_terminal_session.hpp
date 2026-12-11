@@ -21,6 +21,7 @@ namespace SLink::app
 class LocalTerminalSession final
 {
 public:
+    // 借用终端控件；必须先 Stop/销毁会话，再销毁接收输出的控件。
     explicit LocalTerminalSession(ui::TerminalControl &terminal);
     ~LocalTerminalSession();
 

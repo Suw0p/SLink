@@ -23,6 +23,7 @@ struct TransferSurfaceTab
     bool selected{};
 };
 
+// tab_indexes 引用同一次布局快照中的 tabs，而不是端点 ID 或窗口句柄。
 struct TransferSurfaceGroup
 {
     RECT bounds{};
@@ -58,6 +59,7 @@ struct TransferSurfaceLayout
     std::optional<TransferTabInsertion> insertion;
 };
 
+// 替换 surface 中的展示元素；调用方负责提供 UI 线程上的一致布局快照。
 void BuildTransferPageSurface(UiSurface &surface, const TransferSurfaceLayout &layout);
 
 } // namespace SLink::ui::detail

@@ -48,6 +48,8 @@ struct PanePlacement
     PaneColumns columns;
 };
 
+// 只管理窗格身份与位置，不拥有 SSH 会话；调用方以稳定 ID 关联异步结果。
+// find 返回的借用指针不能跨越 open_remote/close 等可能修改容器的调用保存。
 class TransferPaneModel
 {
 public:

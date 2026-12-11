@@ -25,6 +25,7 @@ enum class ErrorCode
     protocol_error,
 };
 
+// 默认构造表示成功；状态按值传递，消息拥有自己的存储，不借用临时错误缓冲区。
 class Status
 {
 public:

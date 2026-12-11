@@ -16,6 +16,7 @@ std::wstring NormalizePasteLineEndings(const std::wstring_view sText)
             sNormalized.push_back(sText[nIndex]);
             continue;
         }
+        // CRLF 合成一个 LF，单独 CR 也转为 LF；不让粘贴正文混入回车控制语义。
         sNormalized.push_back(L'\n');
         if (nIndex + 1 < sText.size() && sText[nIndex + 1] == L'\n')
         {

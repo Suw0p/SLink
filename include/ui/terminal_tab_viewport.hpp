@@ -19,6 +19,7 @@ struct TerminalTabViewport
         return total > count ? total - count : 0;
     }
 
+    // ordinal 是本分屏内序号；只调整可见起点，不切换活动终端或重建会话。
     void Reveal(const std::size_t ordinal, const std::size_t total) noexcept
     {
         if (count == 0 || ordinal >= total)
@@ -53,6 +54,7 @@ struct TerminalTabViewport
     const int spacing = std::max(0, gap);
     const int room = std::max(1, inner_width);
     const std::size_t full_capacity = static_cast<std::size_t>(std::max(0, room + spacing) / (minimum + spacing));
+    // 先判断是否溢出，再扣除箭头空间；极窄时至少保留一个可命中的标签。
     const bool overflow = total > 1 && total > full_capacity;
     const int tab_room = std::max(1, room - (overflow ? std::max(0, arrow_pair_width) : 0));
     const std::size_t capacity = static_cast<std::size_t>(std::max(1, (tab_room + spacing) / (minimum + spacing)));

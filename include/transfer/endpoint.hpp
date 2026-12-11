@@ -90,6 +90,7 @@ public:
 
     [[nodiscard]] virtual bool accepts(const FileUri &uri) const noexcept = 0;
     [[nodiscard]] virtual bool available() const noexcept = 0;
+    // 枚举结果自带元数据；上层优先复用，避免扫描时再为每一项额外 stat。
     [[nodiscard]] virtual std::vector<DirectoryEntry> list(const FileUri &directory) = 0;
     [[nodiscard]] virtual FileStat stat(const FileUri &uri) = 0;
     [[nodiscard]] virtual bool exists(const FileUri &uri) = 0;

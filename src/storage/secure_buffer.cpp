@@ -33,6 +33,7 @@ SecureBuffer::SecureBuffer(std::size_t nSize) : size_(nSize)
         size_ = 0;
         throw std::bad_alloc();
     }
+    // 锁页失败不能降级为普通堆内存：先清零并归还分配，再报告创建失败。
     m_bLocked = VirtualLock(data_, size_) != FALSE;
     if (!m_bLocked)
     {
@@ -78,6 +79,7 @@ void SecureBuffer::release() noexcept
     {
         return;
     }
+    // 必须先清零再解锁/释放；所有权转移后，移出对象的空指针使重复释放成为空操作。
     clear();
     if (m_bLocked)
     {

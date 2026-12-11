@@ -66,6 +66,7 @@ bool TerminalInputQueue::Push(std::string_view sBytes, bool bInvalidatesPrompt)
     {
         return false;
     }
+    // 先完成可能失败的分配，再更新容量和活动代次；拒绝入队不改变既有输入。
     m_pImpl->m_arInput.emplace_back(sBytes);
     m_pImpl->m_nBytes += sBytes.size();
     ++m_pImpl->m_nActivity;
@@ -78,6 +79,7 @@ bool TerminalInputQueue::Push(std::string_view sBytes, bool bInvalidatesPrompt)
 
 bool TerminalInputQueue::PushInterrupt() noexcept
 {
+    // Ctrl+C 不排在大段粘贴之后：丢弃尚未发送的普通输入，使用独立中断标记。
     std::lock_guard tLock(m_pImpl->mutex);
     for (auto &tBytes : m_pImpl->m_arInput)
     {
@@ -175,6 +177,7 @@ bool TerminalInputQueue::empty() const
 
 void TerminalInputPasteState::ObserveWrite(const std::string_view sBytes) noexcept
 {
+    // 只观察已确认写出的字节，并跨短写保存标记偏移；不把待发送数据视作已到达远端。
     constexpr std::string_view sPrefix = "\x1b[20";
     for (const char chByte : sBytes)
     {
@@ -237,6 +240,7 @@ std::string_view TerminalInputDispatch::Next() const noexcept
 }
 void TerminalInputDispatch::Commit(std::size_t nBytes)
 {
+    // 偏移只按底层实际写出数推进；剩余字节在下一轮继续发送，不能重复或跳过。
     if (nBytes > Next().size())
     {
         throw std::invalid_argument("PTY write exceeds offered chunk");

@@ -9,6 +9,7 @@ namespace SLink::ui::detail
 
 void BuildTransferPageSurface(UiSurface &tSurface, const TransferSurfaceLayout &tLayout)
 {
+    // 每次按当前快照重建命中区域，避免标签移动或关闭后残留旧控件位置。
     tSurface.ClearElements();
     const float fScale = static_cast<float>(tLayout.dpi) / 96.0F;
     const float fStripHeight = 34.0F * fScale;
@@ -49,6 +50,7 @@ void BuildTransferPageSurface(UiSurface &tSurface, const TransferSurfaceLayout &
             });
         }
     };
+    // 各分屏独立布局标签；这里只计算展示元素，不移动底层文件列表窗口。
     for (const auto &tGroup : tLayout.groups)
     {
         const RECT &tBounds = tGroup.bounds;
@@ -145,6 +147,7 @@ void BuildTransferPageSurface(UiSurface &tSurface, const TransferSurfaceLayout &
     });
     const float fStatusLeft = static_cast<float>(tLayout.content_left) + 10.0F * fScale;
     float fStatusRight = static_cast<float>(tLayout.concurrency_label_x) - 10.0F * fScale;
+    // 窄窗格先保证并发控件不被遮挡，剩余空间足够时才放置取消入口。
     if (tLayout.mutation_cancellable && fStatusRight - fStatusLeft >= 90.0F * fScale)
     {
         tSurface.Add({

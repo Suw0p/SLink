@@ -205,6 +205,7 @@ void CLogSinkRegistration::Reset() noexcept
     {
         return;
     }
+    // 注册令牌只撤销自己那一代后端；旧对象析构不能误清掉后来注册的新日志接收者。
     const auto tUnregister = [nIdentity]
     {
         if (nIdentity == g_nIdentity)
@@ -215,6 +216,7 @@ void CLogSinkRegistration::Reset() noexcept
     };
     if (g_bWriting)
     {
+        // 接收者内部注销时当前线程已持日志锁，不再重复获取不可重入的 SRW 锁。
         tUnregister();
         return;
     }

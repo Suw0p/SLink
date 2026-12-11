@@ -24,6 +24,8 @@ enum class ViewRecoveryAction
     ManageServer,
 };
 
+// 描述单个内容区的反馈与恢复入口；恢复操作由页面按原服务器/路径执行，
+// 不能用此展示状态推断后台连接生命周期或触发隐式重连。
 struct ViewState
 {
     ViewPhase phase{ViewPhase::Idle};

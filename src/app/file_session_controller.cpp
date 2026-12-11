@@ -1373,6 +1373,8 @@ struct FileSessionController::Impl
         }
     }
 
+    // UI 接收建连结果前再次核对记录身份与消费者数；关闭中的窗格不能被迟到成功复活。
+    // 端点回收交还原 Reactor，不能让最后一份线程亲和资源在 UI 回调中析构。
     static void FinishOpen(std::weak_ptr<TControlState> pWeakState,
                            const std::shared_ptr<TSessionRecord> &pRecord,
                            Status tStatus,

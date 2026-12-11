@@ -14,6 +14,8 @@
 namespace SLink::ui::detail
 {
 
+// 表格行仅引用任务快照，不拥有任务；job_index 随快照重建，不能作为跨刷新身份。
+// item_id 为零表示父任务行，子项身份由任务 ID 与 item_id 共同确定。
 struct TransferQueueRow
 {
     std::size_t job_index{};
@@ -30,6 +32,7 @@ struct TransferQueueRow
     }
 };
 
+// 展开状态决定可见行映射；进度更新通过 ID 定位重绘行，避免重新遍历整棵树。
 struct TransferQueueTree
 {
     std::vector<TransferQueueRow> rows;
@@ -39,6 +42,7 @@ struct TransferQueueTree
     std::unordered_map<transfer::TransferId, std::unordered_set<transfer::TransferItemId>> running_visible_items;
 };
 
+// 回调返回借用视图；其底层详情快照须在本次建树期间保持有效。
 using QueueDetailLookup = std::function<std::span<const transfer::TransferItemProgress>(transfer::TransferId)>;
 
 [[nodiscard]] std::string TransferQueueItemKey(transfer::TransferId job_id, transfer::TransferItemId item_id);

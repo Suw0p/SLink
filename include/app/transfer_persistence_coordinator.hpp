@@ -22,6 +22,7 @@ public:
 
     // 只启用接收，不提前占用专用线程；首个 Queue 才提交实际工作。
     void Start();
+    // 传入独立快照而非借用任务对象；同任务的连续进度允许合并为较新状态。
     void Queue(transfer::TransferJob snapshot);
     void Stop();
 

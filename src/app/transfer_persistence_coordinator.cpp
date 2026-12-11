@@ -101,6 +101,7 @@ struct TransferPersistenceCoordinator::State final : std::enable_shared_from_thi
                 tBatch.swap(m_tPending);
                 ++m_nBatches;
             }
+            // 数据库写入放在队列锁外，传输线程只替换快照，不等待磁盘提交。
             for (const auto &[id, snapshot] : tBatch)
             {
                 (void)id;
@@ -122,6 +123,7 @@ struct TransferPersistenceCoordinator::State final : std::enable_shared_from_thi
         {
             return;
         }
+        // 完成或主动取消后不再恢复；其余运行状态映射为下次可重新排队的父任务记录。
         if (tJob.state == transfer::TransferState::Completed || tJob.state == transfer::TransferState::Cancelled)
         {
             const auto tRemoved = m_tRepository.RemoveTransferRecovery(tJob.id);

@@ -520,8 +520,8 @@ ListRecords(const StateStore &tStore, std::string_view sNameSpace, DecoderFuncti
 
 StorageResult<std::unique_ptr<ApplicationRepository>> ApplicationRepository::Open(StateStore &tStore)
 {
-    // 首次打开直接写入当前 schema 版本；已有库必须完整解码且版本完全一致。开发阶段
-    // 不执行隐式迁移，版本不匹配时明确失败，由调用方按“删库重建”策略处理。
+    // 首次打开直接写入当前 schema 版本；已有库必须完整解码且版本完全一致。
+    // 不执行隐式迁移或自动删库；版本不匹配时明确失败，数据处置由用户决定。
     auto tSchema = tStore.Get(std::string(sKSchemaNamespace), std::string(sKSchemaVersionKey));
     if (!tSchema && tSchema.status().code == StorageErrc::not_found)
     {
@@ -602,6 +602,7 @@ StorageStatus ApplicationRepository::RemoveServerGroupAndUngroup(const std::stri
     {
         return tProfiles.status();
     }
+    // 先构造全部变更，再交给底层事务；序列化失败不得留下半数成员已移组的状态。
     std::vector<StateMutation> arChanges;
     arChanges.reserve(tProfiles.value().size() + 1);
     for (auto &tProfile : tProfiles.value())

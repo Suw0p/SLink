@@ -8,6 +8,7 @@ namespace SLink::terminal
 
 TerminalOutputQueue::FlowUpdate TerminalOutputQueue::UpdatePressure() noexcept
 {
+    // 高低水位形成滞回区，避免队列在阈值附近频繁暂停/唤醒网络读取。
     const bool bBefore = m_bPressure;
     if (m_tClosed || m_nBytes <= kLowWater)
     {
@@ -22,6 +23,7 @@ TerminalOutputQueue::FlowUpdate TerminalOutputQueue::UpdatePressure() noexcept
 
 void TerminalOutputQueue::Publish(const FlowUpdate &tUpdate) noexcept
 {
+    // 调用方先释放队列锁，再记录诊断和唤醒生产者；回调允许重入查询队列。
     core::RecordTerminalQueuePeak(tUpdate.bytes);
     tUpdate.pressure.Publish();
     Notify(tUpdate.resume);
@@ -63,6 +65,7 @@ TerminalOutputQueue::Admission TerminalOutputQueue::Push(Kind tKind, std::string
             sBytes.remove_prefix(sBytes.size() - kMaximumBytes);
             m_bOverflow = true;
         }
+        // 合并同类同编码的小块以限制分配次数；每块仍有上限，供 UI 分批解析。
         constexpr std::size_t nBlockBytes = 32U * 1024U;
         while (!sBytes.empty())
         {
@@ -178,6 +181,7 @@ bool TerminalOutputQueue::Take(Item &tItem, bool &bOverflow)
 
 bool TerminalOutputQueue::Finish()
 {
+    // 与生产者共用同一把锁交接通知责任，避免“UI 判空后新输出入队”丢失唤醒。
     std::scoped_lock tLock(mutex_);
     return m_bNotificationPending = !m_arItems.empty() || m_bOverflow;
 }
@@ -264,6 +268,8 @@ TerminalEncoding TerminalOutputQueue::encoding() const noexcept
 }
 bool TerminalOutputQueue::TryEnqueueInput(const Snapshot &tExpected, const std::function<bool()> &bEnqueue)
 {
+    // 检查与提交在同一临界区完成，防止补全基于过期提示符发出输入。
+    // bEnqueue 在锁内执行，必须短小且不能回调本输出队列。
     std::scoped_lock tLock(mutex_);
     return !m_tClosed && m_arItems.empty() && !m_bOverflow && m_nOutputGeneration == tExpected.output_generation &&
            m_nTransportGeneration == tExpected.transport_generation && bEnqueue();

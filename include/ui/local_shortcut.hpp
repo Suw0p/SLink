@@ -24,6 +24,7 @@ struct Target
 
 [[nodiscard]] bool IsShortcutName(std::wstring_view name);
 [[nodiscard]] std::wstring DisplayName(std::wstring_view name);
+// 只解析目标，不执行快捷方式；调用线程须已初始化 COM，无法解析时返回 none。
 [[nodiscard]] Target Resolve(const std::wstring &shortcut_path);
 
 } // namespace SLink::ui::local_shortcut

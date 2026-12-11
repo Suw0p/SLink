@@ -117,7 +117,7 @@ struct FirewallRuleRecord
 //
 // 这里只保存服务器资料、设置、父传输任务恢复信息及端口转发配置；敏感凭据只能通过
 // Vault 保存。远程文件面板属于会话状态，数据库刻意不提供对应表或 API，重启后必须
-// 由用户重新打开。当前仍处于开发阶段，不保留旧版本 schema 迁移逻辑。
+// 由用户重新打开。schema 不匹配只返回错误，不隐式迁移或删除用户数据库。
 class ApplicationRepository
 {
 public:
@@ -129,6 +129,7 @@ public:
     StorageResult<std::optional<ServerGroup>> FindServerGroup(const std::string &id) const;
     StorageResult<std::vector<ServerGroup>> ListServerGroups() const;
     StorageStatus RemoveServerGroup(const std::string &id);
+    // 分组删除与成员移入“未分组”必须原子提交；不删除服务器，也不关闭现有会话。
     StorageStatus RemoveServerGroupAndUngroup(const std::string &id);
 
     StorageStatus UpsertServerProfile(const ServerProfile &profile);
@@ -140,6 +141,7 @@ public:
     StorageResult<std::optional<std::string>> GetSetting(const std::string &key) const;
     StorageStatus RemoveSetting(const std::string &key);
 
+    // 这里只保存恢复索引；草稿正文由编辑缓存管理，不作为数据库字段存储。
     StorageStatus UpsertEditorRecovery(const EditorRecoveryState &state);
     StorageResult<std::vector<EditorRecoveryState>> ListEditorRecovery() const;
     StorageStatus RemoveEditorRecovery(const std::string &document_id);

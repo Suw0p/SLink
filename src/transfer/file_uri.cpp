@@ -234,7 +234,7 @@ FileUri FileUri::parse(std::string_view sValue)
     if (sValue.starts_with(sLocalPrefix))
     {
         auto tPath = sValue.substr(sLocalPrefix.size());
-        // local:///E:/dir maps to E:/dir. local:/// maps to the local root.
+        // local:///E:/dir 对应 E:/dir；仅盘符路径移除前缀斜线，local:/// 仍表示本地根。
         if (tPath.size() >= 3 && tPath[0] == '/' && std::isalpha(static_cast<unsigned char>(tPath[1])) &&
             tPath[2] == ':')
         {

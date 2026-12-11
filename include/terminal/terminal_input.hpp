@@ -16,7 +16,7 @@ namespace SLink::terminal
 // Ctrl+C/Ctrl+V 对应 WM_CHAR；这些控制字符必须拦截，不能再发送给远端 PTY。
 [[nodiscard]] bool IsClipboardShortcutCharacter(wchar_t character, bool control, bool shift) noexcept;
 
-// 灰色建议首版只支持宽度可以确定的单行字符。返回终端列数；拒绝控制符、组合符、
+// 灰色建议只支持宽度可以确定的单行字符。返回终端列数；拒绝控制符、组合符、
 // 代理对及不确定宽度字符，不让提示层猜测宽度后覆盖真实终端内容。
 [[nodiscard]] std::optional<std::size_t> InlineSuggestionColumns(std::wstring_view text) noexcept;
 

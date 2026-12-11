@@ -55,6 +55,7 @@ std::string ResolveConfiguredInitialPath(const std::string_view sHome, const std
     {
         return Slashes(sHome);
     }
+    // 仅展开明确的主目录前缀；不交给远端 Shell，避免环境展开和命令解释副作用。
     if (sPath.starts_with("~/"))
     {
         return Join(sHome, std::string_view(sPath).substr(2));
@@ -68,6 +69,8 @@ std::string ResolveConfiguredInitialPath(const std::string_view sHome, const std
 
 std::vector<std::string> WindowsDesktopCandidates(const std::string_view sHome)
 {
+    // 这里只给出按优先级排列的候选；是否存在及能否访问由文件会话逐项校验。
+    // “桌面”以 UTF-8 字节写出，避免源文件编译字符集改变远端路径。
     return {
         Join(sHome, "Desktop"),
         Join(sHome, "OneDrive/Desktop"),

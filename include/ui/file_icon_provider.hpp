@@ -17,6 +17,7 @@ struct SystemFileIcons
 };
 
 const SystemFileIcons &SharedSystemFileIcons();
+// 仅按名称/扩展名查询，远端列表无需下载文件；本地快捷方式使用完整路径版本。
 int IconForFileName(std::wstring_view name);
 int IconForPath(std::wstring_view path);
 

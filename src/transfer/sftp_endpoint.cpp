@@ -44,7 +44,7 @@ std::vector<DirectoryEntry> SftpEndpoint::list(const FileUri &tDirectory)
 {
     require_available(tDirectory);
     auto tResult = m_pAdapter->list(tDirectory.path());
-    // Adapters may leave URI construction to this endpoint.
+    // 元数据直接沿用枚举结果；先验证名称是安全单项，再生成 URI，不能信任远端拼接路径。
     for (auto &tEntry : tResult)
     {
         ValidateFileName(tEntry.name);

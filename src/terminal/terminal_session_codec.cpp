@@ -115,6 +115,7 @@ void TerminalSessionCodec::SetEncoding(const TerminalEncoding tEncoding) noexcep
     {
         return;
     }
+    // 编码边界不允许拼接旧编码的半个字符；已有 Unicode 屏幕内容不受影响。
     m_sPendingGb18030.clear();
     m_tEncoding = tEncoding;
 }
@@ -131,6 +132,7 @@ std::string TerminalSessionCodec::DecodeTransport(const std::string_view sBytes)
         return std::string(sBytes);
     }
 
+    // 只跨包保留不完整字符尾部；完整前缀转为 UTF-8 后交给原有终端模型。
     std::string sInput;
     sInput.reserve(m_sPendingGb18030.size() + sBytes.size());
     sInput.append(m_sPendingGb18030);
@@ -162,6 +164,7 @@ Result<std::string> TerminalSessionCodec::EncodeText(const std::wstring_view sTe
     }
     const UINT nCodePage = m_tEncoding == TerminalEncoding::Utf8 ? CP_UTF8 : nKGb18030CodePage;
     std::string sEncoded = WideToMultiByte(nCodePage, sText);
+    // 输入编码失败要显式拒绝，不能把用户输入静默替换成问号后发送到远端。
     if (sEncoded.empty())
     {
         return Status{ErrorCode::invalid_argument, L"当前字符无法使用所选终端字符集编码。"};

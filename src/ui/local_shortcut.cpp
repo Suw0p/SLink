@@ -62,6 +62,7 @@ Target Resolve(const std::wstring &sShortcutPath)
         return {};
     }
 
+    // explorer.exe 的“此电脑”快捷方式可能把虚拟目标放在参数中，先识别该情形。
     std::array<wchar_t, 32768> arArguments{};
     if (SUCCEEDED(tLink->GetArguments(arArguments.data(), static_cast<int>(arArguments.size()))) &&
         IsThisPcShellTarget(arArguments.data()))
@@ -86,6 +87,7 @@ Target Resolve(const std::wstring &sShortcutPath)
         }
     }
 
+    // Shell 虚拟项未必有磁盘路径；最后尝试 PIDL，系统分配的对象均用 CoTaskMemFree 归还。
     PIDLIST_ABSOLUTE tTargetId = nullptr;
     if (SUCCEEDED(tLink->GetIDList(&tTargetId)) && tTargetId)
     {

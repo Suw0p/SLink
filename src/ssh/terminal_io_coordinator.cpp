@@ -290,9 +290,8 @@ public:
             }
             if (bEligible && Write(tTask->m_tRequest.kind))
             {
-                // A native short write ends only that edge, not the logical
-                // byte-stream message. Fairness must not splice a later frame
-                // into its remainder. The bounded task map is in ticket order.
+                // 底层短写只结束本次调用，不代表逻辑字节流已发送完。公平调度也不能让
+                // 后一帧插入前一帧的余量；按 ticket 顺序检查同通道较早的写任务。
                 for (const auto &[ticket, earlier] : m_arTasks)
                 {
                     if (ticket >= tTask->m_nTicket)

@@ -56,6 +56,7 @@ inline COLORREF kTextColor = kDarkPalette.text;
 inline COLORREF kMutedTextColor = kDarkPalette.muted_text;
 inline COLORREF kAccentColor = kDarkPalette.accent;
 
+// 由 UI 线程切换共享色板；这里只更新数值，窗口失效和资源重建由各页面负责。
 inline void SetMode(const Mode mode) noexcept
 {
     current_mode = mode;

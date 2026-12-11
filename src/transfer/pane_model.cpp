@@ -54,6 +54,7 @@ bool TransferPaneModel::set_location(const TransferPaneId tId, FileUri tLocation
     {
         return false;
     }
+    // 修改位置不能把已有窗格悄悄重绑到另一台服务器，否则迟到结果会串入新目录。
     if (tFound->kind == TransferPaneKind::Remote &&
         (!tLocation.is_sftp() || tLocation.authority() != tFound->server_id))
     {
@@ -72,7 +73,7 @@ const TransferPane *TransferPaneModel::find(const TransferPaneId tId) const noex
 PaneColumns TransferPaneModel::columns_for_width(const float fPaneWidth) noexcept
 {
     PaneColumns tResult;
-    // Hide least important metadata first; filename and connection/status remain.
+    // 优先隐藏次要元数据；即使窗格变窄，也保留名称和连接/状态列。
     tResult.permissions = fPaneWidth >= 520.0F;
     tResult.modified = fPaneWidth >= 390.0F;
     tResult.size = fPaneWidth >= 280.0F;

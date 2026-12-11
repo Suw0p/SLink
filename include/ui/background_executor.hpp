@@ -56,6 +56,7 @@ public:
         ticket->armed = true;
         return ticket;
     }
+    // 只能从不持有本活动 ticket 的外部线程等待，否则会等待自己的最后一个引用。
     void WaitForIdle() const
     {
         std::unique_lock lock(state_->mutex);

@@ -28,6 +28,7 @@ TransferQueueTree BuildTransferQueueTree(std::span<const transfer::TransferJob> 
             continue;
         }
         const auto tItems = tDetails(tJob.id);
+        // 根目录已由父任务行表达，不再额外显示一行；从它的直接子项开始展开。
         transfer::TransferItemId tRootId{};
         for (const auto &tItem : tItems)
         {
@@ -41,6 +42,7 @@ TransferQueueTree BuildTransferQueueTree(std::span<const transfer::TransferJob> 
         {
             continue;
         }
+        // 先索引父子关系，再递归访问已展开分支；指针只借用本次详情快照。
         std::unordered_map<transfer::TransferItemId, std::vector<const transfer::TransferItemProgress *>> arChildren;
         arChildren.reserve(tItems.size());
         for (const auto &tItem : tItems)
@@ -80,6 +82,7 @@ TransferQueueTree BuildTransferQueueTree(std::span<const transfer::TransferJob> 
                     continue;
                 }
                 std::uint64_t nDescendantLines = nAncestorLines;
+                // 位图只负责前 64 层的连接线；更深层仍生成行，避免移位越界。
                 if (nDepth > 0 && nDepth <= 64 && !bLast)
                 {
                     nDescendantLines |= std::uint64_t{1} << (nDepth - 1);

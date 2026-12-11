@@ -29,6 +29,7 @@ public:
         }
     }
 
+    // 仅接受首个有效回答；取消后或重复提交的明文在丢弃前清零。
     void Complete(Result<Responses> response)
     {
         std::scoped_lock lock(mutex_);
@@ -41,6 +42,7 @@ public:
         changed_.notify_all();
     }
 
+    // 网络工作线程等待，UI 线程只提交回答；短周期检查取消，不能依赖 UI 消息到达才退出。
     Result<Responses> Wait(const Cancelled &cancelled, std::chrono::milliseconds timeout = std::chrono::minutes(2))
     {
         const auto deadline = std::chrono::steady_clock::now() + timeout;

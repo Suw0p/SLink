@@ -46,6 +46,7 @@ bool ValidInputs(const HistoryContext &tContext, std::string_view sCwd, std::str
 std::uint8_t CompletionFrequencyWeight(std::uint64_t nUseCount) noexcept
 {
     std::uint8_t nWeight{};
+    // 使用次数按对数分桶并封顶，避免极高频历史永久压过其他精确匹配候选。
     while (nUseCount > 1 && nWeight < 5)
     {
         nUseCount >>= 1;

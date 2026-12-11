@@ -40,6 +40,7 @@ public:
     ShellFileDrag &operator=(const ShellFileDrag &) = delete;
 
     void SetResolver(transfer::CancellableEndpointResolver resolver);
+    // 成功返回的 COM 接口由调用方 Release；拖拽数据对象不能借用页面临时选区。
     HRESULT CreateDataObject(ShellFileSelection selection, IDataObject **output);
     HRESULT Run(ShellFileSelection selection);
     HRESULT

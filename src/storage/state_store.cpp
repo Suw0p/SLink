@@ -582,6 +582,7 @@ StorageStatus StateStore::Remove(const std::string &sNameSpace, const std::strin
 
 StorageStatus StateStore::ApplyBatch(std::span<const StateMutation> arMutations)
 {
+    // 在开始写事务前验证所有输入，避免无效批次占用写锁或产生部分提交。
     for (const auto &tMutation : arMutations)
     {
         if (tMutation.kind != StateMutation::Kind::Set && tMutation.kind != StateMutation::Kind::Remove)
@@ -602,6 +603,7 @@ StorageStatus StateStore::ApplyBatch(std::span<const StateMutation> arMutations)
     }
     std::scoped_lock tLock(m_pImpl->mutex);
 #if defined(SLINK_USE_SQLITE)
+    // 同一连接上的整批修改持有同一互斥锁；任意语句或提交失败均回滚。
     if (sqlite3_exec(m_pImpl->m_pDatabase, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK)
     {
         return StorageStatus::Error(StorageErrc::backend_error, L"Cannot begin state batch");

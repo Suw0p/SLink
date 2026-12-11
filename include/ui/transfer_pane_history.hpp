@@ -13,9 +13,11 @@ namespace SLink::ui::detail
 class TransferPaneHistory
 {
 public:
+    // 回调返回是否接受导航请求，不代表异步目录读取已成功完成。
     using Request = std::function<bool(const transfer::FileUri &)>;
 
     void Reset(const transfer::FileUri &location);
+    // 新导航截断前进分支；历史重放期间的同步 Record 调用会被忽略。
     void Record(const transfer::FileUri &current, const transfer::FileUri &target);
     bool Navigate(bool forward, const Request &request);
 
