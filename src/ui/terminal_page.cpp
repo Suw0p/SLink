@@ -212,6 +212,8 @@ struct TerminalPage::Impl
     mutable std::array<std::size_t, 2> m_arGroupActive{0, 0};
     mutable std::size_t m_nActivePane{};
     mutable RECT m_tPaneArea{};
+    SIZE m_tLastLayoutSize{};
+    UINT m_nLastLayoutDpi{};
     mutable std::vector<RECT> m_arPaneRects;
     std::vector<float> m_arColumnWeights;
     ResizeMode m_tResizeMode{ResizeMode::none};
@@ -2206,9 +2208,19 @@ struct TerminalPage::Impl
         {
             m_tPaneArea = {};
             m_arPaneRects.clear();
+            // 几何已失效，不能继续命中上一次非零尺寸的 Show() 快路径。
+            m_tLastLayoutSize = {};
+            m_nLastLayoutDpi = 0;
             return;
         }
         const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        // IsWindowVisible 会把祖先的隐藏状态算进来，不能据此判断子窗口自己的显示样式。
+        // 后台状态刷新仍可更新布局，但不能 Show(true) 撤销隐藏画布的有界回收租期。
+        const bool bPageVisible = (GetWindowLongPtrW(m_hHwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+        const auto tOwnVisible = [](HWND hWindow)
+        {
+            return (GetWindowLongPtrW(hWindow, GWL_STYLE) & WS_VISIBLE) != 0;
+        };
         const int nPadding = detail::ScaleForDpi(10, nDpi);
         const int nGap = detail::ScaleForDpi(5, nDpi);
         const int nTabHeight = detail::ScaleForDpi(34, nDpi);
@@ -2221,7 +2233,7 @@ struct TerminalPage::Impl
         for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
         {
             const HWND hSelector = Tab(nIndex).encoding_selector;
-            if (hSelector && IsWindowVisible(hSelector))
+            if (hSelector && tOwnVisible(hSelector))
             {
                 ShowWindow(hSelector, SW_HIDE);
             }
@@ -2231,8 +2243,8 @@ struct TerminalPage::Impl
             const std::size_t nSelected = m_arPanes.empty() ? 0 : std::min(m_nActivePane, m_arPanes.size() - 1);
             for (std::size_t nIndex = 0; nIndex < m_arPanes.size(); ++nIndex)
             {
-                const bool bShouldShow = nIndex == nSelected;
-                if ((IsWindowVisible(Pane(nIndex)->hwnd()) != FALSE) != bShouldShow)
+                const bool bShouldShow = bPageVisible && nIndex == nSelected;
+                if (tOwnVisible(Pane(nIndex)->hwnd()) != bShouldShow)
                 {
                     Pane(nIndex)->Show(bShouldShow);
                 }
@@ -2282,7 +2294,7 @@ struct TerminalPage::Impl
                 {
                     m_arPaneRects[nIndex] = arGroupRects[nGroup];
                     const bool bShouldShow = nIndex == arSelectedTabs[nGroup];
-                    if (!bShouldShow && IsWindowVisible(Pane(nIndex)->hwnd()) != FALSE)
+                    if (!bShouldShow && tOwnVisible(Pane(nIndex)->hwnd()))
                     {
                         Pane(nIndex)->Show(false);
                     }
@@ -2321,11 +2333,8 @@ struct TerminalPage::Impl
                                                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
             }
-            if (tPositions)
-            {
-                EndDeferWindowPos(tPositions);
-            }
-            else
+            // 批处理也可能在最终提交时失败，不能将未应用的分屏几何记入布局缓存。
+            if (!tPositions || !EndDeferWindowPos(tPositions))
             {
                 for (unsigned nGroup = 0; nGroup < 2; ++nGroup)
                 {
@@ -2356,15 +2365,17 @@ struct TerminalPage::Impl
             }
             for (const std::size_t nIndex : arSelectedTabs)
             {
-                if (nIndex < m_arPanes.size() && IsWindowVisible(Pane(nIndex)->hwnd()) == FALSE)
+                if (nIndex < m_arPanes.size() && tOwnVisible(Pane(nIndex)->hwnd()) != bPageVisible)
                 {
-                    Pane(nIndex)->Show(true);
+                    Pane(nIndex)->Show(bPageVisible);
                 }
             }
             RedrawWindow(m_hHwnd, &m_tPaneArea, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
         }
         BuildElements();
         InvalidateRect(m_hHwnd, nullptr, FALSE);
+        m_tLastLayoutSize = {nWidth, nHeight};
+        m_nLastLayoutDpi = nDpi;
     }
 };
 
@@ -2513,9 +2524,30 @@ void TerminalPage::Show(bool bVisible)
     }
     RECT tRect{};
     GetClientRect(m_pImpl->m_hHwnd, &tRect);
-    m_pImpl->Layout(tRect.right, tRect.bottom);
+    if (m_pImpl->m_tLastLayoutSize.cx != tRect.right || m_pImpl->m_tLastLayoutSize.cy != tRect.bottom ||
+        m_pImpl->m_nLastLayoutDpi != detail::WindowDpi(m_pImpl->m_hHwnd))
+    {
+        m_pImpl->Layout(tRect.right, tRect.bottom);
+    }
+    // 离页只隐藏画布，不丢弃布局；同尺寸返回只恢复当前组的活动标签，避免遍历全部标签。
+    const auto tRestore = [&](std::size_t nIndex)
+    {
+        if (nIndex < m_pImpl->m_arPanes.size())
+        {
+            m_pImpl->Pane(nIndex)->Show(true);
+        }
+    };
+    if (m_pImpl->m_bSplitActive)
+    {
+        tRestore(m_pImpl->ActiveTabInGroup(0));
+        tRestore(m_pImpl->ActiveTabInGroup(1));
+    }
+    else
+    {
+        tRestore(m_pImpl->m_nActivePane);
+    }
     ShowWindow(m_pImpl->m_hHwnd, SW_SHOW);
-    RedrawWindow(m_pImpl->m_hHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
+    RedrawWindow(m_pImpl->m_hHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
 }
 
 void TerminalPage::ApplyTheme()

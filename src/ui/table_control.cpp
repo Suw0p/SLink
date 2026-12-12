@@ -41,6 +41,7 @@ struct TCreateParameters
 struct TState
 {
     HWND m_hWindow{};
+    unsigned m_nPaintDepth{};
     HWND m_hParent{};
     int m_nControlId{};
     bool m_bSingleSelection{};
@@ -710,21 +711,20 @@ bool EnsureBackBuffer(TSharedBackBuffer &tBuffer, HDC hTarget, int nWidth, int n
     {
         return true;
     }
-    int nCapacityWidth = std::max(nWidth, static_cast<int>(tBuffer.m_tCapacity.cx));
-    int nCapacityHeight = std::max(nHeight, static_cast<int>(tBuffer.m_tCapacity.cy));
-    constexpr std::uint64_t nSmallCachePixels = 8ULL * 1024 * 1024 / 4;
-    constexpr std::uint64_t nMaximumCachedPixels = 32ULL * 1024 * 1024 / 4;
-    const auto tRequestedPixels = static_cast<std::uint64_t>(nWidth) * nHeight;
-    const auto tCombinedPixels = static_cast<std::uint64_t>(nCapacityWidth) * nCapacityHeight;
-    // 小型分屏/队列表可以共用略大的缓存，但不能把历史最宽和最高永久相乘。
-    if (tCombinedPixels > nMaximumCachedPixels || tCombinedPixels > std::max(nSmallCachePixels, tRequestedPixels * 2))
-    {
-        nCapacityWidth = nWidth;
-        nCapacityHeight = nHeight;
-    }
+    const int nCapacityWidth = nWidth;
+    const int nCapacityHeight = nHeight;
     ReleaseBackBuffer(tBuffer);
     tBuffer.m_hDc = CreateCompatibleDC(hTarget);
-    tBuffer.m_hBitmap = CreateCompatibleBitmap(hTarget, nCapacityWidth, nCapacityHeight);
+    // 使用顶向下的 32 位 DIB，避免多次在设备位图和内存之间转换；宽度乘 4 已按 DWORD 对齐。
+    BITMAPINFO tInfo{};
+    tInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    tInfo.bmiHeader.biWidth = nCapacityWidth;
+    tInfo.bmiHeader.biHeight = -nCapacityHeight;
+    tInfo.bmiHeader.biPlanes = 1;
+    tInfo.bmiHeader.biBitCount = 32;
+    tInfo.bmiHeader.biCompression = BI_RGB;
+    void *pPixels = nullptr;
+    tBuffer.m_hBitmap = CreateDIBSection(hTarget, &tInfo, DIB_RGB_COLORS, &pPixels, nullptr, 0);
     if (!tBuffer.m_hDc || !tBuffer.m_hBitmap)
     {
         ReleaseBackBuffer(tBuffer);
@@ -738,7 +738,7 @@ bool EnsureBackBuffer(TSharedBackBuffer &tBuffer, HDC hTarget, int nWidth, int n
         return false;
     }
     tBuffer.m_tCapacity = {nCapacityWidth, nCapacityHeight};
-    tBuffer.m_bReleasePending = static_cast<std::uint64_t>(nCapacityWidth) * nCapacityHeight > nMaximumCachedPixels;
+    tBuffer.m_bReleasePending = false;
     return true;
 }
 
@@ -764,33 +764,168 @@ void EnsureRowVisible(TState &tState, int nRow)
     UpdateScrollbars(tState);
 }
 
-void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
+void DrawTableFrame(const TState &tState, HDC hBuffer, const RECT &tClient)
 {
+    auto &tResources = TableResources();
+    const bool bHotScrollbar =
+        tState.m_tDraggedScrollPart != ScrollPart::none || tState.m_tHoveredScrollPart != ScrollPart::none;
+    const HBRUSH hScrollThumb = bHotScrollbar ? tResources.m_hBorder : tResources.m_hHover;
+    const HGDIOBJ hOldBrush = SelectObject(hBuffer, hScrollThumb);
+    const HGDIOBJ hOldScrollPen = SelectObject(hBuffer, GetStockObject(NULL_PEN));
+    const auto tDrawScrollbar = [&](const RECT tTrack, const RECT tThumb)
+    {
+        if (tTrack.right <= tTrack.left || tTrack.bottom <= tTrack.top)
+        {
+            return;
+        }
+        FillRect(hBuffer, &tTrack, tResources.m_hPanelAlt);
+        const int nRadius = Scale(tState.m_hWindow, 5);
+        RoundRect(hBuffer, tThumb.left, tThumb.top, tThumb.right, tThumb.bottom, nRadius, nRadius);
+    };
+    if (tState.m_bShowVerticalScrollbar)
+    {
+        tDrawScrollbar(VerticalTrack(tState, tClient), VerticalThumb(tState, tClient));
+    }
+    if (tState.m_bShowHorizontalScrollbar)
+    {
+        tDrawScrollbar(HorizontalTrack(tState, tClient), HorizontalThumb(tState, tClient));
+    }
+    SelectObject(hBuffer, hOldScrollPen);
+    SelectObject(hBuffer, hOldBrush);
+
+    if (tState.m_bBorder)
+    {
+        FrameRect(hBuffer, &tClient, tResources.m_hBorder);
+    }
+}
+
+void DrawTableBand(TState &tState, HDC hTarget, HDC hBuffer, const RECT &tClient, const RECT &tDirty);
+
+void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tInvalid)
+{
+    if (!hTarget || IsRectEmpty(&tInvalid))
+    {
+        return;
+    }
+    // 取数回调可以同步关闭页面。窗口销毁后不再取下一格或下一带，最后一层
+    // 绘制退出时才析构状态及正在执行的 std::function。
+    struct TPaintLease
+    {
+        TState *m_pState;
+        ~TPaintLease()
+        {
+            if (--m_pState->m_nPaintDepth == 0 && !m_pState->m_hWindow)
+            {
+                delete m_pState;
+            }
+        }
+    } tPaint{&tState};
+    ++tState.m_nPaintDepth;
     const int nWidth = std::max(1, static_cast<int>(tClient.right));
-    const int nHeight = std::max(1, static_cast<int>(tClient.bottom));
+    int nHeight = std::max(1, static_cast<int>(tClient.bottom));
+    RECT tDirty = tInvalid;
+    // 短列表只缓存表头和实际行。余下区域直接填底色，仍需补齐边框和底部横向滚动条。
+    // 框选可跨入空白区，这时保持整块双缓冲。
+    if (!tState.m_bShowVerticalScrollbar && !tState.m_bMarqueeActive && tState.m_nScrollY == 0 &&
+        tState.m_nRows <= static_cast<std::size_t>(nHeight / tState.m_nRowHeight))
+    {
+        const int nBottom = tState.m_nHeaderHeight + static_cast<int>(tState.m_nRows) * tState.m_nRowHeight;
+        if (nBottom + tState.m_nRowHeight < nHeight)
+        {
+            RECT tTail = tInvalid;
+            tTail.top = std::max<LONG>(tTail.top, nBottom);
+            if (!IsRectEmpty(&tTail))
+            {
+                const int nSaved = SaveDC(hTarget);
+                if (nSaved)
+                {
+                    IntersectClipRect(hTarget, tTail.left, tTail.top, tTail.right, tTail.bottom);
+                    FillRect(hTarget, &tTail, TableResources().m_hPanel);
+                    DrawTableFrame(tState, hTarget, tClient);
+                    RestoreDC(hTarget, nSaved);
+                    tDirty.bottom = nBottom;
+                }
+            }
+            if (IsRectEmpty(&tDirty))
+            {
+                return;
+            }
+            nHeight = std::min<int>(nHeight, std::max<LONG>(nBottom, tDirty.bottom));
+        }
+    }
     auto &tSharedBuffer = TableBackBuffer();
-    const bool bBuffered = tSharedBuffer.m_nBorrowers == 0 && EnsureBackBuffer(tSharedBuffer, hTarget, nWidth, nHeight);
+    // 复用最宽表格的位图，按整行分带。窄而高的文件树与宽而矮的队列交替显示时，
+    // 不再按两个窗口各自的最大宽高反复分配。每次绘制只借用一次，回调重入仍直绘。
+    constexpr int nPixelBudget = 1024 * 1024 / 4;
+    // 超宽窗口缩小后，不能让过往的宽度把后续的分带压缩到一两行。
+    const int nRowHeight = tState.m_nRowHeight;
+    const int nBufferWidth = tSharedBuffer.m_tCapacity.cx > nPixelBudget / (4 * nRowHeight)
+                                 ? nWidth
+                                 : std::max<int>(nWidth, tSharedBuffer.m_tCapacity.cx);
+    const int nBandHeight = std::min(nHeight, nPixelBudget / nBufferWidth);
+    if (tSharedBuffer.m_nBorrowers || nBandHeight < tState.m_nRowHeight ||
+        !EnsureBackBuffer(tSharedBuffer, hTarget, nBufferWidth, nBandHeight))
+    {
+        DrawTableBand(tState, hTarget, hTarget, tClient, tDirty);
+        return;
+    }
     struct TBufferLease
     {
         TSharedBackBuffer &m_tShared;
-        bool m_bAcquired{};
         ~TBufferLease()
         {
-            if (m_bAcquired && --m_tShared.m_nBorrowers == 0 && m_tShared.m_bReleasePending)
+            if (--m_tShared.m_nBorrowers == 0 && m_tShared.m_bReleasePending)
             {
                 ReleaseBackBuffer(m_tShared);
             }
         }
-    } tLease{tSharedBuffer, bBuffered};
+    } tLease{tSharedBuffer};
+    ++tSharedBuffer.m_nBorrowers;
+    RECT tBand = tDirty;
+    // 回调内发生 DPI 变化时，WM_SIZE 已安排新帧，不能用新行高继续切分旧位图。
+    while (tState.m_hWindow && tState.m_nRowHeight == nRowHeight && tBand.top < tDirty.bottom)
+    {
+        tBand.bottom = std::min<LONG>(tDirty.bottom, tBand.top + nBandHeight);
+        if (tBand.bottom < tDirty.bottom)
+        {
+            const int nBodyY = tBand.bottom - tState.m_nHeaderHeight + tState.m_nScrollY;
+            if (nBodyY > 0)
+            {
+                tBand.bottom -= nBodyY % nRowHeight;
+            }
+        }
+        DrawTableBand(tState, hTarget, tSharedBuffer.m_hDc, tClient, tBand);
+        tBand.top = tBand.bottom;
+    }
+}
+
+void DrawTableBand(TState &tState, HDC hTarget, HDC hBuffer, const RECT &tClient, const RECT &tDirty)
+{
+    const int nSavedDirtyDc = SaveDC(hBuffer);
+    if (!nSavedDirtyDc)
+    {
+        return;
+    }
+    struct TDcRestore
+    {
+        HDC m_hDc;
+        int m_nLevel;
+        ~TDcRestore()
+        {
+            RestoreDC(m_hDc, m_nLevel);
+        }
+    } tRestore{hBuffer, nSavedDirtyDc};
+    const bool bBuffered = hBuffer != hTarget;
     if (bBuffered)
     {
-        ++tSharedBuffer.m_nBorrowers;
+        SetViewportOrgEx(hBuffer, 0, -tDirty.top, nullptr);
     }
-    HDC hBuffer = bBuffered ? tSharedBuffer.m_hDc : hTarget;
-    const int nSavedDirtyDc = SaveDC(hBuffer);
     IntersectClipRect(hBuffer, tDirty.left, tDirty.top, tDirty.right, tDirty.bottom);
     auto &tResources = TableResources();
-    const HGDIOBJ hPreviousFont = tState.m_hFont ? SelectObject(hBuffer, tState.m_hFont) : nullptr;
+    if (tState.m_hFont)
+    {
+        SelectObject(hBuffer, tState.m_hFont);
+    }
     SetBkMode(hBuffer, TRANSPARENT);
 
     FillRect(hBuffer, &tClient, tResources.m_hPanel);
@@ -798,45 +933,47 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
     const int nViewportRight = tClient.left + ViewportWidth(tState, tClient);
     RECT tHeader{
         tClient.left, tClient.top, nViewportRight, std::min(static_cast<int>(tClient.bottom), tState.m_nHeaderHeight)};
-    FillRect(hBuffer, &tHeader, tResources.m_hPanel);
-
-    const HGDIOBJ hPreviousPen = SelectObject(hBuffer, tResources.m_hSeparator);
-    SetTextColor(hBuffer, theme::kMutedTextColor);
-    int nX = -tState.m_nScrollX;
-    for (std::size_t nColumn = 0; nColumn < tState.m_arColumns.size(); ++nColumn)
+    if (tDirty.top < tHeader.bottom)
     {
-        const int nColumnWidth = std::max(1, tState.m_arColumns[nColumn].width);
-        RECT tCell{nX, tHeader.top, nX + nColumnWidth, tHeader.bottom};
-        if (tCell.right > tClient.left && tCell.left < nViewportRight)
+        const int nHeaderPadding = Scale(tState.m_hWindow, 8);
+        const HGDIOBJ hPreviousPen = SelectObject(hBuffer, tResources.m_hSeparator);
+        SetTextColor(hBuffer, theme::kMutedTextColor);
+        int nX = -tState.m_nScrollX;
+        for (std::size_t nColumn = 0; nColumn < tState.m_arColumns.size(); ++nColumn)
         {
-            RECT tText = tCell;
-            tText.left += Scale(tState.m_hWindow, 8);
-            tText.right = std::min(static_cast<int>(tText.right) - Scale(tState.m_hWindow, 8), nViewportRight);
-            if (tState.m_nSortColumn && *tState.m_nSortColumn == nColumn)
+            const int nColumnWidth = std::max(1, tState.m_arColumns[nColumn].width);
+            RECT tCell{nX, tHeader.top, nX + nColumnWidth, tHeader.bottom};
+            if (tCell.right > tClient.left && tCell.left < nViewportRight)
             {
-                RECT tIndicator = tText;
-                const int nIndicatorWidth = Scale(tState.m_hWindow, 14);
-                tIndicator.left =
-                    std::max(static_cast<int>(tIndicator.left), static_cast<int>(tIndicator.right) - nIndicatorWidth);
-                tText.right = std::max(static_cast<int>(tText.left),
-                                       static_cast<int>(tIndicator.left) - Scale(tState.m_hWindow, 2));
-                DrawTextW(hBuffer,
-                          tState.m_bSortAscending ? L"▲" : L"▼",
-                          -1,
-                          &tIndicator,
-                          DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX);
+                RECT tText = tCell;
+                tText.left += nHeaderPadding;
+                tText.right = std::min(static_cast<int>(tText.right) - nHeaderPadding, nViewportRight);
+                if (tState.m_nSortColumn && *tState.m_nSortColumn == nColumn)
+                {
+                    RECT tIndicator = tText;
+                    const int nIndicatorWidth = Scale(tState.m_hWindow, 14);
+                    tIndicator.left = std::max(static_cast<int>(tIndicator.left),
+                                               static_cast<int>(tIndicator.right) - nIndicatorWidth);
+                    tText.right = std::max(static_cast<int>(tText.left),
+                                           static_cast<int>(tIndicator.left) - Scale(tState.m_hWindow, 2));
+                    DrawTextW(hBuffer,
+                              tState.m_bSortAscending ? L"▲" : L"▼",
+                              -1,
+                              &tIndicator,
+                              DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX);
+                }
+                UINT nFormat = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+                nFormat |= tState.m_arColumns[nColumn].alignment == Alignment::right    ? DT_RIGHT
+                           : tState.m_arColumns[nColumn].alignment == Alignment::center ? DT_CENTER
+                                                                                        : DT_LEFT;
+                DrawTextW(hBuffer, tState.m_arColumns[nColumn].title.c_str(), -1, &tText, nFormat);
             }
-            UINT nFormat = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
-            nFormat |= tState.m_arColumns[nColumn].alignment == Alignment::right    ? DT_RIGHT
-                       : tState.m_arColumns[nColumn].alignment == Alignment::center ? DT_CENTER
-                                                                                    : DT_LEFT;
-            DrawTextW(hBuffer, tState.m_arColumns[nColumn].title.c_str(), -1, &tText, nFormat);
+            nX += nColumnWidth;
         }
-        nX += nColumnWidth;
+        MoveToEx(hBuffer, tClient.left, tHeader.bottom - 1, nullptr);
+        LineTo(hBuffer, nViewportRight, tHeader.bottom - 1);
+        SelectObject(hBuffer, hPreviousPen);
     }
-    MoveToEx(hBuffer, tClient.left, tHeader.bottom - 1, nullptr);
-    LineTo(hBuffer, nViewportRight, tHeader.bottom - 1);
-    SelectObject(hBuffer, hPreviousPen);
 
     RECT tBody{tClient.left, tHeader.bottom, nViewportRight, tHeader.bottom + ViewportBodyHeight(tState, tClient)};
     const int nFirstRow = std::max(
@@ -849,7 +986,13 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
     const int nLastRow = std::min(
         static_cast<int>((std::min)(tState.m_nRows, static_cast<std::size_t>((std::numeric_limits<int>::max)()))),
         nFirstRow + nVisibleRows);
+    const int nTextPadding = Scale(tState.m_hWindow, 7);
+    const int nImageGap = Scale(tState.m_hWindow, 5);
     const int nSavedBodyDc = SaveDC(hBuffer);
+    if (!nSavedBodyDc)
+    {
+        return;
+    }
     IntersectClipRect(hBuffer, tBody.left, tBody.top, tBody.right, tBody.bottom);
     for (int nRow = nFirstRow; nRow < nLastRow; ++nRow)
     {
@@ -864,7 +1007,7 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
             FillRect(hBuffer, &tRowRect, tResources.m_hHover);
         }
         SetTextColor(hBuffer, theme::kTextColor);
-        nX = -tState.m_nScrollX;
+        int nX = -tState.m_nScrollX;
         for (std::size_t nColumn = 0; nColumn < tState.m_arColumns.size(); ++nColumn)
         {
             const HFONT hColumnFont = nColumn < tState.m_hColumnFonts.size() ? tState.m_hColumnFonts[nColumn] : nullptr;
@@ -876,6 +1019,10 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
                 if (tState.m_tProgressProvider)
                 {
                     const auto tProgress = tState.m_tProgressProvider(static_cast<std::size_t>(nRow), nColumn);
+                    if (!tState.m_hWindow)
+                    {
+                        return;
+                    }
                     if (tProgress)
                     {
                         RECT tTrack = tCell;
@@ -895,14 +1042,17 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
                     }
                 }
                 RECT tText = tCell;
-                tText.left += Scale(tState.m_hWindow, 7);
-                tText.right =
-                    std::min(static_cast<int>(tText.right) - Scale(tState.m_hWindow, 7), static_cast<int>(tBody.right));
+                tText.left += nTextPadding;
+                tText.right = std::min(static_cast<int>(tText.right) - nTextPadding, static_cast<int>(tBody.right));
                 if (nColumn == 0 && tState.m_tImages && tState.m_tImageProvider)
                 {
                     if (tState.m_tTreeProvider)
                     {
                         const auto tTree = tState.m_tTreeProvider(static_cast<std::size_t>(nRow));
+                        if (!tState.m_hWindow)
+                        {
+                            return;
+                        }
                         if (tTree)
                         {
                             const int nSlot = TreeSlotWidth(tState);
@@ -955,8 +1105,16 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
                     else if (tState.m_tIndentProvider)
                     {
                         tText.left += std::max(0, tState.m_tIndentProvider(static_cast<std::size_t>(nRow)));
+                        if (!tState.m_hWindow)
+                        {
+                            return;
+                        }
                     }
                     const int nImage = tState.m_tImageProvider(static_cast<std::size_t>(nRow));
+                    if (!tState.m_hWindow)
+                    {
+                        return;
+                    }
                     if (nImage >= 0)
                     {
                         int nIconWidth = Scale(tState.m_hWindow, 16);
@@ -964,17 +1122,24 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
                         ImageList_GetIconSize(tState.m_tImages, &nIconWidth, &nIconHeight);
                         const int nIconY = tRowRect.top + (tState.m_nRowHeight - nIconHeight) / 2;
                         ImageList_Draw(tState.m_tImages, nImage, hBuffer, tText.left, nIconY, ILD_TRANSPARENT);
-                        tText.left += nIconWidth + Scale(tState.m_hWindow, 5);
+                        tText.left += nIconWidth + nImageGap;
                     }
                 }
                 const std::wstring sValue = tState.m_tTextProvider
                                                 ? tState.m_tTextProvider(static_cast<std::size_t>(nRow), nColumn)
                                                 : std::wstring{};
+                if (!tState.m_hWindow || nColumn >= tState.m_arColumns.size())
+                {
+                    return;
+                }
                 UINT nFormat = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
                 nFormat |= tState.m_arColumns[nColumn].alignment == Alignment::right    ? DT_RIGHT
                            : tState.m_arColumns[nColumn].alignment == Alignment::center ? DT_CENTER
                                                                                         : DT_LEFT;
-                DrawTextW(hBuffer, sValue.c_str(), -1, &tText, nFormat);
+                if (!sValue.empty() && tText.left < tText.right)
+                {
+                    DrawTextW(hBuffer, sValue.c_str(), -1, &tText, nFormat);
+                }
             }
             if (hPreviousColumnFont)
             {
@@ -994,35 +1159,10 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
         }
     }
 
-    const bool bHotScrollbar =
-        tState.m_tDraggedScrollPart != ScrollPart::none || tState.m_tHoveredScrollPart != ScrollPart::none;
-    const HBRUSH hScrollThumb = bHotScrollbar ? tResources.m_hBorder : tResources.m_hHover;
-    const HGDIOBJ hOldBrush = SelectObject(hBuffer, hScrollThumb);
-    const HGDIOBJ hOldScrollPen = SelectObject(hBuffer, GetStockObject(NULL_PEN));
-    const auto tDrawScrollbar = [&](const RECT tTrack, const RECT tThumb)
+    if (tState.m_bBorder || tState.m_bShowVerticalScrollbar ||
+        (tState.m_bShowHorizontalScrollbar && tDirty.bottom > HorizontalTrack(tState, tClient).top))
     {
-        if (tTrack.right <= tTrack.left || tTrack.bottom <= tTrack.top)
-        {
-            return;
-        }
-        FillRect(hBuffer, &tTrack, tResources.m_hPanelAlt);
-        const int nRadius = Scale(tState.m_hWindow, 5);
-        RoundRect(hBuffer, tThumb.left, tThumb.top, tThumb.right, tThumb.bottom, nRadius, nRadius);
-    };
-    if (tState.m_bShowVerticalScrollbar)
-    {
-        tDrawScrollbar(VerticalTrack(tState, tClient), VerticalThumb(tState, tClient));
-    }
-    if (tState.m_bShowHorizontalScrollbar)
-    {
-        tDrawScrollbar(HorizontalTrack(tState, tClient), HorizontalThumb(tState, tClient));
-    }
-    SelectObject(hBuffer, hOldScrollPen);
-    SelectObject(hBuffer, hOldBrush);
-
-    if (tState.m_bBorder)
-    {
-        FrameRect(hBuffer, &tClient, tResources.m_hBorder);
+        DrawTableFrame(tState, hBuffer, tClient);
     }
 
     if (bBuffered)
@@ -1037,11 +1177,6 @@ void Draw(TState &tState, HDC hTarget, const RECT &tClient, const RECT &tDirty)
                tDirty.top,
                SRCCOPY);
     }
-    if (hPreviousFont)
-    {
-        SelectObject(hBuffer, hPreviousFont);
-    }
-    RestoreDC(hBuffer, nSavedDirtyDc);
 }
 
 void ScrollBy(TState &tState, bool bVertical, int nDelta)
@@ -1448,7 +1583,11 @@ LRESULT CALLBACK WindowProc(HWND hWindow, UINT nMessage, WPARAM nWparam, LPARAM 
         return DLGC_WANTARROWS | DLGC_WANTCHARS;
     case WM_NCDESTROY:
         SetWindowLongPtrW(hWindow, GWLP_USERDATA, 0);
-        delete pState;
+        pState->m_hWindow = nullptr;
+        if (!pState->m_nPaintDepth)
+        {
+            delete pState;
+        }
         return DefWindowProcW(hWindow, nMessage, nWparam, nLparam);
     default:
         break;

@@ -21,6 +21,7 @@
 #include <d2d1.h>
 #include <deque>
 #include <dwrite.h>
+#include <wrl/client.h>
 #include <imm.h>
 #include <memory>
 #include <mutex>
@@ -500,20 +501,41 @@ struct TerminalControl::Impl
     HINSTANCE m_hInstance{};
     HWND m_hHwnd{};
     DWORD m_nUiThread{};
-    HFONT m_hFont{};
-    HFONT m_hCjkFont{};
+    struct TFontSet
+    {
+        UINT m_nDpi{};
+        int m_nWidth{};
+        int m_nHeight{};
+        HFONT m_hFont{};
+        HFONT m_hCjkFont{};
+        IDWriteTextFormat *m_pMonoFormats[2]{};
+        IDWriteTextFormat *m_pCjkFormats[2]{};
+
+        ~TFontSet()
+        {
+            for (auto *pFormat : {m_pMonoFormats[0], m_pMonoFormats[1], m_pCjkFormats[0], m_pCjkFormats[1]})
+            {
+                if (pFormat)
+                {
+                    pFormat->Release();
+                }
+            }
+            DeleteObject(m_hFont);
+            DeleteObject(m_hCjkFont);
+        }
+    };
+    std::shared_ptr<TFontSet> m_pFonts;
     HDC m_hBufferDc{};
     HBITMAP m_hBufferBitmap{};
     HBITMAP m_hBufferPreviousBitmap{};
     int m_nBufferWidth{};
     int m_nBufferHeight{};
+    // 内容变化与窗口暴露分开记账：有效位图重新显示只需贴回，不再重排相同字符。
+    RECT m_tBufferDamage{};
+    bool m_bFullBufferDamage{true};
     bool m_bFeedTimerArmed{};
     bool m_bFeedOverflowReported{};
     std::chrono::steady_clock::time_point m_tHiddenBufferDeadline{};
-    HBRUSH m_hBackgroundBrush{CreateSolidBrush(TerminalBackground())};
-    HBRUSH m_hCaretBrush{CreateSolidBrush(RGB(92, 207, 130))};
-    IDWriteTextFormat *m_pMonoFormats[2]{};
-    IDWriteTextFormat *m_pCjkFormats[2]{};
     int m_nCellWidth{8};
     int m_nCellHeight{16};
     terminal::DefaultTerminalModel m_tModel{24, 80};
@@ -599,26 +621,6 @@ struct TerminalControl::Impl
             SecureZeroMemory(m_sCompletionSuffix.data(), m_sCompletionSuffix.size() * sizeof(wchar_t));
         }
         ReleaseBackBuffer();
-        for (IDWriteTextFormat *&tFormat : m_pMonoFormats)
-        {
-            if (tFormat)
-            {
-                tFormat->Release();
-                tFormat = nullptr;
-            }
-        }
-        for (IDWriteTextFormat *&tFormat : m_pCjkFormats)
-        {
-            if (tFormat)
-            {
-                tFormat->Release();
-                tFormat = nullptr;
-            }
-        }
-        DeleteObject(m_hBackgroundBrush);
-        DeleteObject(m_hCaretBrush);
-        DeleteObject(m_hFont);
-        DeleteObject(m_hCjkFont);
     }
 
     bool HasPendingFeeds() const noexcept
@@ -661,7 +663,7 @@ struct TerminalControl::Impl
         m_bCompletionListOpen = false;
         if (m_hHwnd && tPopup.bottom > tPopup.top)
         {
-            InvalidateRect(m_hHwnd, &tPopup, FALSE);
+            InvalidateContent(&tPopup, FALSE);
         }
         if (m_sCompletionSuffix.empty())
         {
@@ -676,7 +678,7 @@ struct TerminalControl::Impl
                   static_cast<LONG>((m_tSuggestionCursor.row + 1) * m_nCellHeight)};
         if (m_hHwnd)
         {
-            InvalidateRect(m_hHwnd, &tRow, FALSE);
+            InvalidateContent(&tRow, FALSE);
         }
     }
 
@@ -746,7 +748,7 @@ struct TerminalControl::Impl
         }
         if (tOldPopup.bottom > tOldPopup.top)
         {
-            InvalidateRect(m_hHwnd, &tOldPopup, FALSE);
+            InvalidateContent(&tOldPopup, FALSE);
         }
     }
 
@@ -876,7 +878,7 @@ struct TerminalControl::Impl
                   CompletionScale(6),
                   CompletionScale(6));
         IntersectClipRect(m_hBufferDc, tBounds.left + 1, tBounds.top + 1, tBounds.right - 1, tBounds.bottom - 1);
-        SelectObject(m_hBufferDc, m_hFont);
+        SelectObject(m_hBufferDc, m_pFonts->m_hFont);
         SetBkMode(m_hBufferDc, TRANSPARENT);
         SetTextColor(m_hBufferDc, TerminalForeground());
         for (std::size_t nIndex = 0; nIndex < m_arCompletionCandidates.size(); ++nIndex)
@@ -927,9 +929,9 @@ struct TerminalControl::Impl
                   static_cast<LONG>(m_tSuggestionCursor.row * m_nCellHeight),
                   static_cast<LONG>(ColumnCount() * m_nCellWidth),
                   static_cast<LONG>((m_tSuggestionCursor.row + 1) * m_nCellHeight)};
-        InvalidateRect(m_hHwnd, &tRow, FALSE);
+        InvalidateContent(&tRow, FALSE);
         const auto tPopup = CompletionPopupBounds();
-        InvalidateRect(m_hHwnd, &tPopup, FALSE);
+        InvalidateContent(&tPopup, FALSE);
     }
 
     bool AcceptCompletion() noexcept
@@ -995,7 +997,7 @@ struct TerminalControl::Impl
                                            static_cast<float>((m_tSuggestionCursor.row + 1) * m_nCellHeight));
             pTarget->DrawTextW(&tCh,
                                1,
-                               tWidth == 2 ? m_pCjkFormats[0] : m_pMonoFormats[0],
+                               tWidth == 2 ? m_pFonts->m_pCjkFormats[0] : m_pFonts->m_pMonoFormats[0],
                                tRect,
                                pBrush,
                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -1015,7 +1017,7 @@ struct TerminalControl::Impl
         for (const auto tCh : m_sCompletionSuffix)
         {
             const auto tWidth = *terminal::InlineSuggestionColumns(std::wstring_view(&tCh, 1));
-            const auto tPrevious = SelectObject(m_hBufferDc, tWidth == 2 ? m_hCjkFont : m_hFont);
+            const auto tPrevious = SelectObject(m_hBufferDc, tWidth == 2 ? m_pFonts->m_hCjkFont : m_pFonts->m_hFont);
             const RECT tRect{static_cast<LONG>(tColumn * m_nCellWidth),
                              static_cast<LONG>(m_tSuggestionCursor.row * m_nCellHeight),
                              static_cast<LONG>((tColumn + tWidth) * m_nCellWidth),
@@ -1026,8 +1028,33 @@ struct TerminalControl::Impl
         }
     }
 
+    void InvalidateContent(const RECT *pDirty = nullptr, BOOL bErase = FALSE) noexcept
+    {
+        if (!pDirty)
+        {
+            m_bFullBufferDamage = true;
+        }
+        else if (!m_bFullBufferDamage)
+        {
+            UnionRect(&m_tBufferDamage, &m_tBufferDamage, pDirty);
+        }
+        ::InvalidateRect(m_hHwnd, pDirty, bErase);
+    }
+
+    void InvalidateCursor() noexcept
+    {
+        const auto tCursor = m_tModel.cursor();
+        const RECT tRow{0,
+                        static_cast<LONG>(tCursor.row * m_nCellHeight),
+                        static_cast<LONG>(ColumnCount() * m_nCellWidth),
+                        static_cast<LONG>((tCursor.row + 1) * m_nCellHeight)};
+        InvalidateContent(&tRow);
+    }
+
     void ReleaseBackBuffer() noexcept
     {
+        m_bFullBufferDamage = true;
+        m_tBufferDamage = {};
         if (m_hHwnd)
         {
             KillTimer(m_hHwnd, tKHiddenBufferTimerId);
@@ -1324,19 +1351,17 @@ struct TerminalControl::Impl
     {
         ClearCompletion();
         m_tFindBar.ApplyTheme();
-        DeleteObject(m_hBackgroundBrush);
-        m_hBackgroundBrush = CreateSolidBrush(TerminalBackground());
         ReleaseBackBuffer();
-        InvalidateRect(m_hHwnd, nullptr, TRUE);
+        InvalidateContent(nullptr, TRUE);
     }
 
     bool EnsureD2dResources()
     {
-        if (!m_pMonoFormats[0])
+        if (!m_pFonts->m_pMonoFormats[0] || !m_pFonts->m_pCjkFormats[0])
         {
             RecreateDirectWriteFormats();
         }
-        return m_pMonoFormats[0] && m_pCjkFormats[0];
+        return m_pFonts->m_pMonoFormats[0] && m_pFonts->m_pCjkFormats[0];
     }
 
     void RecreateDirectWriteFormats()
@@ -1346,7 +1371,7 @@ struct TerminalControl::Impl
         {
             return;
         }
-        for (IDWriteTextFormat *&tFormat : m_pMonoFormats)
+        for (IDWriteTextFormat *&tFormat : m_pFonts->m_pMonoFormats)
         {
             if (tFormat)
             {
@@ -1354,7 +1379,7 @@ struct TerminalControl::Impl
                 tFormat = nullptr;
             }
         }
-        for (IDWriteTextFormat *&tFormat : m_pCjkFormats)
+        for (IDWriteTextFormat *&tFormat : m_pFonts->m_pCjkFormats)
         {
             if (tFormat)
             {
@@ -1362,7 +1387,7 @@ struct TerminalControl::Impl
                 tFormat = nullptr;
             }
         }
-        const float fSize = static_cast<float>(MulDiv(11, static_cast<int>(detail::WindowDpi(m_hHwnd)), 72));
+        const float fSize = static_cast<float>(MulDiv(11, static_cast<int>(m_nFontDpi), 72));
         for (int nBold = 0; nBold < 2; ++nBold)
         {
             const DWRITE_FONT_WEIGHT tWeight = nBold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
@@ -1373,7 +1398,7 @@ struct TerminalControl::Impl
                                              DWRITE_FONT_STRETCH_NORMAL,
                                              fSize,
                                              L"en-US",
-                                             &m_pMonoFormats[nBold]);
+                                             &m_pFonts->m_pMonoFormats[nBold]);
             pDwriteFactory->CreateTextFormat(L"Microsoft YaHei UI",
                                              nullptr,
                                              tWeight,
@@ -1381,9 +1406,12 @@ struct TerminalControl::Impl
                                              DWRITE_FONT_STRETCH_NORMAL,
                                              fSize,
                                              L"zh-CN",
-                                             &m_pCjkFormats[nBold]);
+                                             &m_pFonts->m_pCjkFormats[nBold]);
         }
-        for (IDWriteTextFormat *pFormat : {m_pMonoFormats[0], m_pMonoFormats[1], m_pCjkFormats[0], m_pCjkFormats[1]})
+        for (IDWriteTextFormat *pFormat : {m_pFonts->m_pMonoFormats[0],
+                                           m_pFonts->m_pMonoFormats[1],
+                                           m_pFonts->m_pCjkFormats[0],
+                                           m_pFonts->m_pCjkFormats[1]})
         {
             if (pFormat)
             {
@@ -1418,6 +1446,11 @@ struct TerminalControl::Impl
             return false;
         }
         m_hBufferPreviousBitmap = reinterpret_cast<HBITMAP>(SelectObject(m_hBufferDc, m_hBufferBitmap));
+        if (!m_hBufferPreviousBitmap)
+        {
+            ReleaseBackBuffer();
+            return false;
+        }
         m_nBufferWidth = nWidth;
         m_nBufferHeight = nHeight;
         return true;
@@ -1444,7 +1477,10 @@ struct TerminalControl::Impl
             pSelf->ProcessOsc52Confirmation();
             return 0;
         case WM_CREATE:
-            pSelf->RecreateFont();
+            if (!pSelf->RecreateFont())
+            {
+                return -1;
+            }
             (void)CTerminalFeedScheduler::Current().Register(hWindow, pSelf->m_pWindowLifetime);
             return 0;
         case nKScheduledFeedMessage:
@@ -1488,9 +1524,21 @@ struct TerminalControl::Impl
             if (nWparam == tKHiddenBufferTimerId)
             {
                 // KillTimer 不移除已排队消息；旧回收消息不能释放刚重新显示/续租的画布。
-                if (pSelf->m_tHiddenBufferDeadline != std::chrono::steady_clock::time_point{} &&
-                    std::chrono::steady_clock::now() >= pSelf->m_tHiddenBufferDeadline)
+                if (pSelf->m_tHiddenBufferDeadline != std::chrono::steady_clock::time_point{})
                 {
+                    const auto tNow = std::chrono::steady_clock::now();
+                    if (tNow < pSelf->m_tHiddenBufferDeadline)
+                    {
+                        // SetTimer 粒度与 steady_clock 不同，消息可能略早；旧消息也可能属于
+                        // 上一轮租约。只补剩余时间，不能再等完整两秒或重新延长租期。
+                        const auto tRemaining =
+                            std::chrono::ceil<std::chrono::milliseconds>(pSelf->m_tHiddenBufferDeadline - tNow);
+                        if (!SetTimer(hWindow, tKHiddenBufferTimerId, static_cast<UINT>(tRemaining.count()), nullptr))
+                        {
+                            pSelf->ReleaseBackBuffer();
+                        }
+                        return 0;
+                    }
                     KillTimer(hWindow, tKHiddenBufferTimerId);
                     pSelf->m_tHiddenBufferDeadline = {};
                     if ((GetWindowLongPtrW(hWindow, GWL_STYLE) & WS_VISIBLE) == 0)
@@ -1547,7 +1595,7 @@ struct TerminalControl::Impl
                 pSelf->ResizeFromClient();
                 if (!lifetime.expired())
                 {
-                    InvalidateRect(hWindow, nullptr, TRUE);
+                    pSelf->InvalidateContent(nullptr, TRUE);
                 }
             }
             return 0;
@@ -1573,11 +1621,11 @@ struct TerminalControl::Impl
             return 0;
         case WM_SETFOCUS:
             pSelf->ScheduleCompletion();
-            InvalidateRect(hWindow, nullptr, FALSE);
+            pSelf->InvalidateCursor();
             break;
         case WM_KILLFOCUS:
             pSelf->ClearCompletion();
-            InvalidateRect(hWindow, nullptr, FALSE);
+            pSelf->InvalidateCursor();
             break;
         case WM_IME_STARTCOMPOSITION:
             pSelf->m_bImeComposing = true;
@@ -1601,6 +1649,24 @@ struct TerminalControl::Impl
             pSelf->OnMouseWheel(GET_WHEEL_DELTA_WPARAM(nWparam), tPoint.x, tPoint.y, GET_KEYSTATE_WPARAM(nWparam));
         }
             return 0;
+        case WM_SHOWWINDOW:
+            if (nWparam)
+            {
+                break;
+            }
+            [[fallthrough]];
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            // 切页、系统菜单或其他窗格接管捕获后，本窗口可能再也收不到原来的
+            // BUTTONUP。保留已选文字，但不能把下一次悬停当成拖选或远程拖动。
+            pSelf->m_bSelecting = false;
+            pSelf->m_bRemoteLeftDown = false;
+            pSelf->m_nLastRemoteMouseCell.reset();
+            if (nMessage != WM_CAPTURECHANGED && GetCapture() == hWindow)
+            {
+                ReleaseCapture();
+            }
+            break;
         case WM_LBUTTONDOWN:
             if (pSelf->m_bCompletionListOpen)
             {
@@ -1641,7 +1707,7 @@ struct TerminalControl::Impl
             pSelf->m_tSelectionStart = pSelf->PointFromMouse(GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam));
             pSelf->m_tSelectionEnd = pSelf->m_tSelectionStart;
             pSelf->m_nSelectionHistoryRevision = pSelf->State().scrollback_head_revision();
-            InvalidateRect(hWindow, nullptr, FALSE);
+            pSelf->InvalidateContent(nullptr, FALSE);
             return 0;
         case WM_MOUSEMOVE:
             if (pSelf->OnRemoteMouseMove(GET_X_LPARAM(nLparam), GET_Y_LPARAM(nLparam)))
@@ -1655,7 +1721,7 @@ struct TerminalControl::Impl
                 pSelf->m_bSelectionHasExtent = pSelf->m_bSelectionHasExtent || nX != pSelf->m_tSelectionAnchorPixel.x ||
                                                nY != pSelf->m_tSelectionAnchorPixel.y;
                 pSelf->m_tSelectionEnd = pSelf->PointFromMouse(nX, nY);
-                InvalidateRect(hWindow, nullptr, FALSE);
+                pSelf->InvalidateContent(nullptr, FALSE);
             }
             return 0;
         case WM_LBUTTONUP:
@@ -1673,7 +1739,7 @@ struct TerminalControl::Impl
                                                nY != pSelf->m_tSelectionAnchorPixel.y;
                 pSelf->m_tSelectionEnd = pSelf->PointFromMouse(nX, nY);
                 ReleaseCapture();
-                InvalidateRect(hWindow, nullptr, FALSE);
+                pSelf->InvalidateContent(nullptr, FALSE);
             }
             return 0;
         case WM_MBUTTONDOWN:
@@ -1754,35 +1820,64 @@ struct TerminalControl::Impl
         return tAtom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }
 
-    void RecreateFont()
+    bool RecreateFont()
     {
         ClearCompletion();
-        m_nFontDpi = detail::WindowDpi(m_hHwnd);
-        DeleteObject(m_hFont);
-        DeleteObject(m_hCjkFont);
+        // 控件创建时即加载。弱引用只命中同一 UI 线程最近的 DPI，不延长最后一个标签的资源寿命。
+        static thread_local std::weak_ptr<TFontSet> pRecent;
+        const UINT nDpi = detail::WindowDpi(m_hHwnd);
+        if (auto pShared = pRecent.lock(); pShared && pShared->m_nDpi == nDpi)
+        {
+            m_pFonts = std::move(pShared);
+            m_nCellWidth = m_pFonts->m_nWidth;
+            m_nCellHeight = m_pFonts->m_nHeight;
+            m_nFontDpi = nDpi;
+            return true;
+        }
+        std::shared_ptr<TFontSet> pNew;
+        try
+        {
+            pNew = std::make_shared<TFontSet>();
+        }
+        catch (const std::bad_alloc &)
+        {
+            return false;
+        }
+        pNew->m_nDpi = nDpi;
         LOGFONTW tDescription{};
-        tDescription.lfHeight = -MulDiv(11, static_cast<int>(detail::WindowDpi(m_hHwnd)), 72);
+        tDescription.lfHeight = -MulDiv(11, static_cast<int>(nDpi), 72);
         tDescription.lfWeight = FW_NORMAL;
         tDescription.lfQuality = CLEARTYPE_QUALITY;
         tDescription.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
         wcscpy_s(tDescription.lfFaceName, L"Consolas");
-        m_hFont = CreateFontIndirectW(&tDescription);
+        pNew->m_hFont = CreateFontIndirectW(&tDescription);
         tDescription.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
         wcscpy_s(tDescription.lfFaceName, L"Microsoft YaHei UI");
-        m_hCjkFont = CreateFontIndirectW(&tDescription);
+        pNew->m_hCjkFont = CreateFontIndirectW(&tDescription);
 
         HDC hDc = GetDC(m_hHwnd);
-        const HFONT hPrevious = reinterpret_cast<HFONT>(SelectObject(hDc, m_hFont));
+        if (!hDc)
+        {
+            return false;
+        }
+        const HFONT hPrevious = reinterpret_cast<HFONT>(SelectObject(hDc, pNew->m_hFont));
         SIZE tSize{};
         GetTextExtentPoint32W(hDc, L"M", 1, &tSize);
         TEXTMETRICW tMetrics{};
         GetTextMetricsW(hDc, &tMetrics);
-        m_nCellWidth = std::max(1L, tSize.cx);
-        m_nCellHeight = std::max(1L, tMetrics.tmHeight + tMetrics.tmExternalLeading);
         SelectObject(hDc, hPrevious);
         ReleaseDC(m_hHwnd, hDc);
-        // 保持启动时加载字体，但不再先Ensure创建一遍后又立刻重复创建。
+        if (!pNew->m_hFont || tSize.cx <= 0 || tMetrics.tmHeight <= 0)
+        {
+            return false;
+        }
+        m_nCellWidth = pNew->m_nWidth = tSize.cx;
+        m_nCellHeight = pNew->m_nHeight = tMetrics.tmHeight + tMetrics.tmExternalLeading;
+        m_nFontDpi = nDpi;
+        m_pFonts = std::move(pNew);
         RecreateDirectWriteFormats();
+        pRecent = m_pFonts;
+        return true;
     }
 
     const terminal::TerminalBuffer &State() const noexcept
@@ -1869,17 +1964,67 @@ struct TerminalControl::Impl
         return true;
     }
 
+    // 只在这一帧内复用字形排版。颜色由画刷决定，字体、列宽和码点必须全部相同。
+    // 固定大小避免随机输出把缓存撑大，也不让后台标签长期持有布局对象。
+    struct TFrameGlyph
+    {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> m_pLayout;
+        IDWriteTextFormat *m_pFormat{};
+        char32_t m_chCodepoint{};
+        int m_nColumns{};
+    };
+
+    void ClearBlankTail(RECT &tDirty) const
+    {
+        if (m_bSelectionHasExtent || !m_sCompletionSuffix.empty() || m_bCompletionListOpen)
+        {
+            return;
+        }
+        const auto nStart = ViewStart();
+        const auto tCursor = m_tModel.cursor();
+        const auto nMinimum = m_nViewOffset == 0 && tCursor.visible && GetFocus() == m_hHwnd ? tCursor.row + 1 : 0;
+        auto nRows = RowCount();
+        const auto tBackground = TerminalBackground();
+        while (nRows > nMinimum)
+        {
+            const auto *pLine = LineAt(nStart + nRows - 1);
+            if (pLine && std::any_of(pLine->cells.begin(),
+                                     pLine->cells.end(),
+                                     [tBackground](const auto &tCell)
+                                     {
+                                         return (tCell.codepoint && tCell.codepoint != U' ') ||
+                                                tCell.attributes.inverse || tCell.attributes.underline ||
+                                                ResolveColor(tCell.attributes.background, tBackground) != tBackground;
+                                     }))
+            {
+                break;
+            }
+            --nRows;
+        }
+        const LONG nBottom = static_cast<LONG>(nRows * m_nCellHeight);
+        if (nBottom == 0 || tDirty.bottom - nBottom > m_nCellHeight * 2)
+        {
+            const RECT tTail{0, nBottom, tDirty.right, tDirty.bottom};
+            SetDCBrushColor(m_hBufferDc, tBackground);
+            if (FillRect(m_hBufferDc, &tTail, static_cast<HBRUSH>(GetStockObject(DC_BRUSH))))
+            {
+                tDirty.bottom = nBottom;
+            }
+        }
+    }
+
     void Paint()
     {
         core::PerfScope tTiming("terminal_paint");
-        if (!EnsureD2dResources() || !m_pMonoFormats[0] || !m_pCjkFormats[0])
-        {
-            PaintGdi();
-            return;
-        }
         m_tModel.synchronize_cursor_row();
         PAINTSTRUCT tPaint{};
         HDC hWindowDc = BeginPaint(m_hHwnd, &tPaint);
+        if (!hWindowDc || IsRectEmpty(&tPaint.rcPaint) || !IsWindowVisible(m_hHwnd))
+        {
+            // 隐藏页可能收到已排队的绘制消息。保留内容脏标记，不重新分配刚归还的位图。
+            EndPaint(m_hHwnd, &tPaint);
+            return;
+        }
         RECT tClient{};
         GetClientRect(m_hHwnd, &tClient);
         const bool bNewBuffer =
@@ -1889,22 +2034,58 @@ struct TerminalControl::Impl
             EndPaint(m_hHwnd, &tPaint);
             return;
         }
-        const RECT tDirty = bNewBuffer ? tClient : tPaint.rcPaint;
+        RECT tDirty{};
+        if (bNewBuffer || m_bFullBufferDamage)
+        {
+            tDirty = tClient;
+            ClearBlankTail(tDirty);
+            if (IsRectEmpty(&tDirty))
+            {
+                m_bFullBufferDamage = false;
+                m_tBufferDamage = {};
+            }
+        }
+        else
+        {
+            IntersectRect(&tDirty, &m_tBufferDamage, &tClient);
+        }
+        const auto tPresent = [&]
+        {
+            const RECT &tExposed = tPaint.rcPaint;
+            BitBlt(hWindowDc,
+                   tExposed.left,
+                   tExposed.top,
+                   tExposed.right - tExposed.left,
+                   tExposed.bottom - tExposed.top,
+                   m_hBufferDc,
+                   tExposed.left,
+                   tExposed.top,
+                   SRCCOPY);
+        };
+        if (IsRectEmpty(&tDirty))
+        {
+            // 覆盖窗口移走/页面返回不是内容变化；不重新排版文字，只贴回有界租期内的位图。
+            tPresent();
+            EndPaint(m_hHwnd, &tPaint);
+            return;
+        }
         // Render the complete terminal into an off-screen bitmap. Readline
         // repeatedly shifts a suffix by one cell while Backspace/Delete is
         // held; clearing and drawing directly on the window exposes those
         // intermediate frames and can leave the old final glyph behind.
-        FillRect(m_hBufferDc, &tDirty, m_hBackgroundBrush);
-        const detail::SharedDcRenderContext tContext = detail::BindSharedDcRenderTarget(m_hBufferDc, tClient);
+        const auto tContext = EnsureD2dResources() ? detail::BindSharedDcRenderTarget(m_hBufferDc, tDirty)
+                                                   : detail::SharedDcRenderContext{};
         if (!tContext)
         {
+            PaintGdi(hWindowDc, tClient);
             EndPaint(m_hHwnd, &tPaint);
             return;
         }
         ID2D1DCRenderTarget *pRenderTarget = tContext.target;
         ID2D1SolidColorBrush *pD2dBrush = tContext.brush;
         pRenderTarget->BeginDraw();
-        pRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+        pRenderTarget->SetTransform(
+            D2D1::Matrix3x2F::Translation(-static_cast<float>(tDirty.left), -static_cast<float>(tDirty.top)));
         pRenderTarget->PushAxisAlignedClip(D2D1::RectF(static_cast<float>(tDirty.left),
                                                        static_cast<float>(tDirty.top),
                                                        static_cast<float>(tDirty.right),
@@ -1976,6 +2157,8 @@ struct TerminalControl::Impl
         }
 
         // 第二遍只绘制文字和装饰线，背景已经稳定，不再有后绘制背景覆盖宽字形的问题。
+        std::array<TFrameGlyph, 256> arGlyphs{};
+        auto *pFactory = detail::SharedDWriteFactory();
         for (std::size_t nRow = nFirstRow; nRow < nLastRow; ++nRow)
         {
             const std::size_t nAbsoluteLine = nStart + nRow;
@@ -1988,7 +2171,7 @@ struct TerminalControl::Impl
             for (std::size_t nColumn = 0; nColumn < nVisibleColumns; ++nColumn)
             {
                 const terminal::TerminalCell &tCell = pLine->cells[nColumn];
-                if (tCell.width == 0)
+                if (tCell.width == 0 || ((!tCell.codepoint || tCell.codepoint == U' ') && !tCell.attributes.underline))
                 {
                     continue;
                 }
@@ -2013,17 +2196,44 @@ struct TerminalControl::Impl
                 if (!sText.empty() && tCell.codepoint != U' ')
                 {
                     const int nBold = tCell.attributes.bold ? 1 : 0;
-                    IDWriteTextFormat *pFormat =
-                        NeedsCjkFont(tCell.codepoint) ? m_pCjkFormats[nBold] : m_pMonoFormats[nBold];
+                    auto *const *pFormats =
+                        NeedsCjkFont(tCell.codepoint) ? m_pFonts->m_pCjkFormats : m_pFonts->m_pMonoFormats;
+                    IDWriteTextFormat *pFormat = pFormats[nBold] ? pFormats[nBold] : pFormats[0];
                     pD2dBrush->SetColor(D2D1::ColorF(GetRValue(tForeground) / 255.0F,
                                                      GetGValue(tForeground) / 255.0F,
                                                      GetBValue(tForeground) / 255.0F));
-                    pRenderTarget->DrawTextW(sText.c_str(),
-                                             static_cast<UINT32>(sText.size()),
-                                             pFormat,
-                                             tCellRect,
-                                             pD2dBrush,
-                                             D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    auto &tGlyph = arGlyphs[tCell.codepoint % arGlyphs.size()];
+                    if (tGlyph.m_chCodepoint != tCell.codepoint || tGlyph.m_pFormat != pFormat ||
+                        tGlyph.m_nColumns != nDisplayColumns)
+                    {
+                        tGlyph.m_chCodepoint = tCell.codepoint;
+                        tGlyph.m_pFormat = pFormat;
+                        tGlyph.m_nColumns = nDisplayColumns;
+                        tGlyph.m_pLayout.Reset();
+                        if (pFactory)
+                        {
+                            pFactory->CreateTextLayout(sText.data(),
+                                                       static_cast<UINT32>(sText.size()),
+                                                       pFormat,
+                                                       fRight - fLeft,
+                                                       fBottom - fTop,
+                                                       tGlyph.m_pLayout.GetAddressOf());
+                        }
+                    }
+                    if (tGlyph.m_pLayout)
+                    {
+                        pRenderTarget->DrawTextLayout(
+                            D2D1::Point2F(fLeft, fTop), tGlyph.m_pLayout.Get(), pD2dBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    else
+                    {
+                        pRenderTarget->DrawTextW(sText.data(),
+                                                 static_cast<UINT32>(sText.size()),
+                                                 pFormat,
+                                                 tCellRect,
+                                                 pD2dBrush,
+                                                 D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
                 }
                 if (tCell.attributes.underline)
                 {
@@ -2052,43 +2262,28 @@ struct TerminalControl::Impl
         if (SUCCEEDED(tResult))
         {
             DrawCompletionList();
-            BitBlt(hWindowDc,
-                   tDirty.left,
-                   tDirty.top,
-                   tDirty.right - tDirty.left,
-                   tDirty.bottom - tDirty.top,
-                   m_hBufferDc,
-                   tDirty.left,
-                   tDirty.top,
-                   SRCCOPY);
-        }
-        else if (tResult == D2DERR_RECREATE_TARGET)
-        {
-            detail::ResetSharedDcRenderTarget();
-            InvalidateRect(m_hHwnd, nullptr, FALSE);
+            m_bFullBufferDamage = false;
+            m_tBufferDamage = {};
+            // 内容脏区与暴露区可能不同：隐藏时更新了某一行，返回仍须贴回整个暴露区。
+            tPresent();
         }
         else
         {
-            InvalidateRect(m_hHwnd, nullptr, FALSE);
+            // 持续设备异常不能靠反复投递 WM_PAINT 自旋。当前帧直接回退，下次自然重绘再试。
+            detail::ResetSharedDcRenderTarget();
+            PaintGdi(hWindowDc, tClient);
         }
         EndPaint(m_hHwnd, &tPaint);
     }
 
-    void PaintGdi()
+    void PaintGdi(HDC hWindowDc, const RECT &tClient)
     {
-        m_tModel.synchronize_cursor_row();
-        PAINTSTRUCT tPaint{};
-        HDC hWindowDc = BeginPaint(m_hHwnd, &tPaint);
-        RECT tClient{};
-        GetClientRect(m_hHwnd, &tClient);
-        if (!EnsureBackBuffer(hWindowDc, tClient.right, tClient.bottom))
-        {
-            EndPaint(m_hHwnd, &tPaint);
-            return;
-        }
-        HFONT hPreviousFont = reinterpret_cast<HFONT>(SelectObject(m_hBufferDc, m_hFont));
-        HFONT hActiveFont = m_hFont;
-        FillRect(m_hBufferDc, &tClient, m_hBackgroundBrush);
+        // 不把两种字形栅格化结果混在缓存中；DirectWrite 恢复后从完整帧开始。
+        m_bFullBufferDamage = true;
+        HFONT hPreviousFont = reinterpret_cast<HFONT>(SelectObject(m_hBufferDc, m_pFonts->m_hFont));
+        HFONT hActiveFont = m_pFonts->m_hFont;
+        SetDCBrushColor(m_hBufferDc, TerminalBackground());
+        FillRect(m_hBufferDc, &tClient, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         SetBkMode(m_hBufferDc, OPAQUE);
         const COLORREF tTerminalBackground = TerminalBackground();
 
@@ -2166,7 +2361,8 @@ struct TerminalControl::Impl
                 {
                     tForeground = TerminalSelectionForeground();
                 }
-                HFONT hDesiredFont = NeedsCjkFont(tCell.codepoint) && m_hCjkFont ? m_hCjkFont : m_hFont;
+                HFONT hDesiredFont =
+                    NeedsCjkFont(tCell.codepoint) && m_pFonts->m_hCjkFont ? m_pFonts->m_hCjkFont : m_pFonts->m_hFont;
                 if (hDesiredFont != hActiveFont)
                 {
                     SelectObject(m_hBufferDc, hDesiredFont);
@@ -2198,12 +2394,12 @@ struct TerminalControl::Impl
                         static_cast<LONG>(tCursor.row * m_nCellHeight + m_nCellHeight - 2),
                         static_cast<LONG>((tCursor.column + 1) * m_nCellWidth),
                         static_cast<LONG>((tCursor.row + 1) * m_nCellHeight)};
-            FillRect(m_hBufferDc, &tCaret, m_hCaretBrush);
+            SetDCBrushColor(m_hBufferDc, RGB(92, 207, 130));
+            FillRect(m_hBufferDc, &tCaret, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         }
         DrawCompletionList();
         BitBlt(hWindowDc, 0, 0, tClient.right, tClient.bottom, m_hBufferDc, 0, 0, SRCCOPY);
         SelectObject(m_hBufferDc, hPreviousFont);
-        EndPaint(m_hHwnd, &tPaint);
     }
 
     void ResizeFromClient()
@@ -2302,13 +2498,27 @@ struct TerminalControl::Impl
             return;
         }
         ReleaseBackBuffer();
-        InvalidateRect(hWindow, nullptr, FALSE);
+        InvalidateContent(nullptr, FALSE);
         if (bFocus && IsWindowVisible(hWindow))
         {
             SetFocus(hWindow);
         }
         ScheduleCompletion();
         ScheduleOsc52Confirmation();
+    }
+
+    void ResetGridSelection()
+    {
+        // 重排或裁剪历史后物理行号不再有效。同步结束本地拖选，避免丢失
+        // BUTTONUP 后仍由该窗格捕获鼠标；不要中断远程程序自己的鼠标报告。
+        const bool bRelease = m_bSelecting && m_hHwnd && GetCapture() == m_hHwnd;
+        m_tSelectionStart.reset();
+        m_tSelectionEnd.reset();
+        m_bSelectionHasExtent = m_bSelecting = false;
+        if (bRelease)
+        {
+            ReleaseCapture();
+        }
     }
 
     void ResizeModel(int nWidth, int nHeight)
@@ -2333,6 +2543,12 @@ struct TerminalControl::Impl
         if (nWidth < m_nCellWidth * static_cast<int>(nKMinimumStableColumns) ||
             nHeight < m_nCellHeight * static_cast<int>(nKMinimumStableRows))
         {
+            // 已经收起的窗格不能再提交上一个拖拽中间尺寸。恢复时会按实际客户区重新计算。
+            if (m_nPendingPtyResize)
+            {
+                KillTimer(m_hHwnd, tKResizeCommitTimerId);
+                m_nPendingPtyResize.reset();
+            }
             return;
         }
         const std::size_t nColumns =
@@ -2373,14 +2589,11 @@ struct TerminalControl::Impl
         }
         else
         {
-            // 重排后旧的物理行列不再对应原文字，不能保留选区去复制另一段内容。
-            m_tSelectionStart.reset();
-            m_tSelectionEnd.reset();
-            m_bSelectionHasExtent = m_bSelecting = false;
+            ResetGridSelection();
             m_tModel.resize(nRows, nColumns);
             m_nViewOffset = std::min(m_nViewOffset, HistorySize());
         }
-        InvalidateRect(m_hHwnd, nullptr, FALSE);
+        InvalidateContent(nullptr, FALSE);
     }
 
     void CommitPendingPtyResize()
@@ -2398,12 +2611,9 @@ struct TerminalControl::Impl
         m_tCommandTracker.Suspend();
         ClearCompletion();
         ++m_nModelGeneration;
-        m_tSelectionStart.reset();
-        m_tSelectionEnd.reset();
-        m_bSelectionHasExtent = m_bSelecting = false;
+        ResetGridSelection();
         m_tModel.resize(rows, columns);
         m_nViewOffset = std::min(m_nViewOffset, HistorySize());
-        const HWND hWindow = m_hHwnd;
         const std::weak_ptr<int> lifetime = m_pWindowLifetime;
         auto tCallback = m_tResizeCallback;
         if (tCallback)
@@ -2412,7 +2622,7 @@ struct TerminalControl::Impl
         }
         if (!lifetime.expired())
         {
-            InvalidateRect(hWindow, nullptr, FALSE);
+            InvalidateContent(nullptr, FALSE);
         }
     }
 
@@ -2468,13 +2678,7 @@ struct TerminalControl::Impl
             m_tModel.feed(tPiece);
             if (tHistoryRevision != State().scrollback_head_revision())
             {
-                m_tSelectionStart.reset();
-                m_tSelectionEnd.reset();
-                m_bSelectionHasExtent = m_bSelecting = false;
-                if (GetCapture() == m_hHwnd)
-                {
-                    ReleaseCapture();
-                }
+                ResetGridSelection();
             }
             ++m_nModelGeneration;
             if (bRemoteSource && tPiece.ends_with('\n'))
@@ -2612,12 +2816,12 @@ struct TerminalControl::Impl
             {
                 const LONG nTop = static_cast<LONG>(tRow * m_nCellHeight);
                 RECT tChanged{tClient.left, nTop, tClient.right, nTop + m_nCellHeight};
-                InvalidateRect(m_hHwnd, &tChanged, FALSE);
+                InvalidateContent(&tChanged, FALSE);
             }
             return;
         }
 #endif
-        InvalidateRect(m_hHwnd, nullptr, FALSE);
+        InvalidateContent(nullptr, FALSE);
     }
 
     void EmitProtocolBytes(std::string_view sBytes, bool bRevealCurrentLine = true)
@@ -2627,7 +2831,7 @@ struct TerminalControl::Impl
             if (bRevealCurrentLine && m_nViewOffset != 0)
             {
                 m_nViewOffset = 0;
-                InvalidateRect(m_hHwnd, nullptr, FALSE);
+                InvalidateContent(nullptr, FALSE);
             }
             try
             {
@@ -2753,7 +2957,7 @@ struct TerminalControl::Impl
             if (bRevealCurrentLine && m_nViewOffset != 0)
             {
                 m_nViewOffset = 0;
-                InvalidateRect(m_hHwnd, nullptr, FALSE);
+                InvalidateContent(nullptr, FALSE);
             }
             ScheduleCompletion();
             ReportCompletionReason();
@@ -2864,7 +3068,7 @@ struct TerminalControl::Impl
                 m_bCompletionListOpen = false; // 太矮时只保留灰字，不劫持看不见的列表导航。
                 return true;
             }
-            InvalidateRect(m_hHwnd, &tBounds, FALSE);
+            InvalidateContent(&tBounds, FALSE);
             return true;
         }
         if (m_bCompletionListOpen && HasVisibleSuggestion() && !bAlt && !bControl && !bShift &&
@@ -2957,7 +3161,7 @@ struct TerminalControl::Impl
             {
                 m_nViewOffset = m_nViewOffset > nPage ? m_nViewOffset - nPage : 0;
             }
-            InvalidateRect(m_hHwnd, nullptr, FALSE);
+            InvalidateContent(nullptr, FALSE);
             return true;
         }
         switch (nKey)
@@ -3211,15 +3415,25 @@ struct TerminalControl::Impl
         EmitProtocolBytes(sSequence);
     }
 
+    void ClearSelectionForRemoteMouse()
+    {
+        if (m_bSelectionHasExtent)
+        {
+            // 选区可能跨行，焦点变化只重画光标行，不能依赖远端恰好回显。
+            InvalidateContent();
+        }
+        m_tSelectionStart.reset();
+        m_tSelectionEnd.reset();
+        m_bSelectionHasExtent = false;
+    }
+
     bool RemoteMouseButton(int nButton, int nX, int nY, bool bRelease)
     {
         if (!RemoteMouseEnabled())
         {
             return false;
         }
-        m_tSelectionStart.reset();
-        m_tSelectionEnd.reset();
-        m_bSelectionHasExtent = false;
+        ClearSelectionForRemoteMouse();
         EmitMouse(nButton, nX, nY, bRelease);
         return true;
     }
@@ -3230,23 +3444,16 @@ struct TerminalControl::Impl
         {
             return false;
         }
-        m_tSelectionStart.reset();
-        m_tSelectionEnd.reset();
-        m_bSelectionHasExtent = false;
+        ClearSelectionForRemoteMouse();
         m_bRemoteLeftDown = true;
         m_nLastRemoteMouseCell = MouseCell(nX, nY);
-        const std::weak_ptr<int> lifetime = m_pWindowLifetime;
         EmitMouse(0, nX, nY, false);
-        if (!lifetime.expired())
-        {
-            InvalidateRect(m_hHwnd, nullptr, FALSE);
-        }
         return true;
     }
 
     bool OnRemoteMouseMove(int nX, int nY)
     {
-        if (!RemoteMouseEnabled())
+        if (m_bSelecting || !RemoteMouseEnabled())
         {
             return false;
         }
@@ -3312,7 +3519,7 @@ struct TerminalControl::Impl
             m_nViewOffset =
                 m_nViewOffset > static_cast<std::size_t>(nLines) ? m_nViewOffset - static_cast<std::size_t>(nLines) : 0;
         }
-        InvalidateRect(m_hHwnd, nullptr, FALSE);
+        InvalidateContent(nullptr, FALSE);
     }
 
     void PlaceFindBar()
@@ -3338,7 +3545,7 @@ struct TerminalControl::Impl
                 if (tAction == detail::CFindBar::Action::Changed || tAction == detail::CFindBar::Action::Closed)
                 {
                     PlaceFindBar();
-                    InvalidateRect(m_hHwnd, nullptr, FALSE);
+                    InvalidateContent(nullptr, FALSE);
                 }
                 else
                 {
@@ -3474,7 +3681,7 @@ struct TerminalControl::Impl
         const auto tHistory = HistorySize();
         m_nViewOffset = chosen->m_tFirst.m_nLine < tHistory ? tHistory - chosen->m_tFirst.m_nLine : 0;
         m_tFindBar.Status(L"已定位");
-        InvalidateRect(m_hHwnd, nullptr, FALSE);
+        InvalidateContent(nullptr, FALSE);
         return true;
     }
 
@@ -3915,6 +4122,7 @@ void TerminalControl::Show(bool bVisible)
     ShowWindow(m_pImpl->m_hHwnd, bVisible ? SW_SHOW : SW_HIDE);
     if (bVisible)
     {
+        // 显示只请求呈现；输出、选区、主题等真实变化由 InvalidateContent 单独记账。
         InvalidateRect(m_pImpl->m_hHwnd, nullptr, FALSE);
     }
 }
@@ -3954,12 +4162,10 @@ void TerminalControl::SetScrollbackByteLimit(const std::size_t nBytes)
     if (m_pImpl->HistorySize() != tPrevious)
     {
         m_pImpl->m_nViewOffset = std::min(m_pImpl->m_nViewOffset, m_pImpl->HistorySize());
-        m_pImpl->m_tSelectionStart.reset();
-        m_pImpl->m_tSelectionEnd.reset();
-        m_pImpl->m_bSelectionHasExtent = false;
+        m_pImpl->ResetGridSelection();
         if (m_pImpl->m_hHwnd)
         {
-            InvalidateRect(m_pImpl->m_hHwnd, nullptr, FALSE);
+            m_pImpl->InvalidateContent(nullptr, FALSE);
         }
     }
 }
@@ -4365,7 +4571,7 @@ bool TerminalControl::SetCompletionSuggestion(std::wstring sSuffix,
               static_cast<LONG>(tCursor.row * m_pImpl->m_nCellHeight),
               static_cast<LONG>(m_pImpl->ColumnCount() * m_pImpl->m_nCellWidth),
               static_cast<LONG>((tCursor.row + 1) * m_pImpl->m_nCellHeight)};
-    InvalidateRect(m_pImpl->m_hHwnd, &tRow, FALSE);
+    m_pImpl->InvalidateContent(&tRow, FALSE);
     return true;
 }
 
@@ -4440,7 +4646,7 @@ bool TerminalControl::SetCompletionSuggestions(std::vector<CompletionSuggestion>
     const auto tPopup = m_pImpl->CompletionPopupBounds();
     if (tPopup.bottom > tPopup.top)
     {
-        InvalidateRect(hwnd(), &tPopup, FALSE);
+        m_pImpl->InvalidateContent(&tPopup, FALSE);
     }
     m_pImpl->ArmCompletionExpiry();
     return true;

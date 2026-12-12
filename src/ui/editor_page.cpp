@@ -508,6 +508,8 @@ constexpr int nKDocumentTabFirstId = 4500;
 constexpr int nKDocumentCloseFirstId = 5500;
 constexpr UINT nKUpdateHorizontalScrollbarMessage = WM_APP + 0x231;
 constexpr UINT_PTR tKTabMotionTimerId = 1;
+constexpr UINT_PTR tKHeaderReleaseTimerId = 2;
+constexpr UINT nKHeaderReuseMs = 2000;
 constexpr ULONGLONG tKTabMotionDurationMs = 120;
 
 bool ClientAnimationsEnabled() noexcept
@@ -1143,7 +1145,38 @@ struct EditorPage::Impl
     ULONGLONG m_tTabMotionStart{};
     float m_fTabMotionProgress{1.0F};
     std::vector<TDocumentState> m_arDocuments;
-    std::vector<EditorFileEntry> m_arFileEntries;
+    // 普通行只保留一个文件名和标记。快捷方式、占位提示和调用方显式提供的
+    // 扩展字段按需随行移动，双击时仍交付完整的 EditorFileEntry。
+    struct TFileRow
+    {
+        std::wstring name;
+        bool directory{};
+        bool local_shortcut{};
+        bool placeholder{};
+        std::unique_ptr<EditorFileEntry> m_pDetails;
+
+        explicit TFileRow(EditorFileEntry &&tEntry)
+            : name(std::move(tEntry.name)), directory(tEntry.directory), local_shortcut(tEntry.local_shortcut),
+              placeholder(tEntry.placeholder)
+        {
+            if (!tEntry.icon_path.empty() || !tEntry.status.empty() || !tEntry.size.empty() ||
+                !tEntry.modified.empty() || !tEntry.permissions.empty() || !tEntry.owner.empty())
+            {
+                m_pDetails = std::make_unique<EditorFileEntry>(std::move(tEntry));
+            }
+        }
+
+        EditorFileEntry Entry() const
+        {
+            EditorFileEntry tEntry = m_pDetails ? *m_pDetails : EditorFileEntry{};
+            tEntry.name = name;
+            tEntry.directory = directory;
+            tEntry.local_shortcut = local_shortcut;
+            tEntry.placeholder = placeholder;
+            return tEntry;
+        }
+    };
+    std::vector<TFileRow> m_arFileEntries;
     ViewState m_tDirectoryState{ViewPhase::Idle, L"双击侧栏服务器以打开文件", ViewRecoveryAction::None};
     ViewActionCallback m_tViewAction;
     int m_nFileColumnWidth{-1};
@@ -1183,6 +1216,15 @@ struct EditorPage::Impl
         switch (nMessage)
         {
         case WM_TIMER:
+            if (nWparam == tKHeaderReleaseTimerId)
+            {
+                KillTimer(hWindow, tKHeaderReleaseTimerId);
+                if (!(GetWindowLongPtrW(hWindow, GWL_STYLE) & WS_VISIBLE))
+                {
+                    pSelf->m_tSurface.ReleaseCachedHeader();
+                }
+                return 0;
+            }
             if (nWparam == tKTabMotionTimerId)
             {
                 pSelf->TickTabMotion();
@@ -1201,6 +1243,8 @@ struct EditorPage::Impl
             }
             break;
         case WM_DESTROY:
+            KillTimer(hWindow, tKHeaderReleaseTimerId);
+            pSelf->m_tSurface.ReleaseCachedHeader();
             KillTimer(hWindow, tKTabMotionTimerId);
             break;
         case WM_SIZE:
@@ -1371,7 +1415,9 @@ struct EditorPage::Impl
             RECT tRect{};
             GetClientRect(hWindow, &tRect);
             pSelf->BuildSurface(tRect.right, tRect.bottom);
-            pSelf->m_tSurface.Paint(detail::UiColor(detail::kWindowColor));
+            const bool bLarge = static_cast<std::int64_t>(tRect.right) * tRect.bottom >= 1500000 &&
+                                IsWindowVisible(hWindow) && pSelf->ActiveDocument();
+            pSelf->m_tSurface.Paint(detail::UiColor(detail::kWindowColor), bLarge && !pSelf->m_bConflictVisible);
             return 0;
         }
         case WM_PRINTCLIENT:
@@ -3172,6 +3218,18 @@ struct EditorPage::Impl
         InvalidateRect(m_hHwnd, nullptr, FALSE);
     }
 
+    // 仅用于更换整份文档（含关闭最后一页），不是页面显隐。原先 SETTEXT 会将旧文本
+    // 保存到撤销栈，然后又立即清空；载入期间暂停记录，避免同时保留两份大文件。
+    void LoadEditorSnapshot(const char *pText) const
+    {
+        const auto bUndo = SendMessageW(m_hEditor, 2019 /* SCI_GETUNDOCOLLECTION */, 0, 0);
+        SendMessageW(m_hEditor, nKSciSetChangeHistory, 0, 0);
+        SendMessageW(m_hEditor, 2012 /* SCI_SETUNDOCOLLECTION */, FALSE, 0);
+        SendMessageW(m_hEditor, 2075 /* SCI_EMPTYUNDOBUFFER */, 0, 0);
+        SendMessageA(m_hEditor, nKSciSetText, 0, reinterpret_cast<LPARAM>(pText));
+        SendMessageW(m_hEditor, 2012 /* SCI_SETUNDOCOLLECTION */, bUndo, 0);
+    }
+
     void LoadActiveDocument()
     {
         if (m_tActiveId && !m_bEditorInitializationAttempted &&
@@ -3213,9 +3271,8 @@ struct EditorPage::Impl
             {
                 ShowWindow(m_hPreview, SW_HIDE);
                 ShowWindow(m_hEditor, SW_SHOW);
-                SendMessageW(m_hEditor, nKSciSetChangeHistory, 0, 0);
                 SendMessageW(m_hEditor, nKSciSetReadOnly, FALSE, 0);
-                SendMessageA(m_hEditor, nKSciSetText, 0, reinterpret_cast<LPARAM>(""));
+                LoadEditorSnapshot("");
                 SendMessageW(m_hEditor, nKSciSetScrollWidth, 1, 0);
                 SendMessageW(m_hEditor, nKSciSetReadOnly, TRUE, 0);
                 SendMessageW(m_hEditor, nKSciSetHScrollBar, FALSE, 0);
@@ -3244,7 +3301,7 @@ struct EditorPage::Impl
                                  pDocument->m_tEncoding == EditorTextEncoding::Legacy8Bit ? 0 : nKScCpUtf8,
                                  0);
                     SendMessageW(m_hEditor, nKSciSetEolMode, ScintillaEol(pDocument->m_tEol), 0);
-                    SendMessageA(m_hEditor, nKSciSetText, 0, reinterpret_cast<LPARAM>(Text(*pDocument).c_str()));
+                    LoadEditorSnapshot(Text(*pDocument).c_str());
                     SendMessageW(m_hEditor, nKSciSetScrollWidth, EstimatedTextWidth(Text(*pDocument)), 0);
                 }
                 else
@@ -3261,13 +3318,12 @@ struct EditorPage::Impl
                     }
                     const std::string sPreviewUtf8 = WideToUtf8(sPreviewText);
                     SendMessageW(m_hEditor, nKSciSetCodePage, nKScCpUtf8, 0);
-                    SendMessageA(m_hEditor, nKSciSetText, 0, reinterpret_cast<LPARAM>(sPreviewUtf8.c_str()));
+                    LoadEditorSnapshot(sPreviewUtf8.c_str());
                     SendMessageW(m_hEditor, nKSciSetScrollWidth, EstimatedTextWidth(sPreviewUtf8), 0);
                 }
                 UpdateLineNumberMargin();
                 ScheduleHorizontalScrollbarUpdate();
                 ConfigureLexer(*pDocument);
-                SendMessageW(m_hEditor, 2075 /* SCI_EMPTYUNDOBUFFER */, 0, 0);
                 SendMessageW(m_hEditor, nKSciSetSavePoint, 0, 0);
                 pDocument->m_bTrustedSavepoint = !pDocument->m_bDirty;
                 if (!pDocument->m_bDirty)
@@ -3463,7 +3519,8 @@ struct EditorPage::Impl
         m_sDocumentLoadError.clear();
         LoadActiveDocument();
         ReclaimInactiveCleanDocuments(16U * 1024U * 1024U);
-        if (pWeak.expired())
+        // 回收回调可能已经关闭该标签或改选另一文档，不能再通知外部旧的活动 ID。
+        if (pWeak.expired() || m_tActiveId != tId)
         {
             return false;
         }
@@ -3627,10 +3684,10 @@ struct EditorPage::Impl
         {
             return {};
         }
-        const EditorFileEntry &tEntry = m_arFileEntries[nRow];
-        if (tEntry.placeholder && !tEntry.status.empty())
+        const auto &tEntry = m_arFileEntries[nRow];
+        if (tEntry.placeholder && tEntry.m_pDetails && !tEntry.m_pDetails->status.empty())
         {
-            return tEntry.name + L" · " + tEntry.status;
+            return tEntry.name + L" · " + tEntry.m_pDetails->status;
         }
         return tEntry.local_shortcut ? local_shortcut::DisplayName(tEntry.name) : tEntry.name;
     }
@@ -3641,7 +3698,7 @@ struct EditorPage::Impl
         {
             return m_nFileIcon;
         }
-        const EditorFileEntry &tEntry = m_arFileEntries[nRow];
+        const auto &tEntry = m_arFileEntries[nRow];
         if (tEntry.placeholder)
         {
             return -1;
@@ -3650,9 +3707,9 @@ struct EditorPage::Impl
         {
             return m_nFolderIcon;
         }
-        if (!tEntry.icon_path.empty())
+        if (tEntry.m_pDetails && !tEntry.m_pDetails->icon_path.empty())
         {
-            return file_icons::IconForPath(tEntry.icon_path);
+            return file_icons::IconForPath(tEntry.m_pDetails->icon_path);
         }
         return file_icons::IconForFileName(tEntry.name);
     }
@@ -3680,7 +3737,7 @@ struct EditorPage::Impl
         EditorFileActivation tActivation;
         tActivation.server_id = SelectedServerId();
         tActivation.directory = WindowText(m_hPathEdit);
-        tActivation.entry = m_arFileEntries[tIndex];
+        tActivation.entry = m_arFileEntries[tIndex].Entry();
         InvokeSafely(m_tFileActivation, std::move(tActivation));
     }
 
@@ -4700,6 +4757,17 @@ void EditorPage::SetBounds(int nX, int nY, int nWidth, int nHeight)
 
 void EditorPage::Show(bool bVisible)
 {
+    if (m_pImpl->m_tSurface.HasCachedHeader())
+    {
+        if (bVisible)
+        {
+            KillTimer(m_pImpl->m_hHwnd, tKHeaderReleaseTimerId);
+        }
+        else if (!SetTimer(m_pImpl->m_hHwnd, tKHeaderReleaseTimerId, nKHeaderReuseMs, nullptr))
+        {
+            m_pImpl->m_tSurface.ReleaseCachedHeader();
+        }
+    }
     if (!bVisible)
     {
         ShowWindow(m_pImpl->m_hHwnd, SW_HIDE);
@@ -4717,10 +4785,9 @@ void EditorPage::Show(bool bVisible)
     {
         m_pImpl->ScheduleHorizontalScrollbarUpdate();
     }
-    RedrawWindow(m_pImpl->m_hHwnd,
-                 nullptr,
-                 nullptr,
-                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | (bRestoring ? 0 : RDW_UPDATENOW));
+    // 保留整个子树的失效通知以防离页残影，但不在导航回调内同步擦除/重画 Scintilla。
+    // 首帧由消息循环合并提交，未保存文本和待恢复的换行锚点不受影响。
+    RedrawWindow(m_pImpl->m_hHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
 }
 
 void EditorPage::ShowFindBar(bool bReplace)
@@ -4842,13 +4909,17 @@ void EditorPage::SetRemotePath(std::wstring sRemotePath)
 
 void EditorPage::SetFileEntries(std::vector<EditorFileEntry> arEntries)
 {
-    std::erase_if(arEntries,
-                  [](const EditorFileEntry &tEntry)
-                  {
-                      return tEntry.name.empty() || (tEntry.name != L".." && tEntry.name.front() == L'.');
-                  });
-    std::ranges::sort(arEntries,
-                      [](const EditorFileEntry &tLeft, const EditorFileEntry &tRight)
+    std::vector<Impl::TFileRow> arRows;
+    arRows.reserve(arEntries.size());
+    for (auto &tEntry : arEntries)
+    {
+        if (!tEntry.name.empty() && (tEntry.name == L".." || tEntry.name.front() != L'.'))
+        {
+            arRows.emplace_back(std::move(tEntry));
+        }
+    }
+    std::ranges::sort(arRows,
+                      [](const auto &tLeft, const auto &tRight)
                       {
                           if (tLeft.name == L".." || tRight.name == L"..")
                           {
@@ -4860,20 +4931,20 @@ void EditorPage::SetFileEntries(std::vector<EditorFileEntry> arEntries)
                           }
                           return _wcsicmp(tLeft.name.c_str(), tRight.name.c_str()) < 0;
                       });
-    const bool bOnlyParent = arEntries.size() == 1 && arEntries.front().name == L"..";
-    if (arEntries.empty() || bOnlyParent)
+    const bool bOnlyParent = arRows.size() == 1 && arRows.front().name == L"..";
+    if (arRows.empty() || bOnlyParent)
     {
         m_pImpl->m_tDirectoryState = {ViewPhase::Empty, L"文件夹为空", ViewRecoveryAction::None};
         EditorFileEntry tPlaceholder;
         tPlaceholder.name = L"文件夹为空";
         tPlaceholder.placeholder = true;
-        arEntries.push_back(std::move(tPlaceholder));
+        arRows.emplace_back(std::move(tPlaceholder));
     }
     else
     {
         m_pImpl->m_tDirectoryState = {ViewPhase::Ready, {}, ViewRecoveryAction::None};
     }
-    m_pImpl->m_arFileEntries = std::move(arEntries);
+    m_pImpl->m_arFileEntries = std::move(arRows);
     table::SetRowCount(m_pImpl->m_hFileList, m_pImpl->m_arFileEntries.size());
     table::Refresh(m_pImpl->m_hFileList);
 }
@@ -4901,7 +4972,9 @@ void EditorPage::SetDirectoryState(ViewState tState)
     {
         tPlaceholder.status = L"双击管理";
     }
-    m_pImpl->m_arFileEntries = {std::move(tPlaceholder)};
+    std::vector<Impl::TFileRow> arRows;
+    arRows.emplace_back(std::move(tPlaceholder));
+    m_pImpl->m_arFileEntries = std::move(arRows);
     table::SetRowCount(m_pImpl->m_hFileList, 1);
     table::Refresh(m_pImpl->m_hFileList);
 }
@@ -5018,7 +5091,15 @@ EditorDocumentId EditorPage::OpenBinaryDocument(EditorDocumentDescriptor tDocume
         pExisting->m_sTitle = std::move(tDocument.title);
         m_pImpl->BindDocumentServer(*pExisting, std::move(tDocument.server_id));
         pExisting->m_sRemotePath = std::move(tDocument.remote_path);
-        pExisting->m_sContent.clear();
+        // 同一路径重新打开可能已经变成二进制。必须同时解除旧正文和冷缓存回调，
+        // 否则激活预览时会尝试恢复旧文本，甚至因旧快照不可用而无法切到该标签。
+        std::string{}.swap(pExisting->m_sContent);
+        pExisting->m_pSharedContent.reset();
+        pExisting->m_pReloadContent = {};
+        pExisting->m_bReleaseCleanContent = {};
+        pExisting->m_bTextUnloaded = false;
+        pExisting->m_arChangedLines.clear();
+        pExisting->m_nTouchedMarkCount = 0;
         pExisting->m_sPreview = std::move(sPreview);
         pExisting->m_tEncoding = tDocument.encoding;
         pExisting->m_tEol = tDocument.eol;
@@ -5035,7 +5116,8 @@ EditorDocumentId EditorPage::OpenBinaryDocument(EditorDocumentDescriptor tDocume
         {
             m_pImpl->ActivateDocument(pExisting->m_tId);
         }
-        return pExisting->m_tId;
+        // 激活回调可以关闭标签或重分配文档数组，不再解引用进入回调前的指针。
+        return tDocument.id;
     }
 
     Impl::TDocumentState tState;
@@ -5344,9 +5426,15 @@ std::optional<std::string> EditorPage::DocumentText(EditorDocumentId tId)
     {
         return std::nullopt;
     }
-    if (m_pImpl->m_tActiveId && *m_pImpl->m_tActiveId == tId)
+    if (m_pImpl->m_tActiveId == tId && m_pImpl->m_bScintillaAvailable && m_pImpl->m_hEditor &&
+        (pDocument->m_bDirty || !pDocument->m_pSharedContent))
     {
-        m_pImpl->SyncActiveContent();
+        // 草稿、差异和退出快照只读一次原生正文，直接移交给调用者。真正切换文档时
+        // SyncActiveContent 才需要保留副本并收集行标记；不动原生选区和撤销栈。
+        auto sText = m_pImpl->EditorText();
+        pDocument->m_pSharedContent.reset();
+        std::string{}.swap(pDocument->m_sContent);
+        return sText;
     }
     if (!m_pImpl->EnsureDocumentText(tId) || pWeak.expired())
     {
@@ -5365,8 +5453,13 @@ bool EditorPage::DocumentSaving(EditorDocumentId tId) const noexcept
 std::optional<EditorSaveRequest> EditorPage::DocumentSnapshot(EditorDocumentId tId)
 {
     auto tText = DocumentText(tId);
+    // 冷文档加载回调可以销毁页面。DocumentText 已检查生命周期，失败后不能再访问 m_pImpl。
+    if (!tText)
+    {
+        return std::nullopt;
+    }
     const auto *pDocument = m_pImpl->FindDocument(tId);
-    if (!pDocument || !tText)
+    if (!pDocument)
     {
         return std::nullopt;
     }

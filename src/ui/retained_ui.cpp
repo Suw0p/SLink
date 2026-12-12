@@ -155,8 +155,13 @@ SharedDcRenderContext BindSharedDcRenderTarget(HDC hDc, const RECT &tBounds) noe
         return {};
     }
     auto &tShared = SharedResources();
-    if (!tShared.EnsureTarget() || FAILED(tShared.target->BindDC(hDc, &tBounds)))
+    if (!tShared.EnsureTarget())
     {
+        return {};
+    }
+    if (FAILED(tShared.target->BindDC(hDc, &tBounds)))
+    {
+        tShared.ResetTarget();
         return {};
     }
     return {tShared.target, tShared.brush};
@@ -174,6 +179,59 @@ D2D1_COLOR_F UiColor(const COLORREF tColor, const float fAlpha) noexcept
                         static_cast<float>(GetBValue(tColor)) / 255.0F,
                         fAlpha);
 }
+
+// 仅保留大编辑页的一条顶部工具区，不包含 Scintilla、文件列表或其他子窗口。
+// 用实际绘制参数比对，而非只按尺寸或标签编号判断，避免复用旧标题和未保存标记。
+struct UiSurface::THeaderCache
+{
+    HDC m_hDc{};
+    HBITMAP m_hBitmap{};
+    HGDIOBJ m_hPrevious{};
+    SIZE m_tSize{};
+    int m_nHovered{};
+    int m_nPressed{};
+    bool m_bDark{};
+    D2D1_COLOR_F m_tClear{};
+    std::vector<UiElement> m_arItems;
+    std::optional<D2D1_RECT_F> m_tAccent;
+
+    ~THeaderCache()
+    {
+        if (m_hPrevious)
+        {
+            SelectObject(m_hDc, m_hPrevious);
+        }
+        if (m_hDc)
+        {
+            DeleteDC(m_hDc);
+        }
+        if (m_hBitmap)
+        {
+            DeleteObject(m_hBitmap);
+        }
+    }
+
+    static bool SameRect(const D2D1_RECT_F &a, const D2D1_RECT_F &b)
+    {
+        return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    }
+
+    static bool SameClip(const std::optional<D2D1_RECT_F> &a, const std::optional<D2D1_RECT_F> &b)
+    {
+        return a.has_value() == b.has_value() && (!a || SameRect(*a, *b));
+    }
+
+    static bool SameItem(const UiElement &a, const UiElement &b)
+    {
+        return a.id == b.id && a.role == b.role && SameRect(a.bounds, b.bounds) && a.text == b.text &&
+               a.icon == b.icon && a.alignment == b.alignment && a.selected == b.selected && a.enabled == b.enabled &&
+               a.visible == b.visible && a.status_online == b.status_online && a.compact_text == b.compact_text &&
+               a.text_right_inset == b.text_right_inset && SameClip(a.clip_bounds, b.clip_bounds) &&
+               a.outlined == b.outlined && a.error == b.error;
+    }
+};
+
+UiSurface::UiSurface() = default;
 
 UiSurface::~UiSurface()
 {
@@ -223,6 +281,7 @@ void UiSurface::DpiChanged()
 
 void UiSurface::ResetDeviceResources()
 {
+    m_pHeader.reset();
     target_ = nullptr;
     brush_ = nullptr;
     ResetSharedDcRenderTarget();
@@ -230,6 +289,7 @@ void UiSurface::ResetDeviceResources()
 
 void UiSurface::Resize(const UINT, const UINT)
 {
+    ReleaseCachedHeader();
 }
 
 void UiSurface::ClearElements()
@@ -250,6 +310,10 @@ const std::vector<UiElement> &UiSurface::elements() const noexcept
 
 bool UiSurface::EnsureTextFormats()
 {
+    if (!dwrite_factory_)
+    {
+        return false;
+    }
     if (m_pBodyFormat && m_pSemiboldFormat && m_pCompactTabFormat && m_pHeadingFormat && m_pCaptionFormat)
     {
         return true;
@@ -257,6 +321,11 @@ bool UiSurface::EnsureTextFormats()
     const float fScale = static_cast<float>(m_nDpi) / 96.0F;
     const auto tCreate = [&](const float fSize, const DWRITE_FONT_WEIGHT tWeight, IDWriteTextFormat **pFormat)
     {
+        // 上次只有部分格式初始化成功时，重试不能覆盖已经持有的 COM 引用。
+        if (*pFormat)
+        {
+            return S_OK;
+        }
         return dwrite_factory_->CreateTextFormat(L"Segoe UI",
                                                  nullptr,
                                                  tWeight,
@@ -308,29 +377,231 @@ ID2D1SolidColorBrush *UiSurface::Brush(const D2D1_COLOR_F tColor)
     return brush_;
 }
 
-void UiSurface::Paint(const D2D1_COLOR_F tClearColor)
+bool UiSurface::HasCachedHeader() const noexcept
+{
+    return m_pHeader != nullptr;
+}
+
+void UiSurface::ReleaseCachedHeader() noexcept
+{
+    m_pHeader.reset();
+}
+
+bool UiSurface::PaintCachedHeader(HDC hDc, const RECT &r, D2D1_COLOR_F tClearColor)
+try
+{
+    constexpr std::uint64_t nMaxPixels = 768 * 1024 / 4;
+    if (IsRectEmpty(&r) || static_cast<std::uint64_t>(r.right) * r.bottom > nMaxPixels || m_arElements.size() > 128 ||
+        std::ranges::any_of(m_arElements,
+                            [](const UiElement &e)
+                            {
+                                return e.text.size() > 512;
+                            }))
+    {
+        ReleaseCachedHeader();
+        return false;
+    }
+    if (m_pHeader && (m_pHeader->m_tSize.cx != r.right || m_pHeader->m_tSize.cy != r.bottom))
+    {
+        m_pHeader.reset();
+    }
+    if (!m_pHeader)
+    {
+        auto pHeader = std::make_unique<THeaderCache>();
+        pHeader->m_hDc = CreateCompatibleDC(hDc);
+        pHeader->m_hBitmap = CreateCompatibleBitmap(hDc, r.right, r.bottom);
+        if (!pHeader->m_hDc || !pHeader->m_hBitmap)
+        {
+            return false;
+        }
+        pHeader->m_hPrevious = SelectObject(pHeader->m_hDc, pHeader->m_hBitmap);
+        if (!pHeader->m_hPrevious)
+        {
+            return false;
+        }
+        pHeader->m_tSize = {r.right, r.bottom};
+        m_pHeader = std::move(pHeader);
+    }
+    auto &tCache = *m_pHeader;
+    const auto &c = tCache.m_tClear;
+    if (c.r != tClearColor.r || c.g != tClearColor.g || c.b != tClearColor.b || c.a != tClearColor.a ||
+        tCache.m_arItems.empty() || tCache.m_nHovered != m_nHoveredId || tCache.m_nPressed != m_nPressedId ||
+        tCache.m_bDark != theme::IsDark() || !THeaderCache::SameClip(tCache.m_tAccent, m_tOverlayAccent) ||
+        !std::ranges::equal(tCache.m_arItems, m_arElements, THeaderCache::SameItem))
+    {
+        PaintRegion(tCache.m_hDc, r, tClearColor);
+        if (m_bPaintRetryPending)
+        {
+            m_pHeader.reset();
+            return false;
+        }
+        tCache.m_arItems = m_arElements;
+        tCache.m_nHovered = m_nHoveredId;
+        tCache.m_nPressed = m_nPressedId;
+        tCache.m_bDark = theme::IsDark();
+        tCache.m_tClear = tClearColor;
+        tCache.m_tAccent = m_tOverlayAccent;
+    }
+    if (BitBlt(hDc, 0, 0, r.right, r.bottom, tCache.m_hDc, 0, 0, SRCCOPY))
+    {
+        return true;
+    }
+    ReleaseCachedHeader();
+    return false;
+}
+catch (const std::bad_alloc &)
+{
+    ReleaseCachedHeader();
+    return false;
+}
+
+void UiSurface::Paint(const D2D1_COLOR_F tClearColor, bool bReuseHeader)
 {
     PAINTSTRUCT tPaint{};
     BeginPaint(m_hWindow, &tPaint);
     RECT tBounds{};
-    GetClientRect(m_hWindow, &tBounds);
-    PaintTo(tPaint.hdc, tBounds, tClearColor);
+    // 切页时被隐藏子窗口的旧位置也可能计入 rcPaint。WS_CLIPCHILDREN 已经从
+    // 实际 DC 扣掉新页面，用裁剪框约束绑定范围，避免为这些不可见的像素建表面。
+    if (GetClipBox(tPaint.hdc, &tBounds) == ERROR)
+    {
+        GetClientRect(m_hWindow, &tBounds);
+    }
+    RECT tDirty{};
+    if (IntersectRect(&tDirty, &tBounds, &tPaint.rcPaint))
+    {
+        // 仅整页暴露时复用纯色尾部以上的工具区。动画、悬停等局部脏区照常直接绘制。
+        RECT tClient{};
+        const bool bFullPage = bReuseHeader && GetClientRect(m_hWindow, &tClient) && EqualRect(&tClient, &tDirty);
+        if (!bReuseHeader && m_pHeader)
+        {
+            ReleaseCachedHeader();
+        }
+        PaintFlatTail(tPaint.hdc, tDirty, tClearColor);
+        if (!bFullPage || tDirty.bottom == tClient.bottom || !PaintCachedHeader(tPaint.hdc, tDirty, tClearColor))
+        {
+            PaintRegion(tPaint.hdc, tDirty, tClearColor);
+        }
+    }
     EndPaint(m_hWindow, &tPaint);
 }
 
 void UiSurface::PaintTo(HDC hDc, const RECT &tBounds, const D2D1_COLOR_F tClearColor)
 {
-    if (!EnsureDeviceResources(hDc, tBounds))
+    PaintRegion(hDc, tBounds, tClearColor);
+}
+
+// 大窗口的正文通常由独立子控件覆盖。底部只剩整像素纯色矩形时，直接沿用
+// 窗口 DC 的裁剪区，不为被遮住的区域创建、清空和回拷整窗 D2D 表面。
+void UiSurface::PaintFlatTail(HDC hDc, RECT &tDirty, const D2D1_COLOR_F tClearColor) const
+{
+    if (tClearColor.a != 1.0F || tDirty.bottom - tDirty.top < 192 || tDirty.right - tDirty.left < 320)
     {
+        return;
+    }
+    const auto bFlat = [](const UiElement &tElement)
+    {
+        const auto &r = tElement.bounds;
+        return (tElement.role == UiRole::panel || tElement.role == UiRole::separator) && !tElement.clip_bounds &&
+               tElement.icon == UiIcon::none && tElement.text.empty() && r.left == std::floor(r.left) &&
+               r.top == std::floor(r.top) && r.right == std::floor(r.right) && r.bottom == std::floor(r.bottom);
+    };
+    float fBottom = static_cast<float>(tDirty.top);
+    if (m_tOverlayAccent)
+    {
+        fBottom = std::max(fBottom, m_tOverlayAccent->bottom + 2.0F);
+    }
+    for (const auto &tElement : m_arElements)
+    {
+        if (tElement.visible && !bFlat(tElement))
+        {
+            fBottom = std::max(fBottom, tElement.bounds.bottom + 2.0F);
+        }
+    }
+    const LONG nTop = static_cast<LONG>(std::ceil(fBottom));
+    if (tDirty.bottom - nTop < (tDirty.bottom - tDirty.top) / 2)
+    {
+        return;
+    }
+    const int nSaved = SaveDC(hDc);
+    if (!nSaved)
+    {
+        return;
+    }
+    const RECT tTail{tDirty.left, nTop, tDirty.right, tDirty.bottom};
+    const auto hBrush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    // 从最上层向下画，排除已经覆盖的部分，侧栏和分隔线不会先闪一下底色。
+    bool bOk = true;
+    for (auto it = m_arElements.rbegin(); it != m_arElements.rend(); ++it)
+    {
+        const auto &r = it->bounds;
+        if (!it->visible || r.bottom <= nTop || !bFlat(*it))
+        {
+            continue;
+        }
+        RECT tRect{static_cast<LONG>(r.left),
+                   static_cast<LONG>(r.top),
+                   static_cast<LONG>(r.right),
+                   static_cast<LONG>(r.bottom)};
+        if (IntersectRect(&tRect, &tRect, &tTail))
+        {
+            SetDCBrushColor(hDc, it->role == UiRole::panel ? theme::kPanelColor : theme::kBorderColor);
+            if (!FillRect(hDc, &tRect, hBrush) ||
+                ExcludeClipRect(hDc, tRect.left, tRect.top, tRect.right, tRect.bottom) == ERROR)
+            {
+                bOk = false;
+                break;
+            }
+        }
+    }
+    const auto nByte = [](float f)
+    {
+        return static_cast<BYTE>(std::clamp(f, 0.0F, 1.0F) * 255.0F + 0.5F);
+    };
+    SetDCBrushColor(hDc, RGB(nByte(tClearColor.r), nByte(tClearColor.g), nByte(tClearColor.b)));
+    if (bOk && FillRect(hDc, &tTail, hBrush))
+    {
+        tDirty.bottom = nTop;
+    }
+    RestoreDC(hDc, nSaved);
+}
+
+void UiSurface::PaintRegion(HDC hDc, const RECT &tDirty, const D2D1_COLOR_F tClearColor)
+{
+    if (IsRectEmpty(&tDirty))
+    {
+        return;
+    }
+    const auto tRetryOnce = [this]
+    {
+        if (m_hWindow && !m_bPaintRetryPending)
+        {
+            // BeginPaint 已验证更新区。绑定失败和提交失败均需补画，但不能持续自旋。
+            m_bPaintRetryPending = true;
+            InvalidateRect(m_hWindow, nullptr, FALSE);
+        }
+    };
+    if (!EnsureTextFormats() || !EnsureDeviceResources(hDc, tDirty))
+    {
+        tRetryOnce();
         return;
     }
 
     target_->BeginDraw();
-    target_->SetTransform(D2D1::Matrix3x2F::Identity());
+    // BindDC 的原点是本次绑定矩形左上角；保留元素客户区坐标，不改变布局或命中范围。
+    // 仅绑定脏区，避免顶栏几十像素的动画反复创建/清理整窗 D2D 表面。
+    target_->SetTransform(
+        D2D1::Matrix3x2F::Translation(-static_cast<float>(tDirty.left), -static_cast<float>(tDirty.top)));
     target_->Clear(tClearColor);
+    const auto bIntersects = [&tDirty](const D2D1_RECT_F &tBounds)
+    {
+        // 给圆角/描边的抗锯齿外沿留余量，不能因为矩形恰好相邻而漏掉边缘像素。
+        return tBounds.right + 2.0F > tDirty.left && tBounds.left - 2.0F < tDirty.right &&
+               tBounds.bottom + 2.0F > tDirty.top && tBounds.top - 2.0F < tDirty.bottom;
+    };
     for (const UiElement &tElement : m_arElements)
     {
-        if (tElement.visible && Width(tElement.bounds) > 0.0F && Height(tElement.bounds) > 0.0F)
+        if (tElement.visible && Width(tElement.bounds) > 0.0F && Height(tElement.bounds) > 0.0F &&
+            bIntersects(tElement.bounds))
         {
             if (tElement.clip_bounds)
             {
@@ -343,7 +614,8 @@ void UiSurface::PaintTo(HDC hDc, const RECT &tBounds, const D2D1_COLOR_F tClearC
             }
         }
     }
-    if (m_tOverlayAccent && Width(*m_tOverlayAccent) > 0.0F && Height(*m_tOverlayAccent) > 0.0F)
+    if (m_tOverlayAccent && Width(*m_tOverlayAccent) > 0.0F && Height(*m_tOverlayAccent) > 0.0F &&
+        bIntersects(*m_tOverlayAccent))
     {
         target_->FillRoundedRectangle(D2D1::RoundedRect(*m_tOverlayAccent, 1.0F, 1.0F),
                                       Brush(ThemeColor(theme::kAccentColor)));
@@ -355,6 +627,30 @@ void UiSurface::PaintTo(HDC hDc, const RECT &tBounds, const D2D1_COLOR_F tClearC
     {
         ResetSharedDcRenderTarget();
     }
+    if (SUCCEEDED(tResult))
+    {
+        m_bPaintRetryPending = false;
+    }
+    else
+    {
+        tRetryOnce();
+    }
+}
+
+bool UiSurface::SetElementBounds(int nId, D2D1_RECT_F tBounds) noexcept
+{
+    const auto tFound = std::find_if(m_arElements.begin(),
+                                     m_arElements.end(),
+                                     [nId](const UiElement &tElement)
+                                     {
+                                         return tElement.id == nId;
+                                     });
+    if (tFound == m_arElements.end())
+    {
+        return false;
+    }
+    tFound->bounds = tBounds;
+    return true;
 }
 
 void UiSurface::SetOverlayAccent(std::optional<D2D1_RECT_F> tBounds) noexcept

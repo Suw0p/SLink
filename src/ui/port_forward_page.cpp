@@ -801,11 +801,15 @@ bool PortForwardPage::Create(HWND hParent, HINSTANCE instance)
 
 void PortForwardPage::SetBounds(int nX, int nY, int nWidth, int nHeight)
 {
-    MoveWindow(m_pImpl->m_hHwnd, nX, nY, nWidth, nHeight, TRUE);
+    detail::SetChildBounds(m_pImpl->m_hHwnd, nX, nY, nWidth, nHeight);
 }
 void PortForwardPage::Show(bool bVisible)
 {
     ShowWindow(m_pImpl->m_hHwnd, bVisible ? SW_SHOW : SW_HIDE);
+    if (bVisible)
+    {
+        RedrawWindow(m_pImpl->m_hHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+    }
 }
 void PortForwardPage::ApplyTheme()
 {

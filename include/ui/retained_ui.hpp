@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -111,7 +112,7 @@ struct UiElement
 class UiSurface final
 {
 public:
-    UiSurface() = default;
+    UiSurface();
     ~UiSurface();
 
     UiSurface(const UiSurface &) = delete;
@@ -127,8 +128,12 @@ public:
     const std::vector<UiElement> &elements() const noexcept;
     // 小面积选中线由页面计时器更新，不参与控件布局或命中测试。
     void SetOverlayAccent(std::optional<D2D1_RECT_F> bounds) noexcept;
+    // 轻动效只更新已有元素几何，不重建文本/命中模型；未找到 ID 时返回 false。
+    bool SetElementBounds(int nId, D2D1_RECT_F tBounds) noexcept;
 
-    void Paint(D2D1_COLOR_F clear_color);
+    void Paint(D2D1_COLOR_F clear_color, bool reuse_header = false);
+    bool HasCachedHeader() const noexcept;
+    void ReleaseCachedHeader() noexcept;
     // WM_PRINTCLIENT 和离屏回归检查复用真实绘制路径，不截取用户桌面。
     void PaintTo(HDC dc, const RECT &bounds, D2D1_COLOR_F clear_color);
 
@@ -142,6 +147,11 @@ public:
     int pressed_id() const noexcept;
 
 private:
+    struct THeaderCache;
+    std::unique_ptr<THeaderCache> m_pHeader;
+    bool PaintCachedHeader(HDC hDc, const RECT &tDirty, D2D1_COLOR_F tClearColor);
+    void PaintRegion(HDC hDc, const RECT &tDirty, D2D1_COLOR_F tClearColor);
+    void PaintFlatTail(HDC hDc, RECT &tDirty, D2D1_COLOR_F tClearColor) const;
     bool EnsureDeviceResources(HDC dc, const RECT &bounds);
     bool EnsureTextFormats();
     const UiElement *HitTest(POINT point) const noexcept;
@@ -165,6 +175,7 @@ private:
     int m_nHoveredId{};
     int m_nPressedId{};
     bool m_bTrackingMouse{};
+    bool m_bPaintRetryPending{};
 };
 
 // 两个页面共用的轻量拖影：开始时画一次，移动只交给窗口合成器，不同步重画正文。

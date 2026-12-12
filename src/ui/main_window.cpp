@@ -57,6 +57,11 @@ constexpr UINT nKUiTaskMessage = WM_APP + 0x51;
 constexpr UINT_PTR tKLayoutTimerId = 1;
 constexpr UINT_PTR tKMotionTimerId = 2;
 constexpr UINT_PTR tKIdleMaintenanceTimerId = 3;
+constexpr UINT_PTR tKTableBufferTimerId = 4;
+constexpr UINT nKTableBufferReuseMs = 2000;
+constexpr std::size_t nKHiddenTableBufferBytes = 8U * 1024U * 1024U;
+constexpr int nKNavigationIndicatorId = 1240;
+constexpr int nKSidebarIndicatorId = 1241;
 constexpr UINT nKLayoutIntervalMs = 16;
 constexpr ULONGLONG tKNavigationMotionMs = 120;
 constexpr ULONGLONG tKSidebarMotionMs = 100;
@@ -173,9 +178,11 @@ struct MainWindow::Impl
     std::function<bool(theme::Mode)> m_bThemeChangedCallback;
     theme::Mode m_tSelectedTheme{theme::CurrentMode()};
     int m_nTitleBarHeight{};
+    UINT m_nLayoutDpi{};
     SIZE m_tPendingLayoutSize{};
     bool m_bLayoutTimerPending{};
     bool m_bMinimized{};
+    ULONGLONG m_nTableBufferDeadline{};
     bool m_bMotionEnabled{ClientAnimationsEnabled()};
     bool m_bNavMotionActive{};
     bool m_bSidebarMotionActive{};
@@ -280,6 +287,7 @@ struct MainWindow::Impl
                 // 最小化不是内容布局：保留最后有效尺寸，并撤销尚未提交的缩放计时器。
                 // 否则零尺寸或图标尺寸会破坏绘制资源/终端网格，恢复后又没有子窗口重绘。
                 pSelf->CancelScheduledLayout();
+                pSelf->CancelTableBufferRelease();
                 table::ReleaseSharedBackBuffer();
                 return 0;
             }
@@ -308,6 +316,33 @@ struct MainWindow::Impl
             return 0;
         }
         case WM_TIMER:
+            if (nWparam == tKTableBufferTimerId)
+            {
+                // KillTimer 不撤回已排队消息；旧回收不能清掉刚返回文件页正在使用的缓存。
+                if (pSelf->m_nTableBufferDeadline != 0)
+                {
+                    const auto nNow = GetTickCount64();
+                    if (nNow < pSelf->m_nTableBufferDeadline)
+                    {
+                        // 提前到达的计时消息只重排剩余期限，避免忽略后再多留完整两秒。
+                        if (!SetTimer(hWindow,
+                                      tKTableBufferTimerId,
+                                      static_cast<UINT>(pSelf->m_nTableBufferDeadline - nNow),
+                                      nullptr))
+                        {
+                            pSelf->CancelTableBufferRelease();
+                            table::ReleaseSharedBackBuffer();
+                        }
+                        return 0;
+                    }
+                    pSelf->CancelTableBufferRelease();
+                    if (pSelf->m_tActivePage == MainPage::Terminal || pSelf->m_tActivePage == MainPage::Settings)
+                    {
+                        table::ReleaseSharedBackBuffer();
+                    }
+                }
+                return 0;
+            }
             if (nWparam == tKIdleMaintenanceTimerId)
             {
                 KillTimer(hWindow, tKIdleMaintenanceTimerId);
@@ -603,6 +638,8 @@ struct MainWindow::Impl
             return 0;
         case WM_DESTROY:
             KillTimer(hWindow, tKLayoutTimerId);
+            pSelf->CancelTableBufferRelease();
+            table::ReleaseSharedBackBuffer();
             pSelf->m_bLayoutTimerPending = false;
             return 0;
         default:
@@ -754,10 +791,14 @@ struct MainWindow::Impl
         }
     }
 
+    static bool IsWorkspacePage(MainPage tPage) noexcept
+    {
+        return tPage == MainPage::Terminal || tPage == MainPage::Transfer || tPage == MainPage::Editor;
+    }
+
     [[nodiscard]] bool UsesSharedServerSidebar() const noexcept
     {
-        return m_bServerSidebarVisible && (m_tActivePage == MainPage::Terminal || m_tActivePage == MainPage::Transfer ||
-                                           m_tActivePage == MainPage::Editor);
+        return m_bServerSidebarVisible && IsWorkspacePage(m_tActivePage);
     }
 
     [[nodiscard]] std::optional<std::size_t> SelectedServerIndex() const
@@ -1402,6 +1443,34 @@ struct MainWindow::Impl
             m_hHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
+    void CancelTableBufferRelease() noexcept
+    {
+        KillTimer(m_hHwnd, tKTableBufferTimerId);
+        m_nTableBufferDeadline = 0;
+    }
+
+    void RetainTableBufferBriefly() noexcept
+    {
+        const auto nBytes = table::SharedBackBufferBytes();
+        if (nBytes == 0 || nBytes > nKHiddenTableBufferBytes)
+        {
+            CancelTableBufferRelease();
+            table::ReleaseSharedBackBuffer();
+            return;
+        }
+        // Terminal -> Settings 不能反复续租；从最后一次离开文件页起算，空闲后必定归还。
+        if (m_nTableBufferDeadline != 0)
+        {
+            return;
+        }
+        m_nTableBufferDeadline = GetTickCount64() + nKTableBufferReuseMs;
+        if (!SetTimer(m_hHwnd, tKTableBufferTimerId, nKTableBufferReuseMs, nullptr))
+        {
+            CancelTableBufferRelease();
+            table::ReleaseSharedBackBuffer();
+        }
+    }
+
     void Navigate(MainPage tPage)
     {
         if (m_bNavigationInitialized && tPage == m_tActivePage)
@@ -1413,6 +1482,7 @@ struct MainWindow::Impl
             }
             return;
         }
+        const bool bSharedLayout = m_bNavigationInitialized && IsWorkspacePage(m_tActivePage) && IsWorkspacePage(tPage);
         if (tPage != m_tActivePage)
         {
             StartNavigationMotion(tPage);
@@ -1449,13 +1519,17 @@ struct MainWindow::Impl
         m_tActivePage = tPage;
         if (tPage == MainPage::Terminal || tPage == MainPage::Settings)
         {
-            table::ReleaseSharedBackBuffer();
+            RetainTableBufferBriefly();
+        }
+        else
+        {
+            CancelTableBufferRelease();
         }
         // Size the destination while it is still hidden. Showing a
         // page before its new bounds were committed left newly exposed areas
         // unpainted, so sibling terminal pixels could remain visible beneath
         // the editor page until the next full repaint.
-        CommitLayoutNow();
+        CommitLayoutNow(bSharedLayout);
         switch (tPage)
         {
         case MainPage::Terminal:
@@ -1543,8 +1617,9 @@ struct MainWindow::Impl
         m_bLayoutTimerPending = false;
     }
 
-    void CommitLayoutNow()
+    void CommitLayoutNow(bool bSharedLayout = false)
     {
+        const bool bPending = m_bLayoutTimerPending;
         CancelScheduledLayout();
         if (m_bMinimized || IsIconic(m_hHwnd))
         {
@@ -1552,6 +1627,24 @@ struct MainWindow::Impl
         }
         RECT tRect{};
         GetClientRect(m_hHwnd, &tRect);
+        if (bSharedLayout && !bPending && tRect.right == m_tPendingLayoutSize.cx &&
+            tRect.bottom == m_tPendingLayoutSize.cy && m_nLayoutDpi == detail::WindowDpi(m_hHwnd))
+        {
+            // 三个工作页共用同一侧栏。只布置目标页和更新导航；旧页隐藏引起的
+            // 暴露区仍交给系统重绘，不能清掉已有的失效区域（如待刷新的搜索结果）。
+            Layout(tRect.right, tRect.bottom, true);
+            RECT tNavigation{0, 0, 0, m_nTitleBarHeight};
+            for (const auto &tItem : m_tSurface.elements())
+            {
+                if (tItem.role == detail::UiRole::navigation || tItem.id == nKNavigationIndicatorId)
+                {
+                    tNavigation.right =
+                        std::max(tNavigation.right, static_cast<LONG>(std::ceil(tItem.bounds.right)) + 2);
+                }
+            }
+            InvalidateRect(m_hHwnd, &tNavigation, FALSE);
+            return;
+        }
         m_tPendingLayoutSize = {tRect.right, tRect.bottom};
         m_tSurface.Resize(tRect.right, tRect.bottom);
         Layout(tRect.right, tRect.bottom);
@@ -1608,6 +1701,13 @@ struct MainWindow::Impl
 
     void TickMotion()
     {
+        if (!m_bNavMotionActive && !m_bSidebarMotionActive)
+        {
+            KillTimer(m_hHwnd, tKMotionTimerId);
+            return;
+        }
+        const float fPreviousNavX = m_fNavIndicatorX;
+        const float fPreviousSidebarWidth = m_fSidebarIndicatorWidth;
         const ULONGLONG tNow = GetTickCount64();
         const auto tAdvance = [tNow](const ULONGLONG tStart,
                                      const ULONGLONG tDuration,
@@ -1641,11 +1741,37 @@ struct MainWindow::Impl
         {
             KillTimer(m_hHwnd, tKMotionTimerId);
         }
-        RECT tClient{};
-        GetClientRect(m_hHwnd, &tClient);
-        BuildChrome(tClient.right, tClient.bottom, m_nTitleBarHeight);
-        RECT tNavigation{0, 0, tClient.right, m_nTitleBarHeight};
-        InvalidateRect(m_hHwnd, &tNavigation, FALSE);
+        // 元素集合只在离散布局/状态变化时建立；每帧仅更新两条线并合并其旧/新脏区。
+        const float fScale = static_cast<float>(detail::WindowDpi(m_hHwnd)) / 96.0F;
+        const float fTop = m_nTitleBarHeight - 3.0F * fScale;
+        const float fBottom = m_nTitleBarHeight - 1.0F * fScale;
+        const auto tNavBounds = [&](float fX)
+        {
+            return detail::UiRect(fX, fTop, fX + 28.0F * fScale, fBottom);
+        };
+        const auto tSidebarBounds = [&](float fWidth)
+        {
+            const float fX = 8.0F * fScale + (36.0F * fScale - fWidth) / 2.0F;
+            return detail::UiRect(fX, fTop, fX + fWidth, fBottom);
+        };
+        const auto tInvalidate = [&](D2D1_RECT_F tBefore, D2D1_RECT_F tAfter)
+        {
+            RECT tDirty{static_cast<LONG>(std::floor(std::min(tBefore.left, tAfter.left))) - 2,
+                        static_cast<LONG>(std::floor(std::min(tBefore.top, tAfter.top))) - 2,
+                        static_cast<LONG>(std::ceil(std::max(tBefore.right, tAfter.right))) + 2,
+                        static_cast<LONG>(std::ceil(std::max(tBefore.bottom, tAfter.bottom))) + 2};
+            InvalidateRect(m_hHwnd, &tDirty, FALSE);
+        };
+        if (fPreviousNavX != m_fNavIndicatorX)
+        {
+            m_tSurface.SetElementBounds(nKNavigationIndicatorId, tNavBounds(m_fNavIndicatorX));
+            tInvalidate(tNavBounds(fPreviousNavX), tNavBounds(m_fNavIndicatorX));
+        }
+        if (fPreviousSidebarWidth != m_fSidebarIndicatorWidth)
+        {
+            m_tSurface.SetElementBounds(nKSidebarIndicatorId, tSidebarBounds(m_fSidebarIndicatorWidth));
+            tInvalidate(tSidebarBounds(fPreviousSidebarWidth), tSidebarBounds(m_fSidebarIndicatorWidth));
+        }
     }
 
     void BuildChrome(int nWidth, int nHeight, int nNavHeight)
@@ -1706,6 +1832,7 @@ struct MainWindow::Impl
             m_fNavIndicatorX = fSelectedX;
         }
         m_tSurface.Add({
+            .id = nKNavigationIndicatorId,
             .role = detail::UiRole::accent_line,
             .bounds = detail::UiRect(m_fNavIndicatorX,
                                      static_cast<float>(nNavHeight) - 3.0F * fScale,
@@ -1716,10 +1843,11 @@ struct MainWindow::Impl
         {
             m_fSidebarIndicatorWidth = m_bServerSidebarVisible ? 16.0F * fScale : 0.0F;
         }
-        if (m_fSidebarIndicatorWidth > 0.0F)
+        // 零宽度元素也保留稳定 ID，折叠动效无需在中途插入/移除控件。
         {
             const float fIndicatorX = fLeft + (fSidebarButtonWidth - m_fSidebarIndicatorWidth) / 2.0F;
             m_tSurface.Add({
+                .id = nKSidebarIndicatorId,
                 .role = detail::UiRole::accent_line,
                 .bounds = detail::UiRect(fIndicatorX,
                                          static_cast<float>(nNavHeight) - 3.0F * fScale,
@@ -1963,7 +2091,7 @@ struct MainWindow::Impl
         CommitLayoutNow();
     }
 
-    void Layout(int nWidth, int nHeight)
+    void Layout(int nWidth, int nHeight, bool bReuseSidebar = false)
     {
         if (nWidth <= 0 || nHeight <= 0)
         {
@@ -1971,6 +2099,7 @@ struct MainWindow::Impl
         }
         const UINT nDpi = detail::WindowDpi(m_hHwnd);
         const int nNavHeight = detail::ScaleForDpi(40, nDpi);
+        m_nLayoutDpi = nDpi;
         m_nTitleBarHeight = nNavHeight;
         // 自绘外框仍属于客户区：所有页面都要让出与命中测试相同的左右/底边。
         // 否则鼠标会先命中子页面，主窗口根本收不到 WM_NCHITTEST。最大化不留空边。
@@ -1985,7 +2114,7 @@ struct MainWindow::Impl
         const int nContentGap = bShowSidebar ? detail::ScaleForDpi(1, nDpi) : 0;
         const int nContentX = std::clamp(nSidebarWidth + nContentGap, nPageLeft, nPageRight);
         const int nContentWidth = nPageRight - nContentX;
-        if (bShowSidebar)
+        if (!bReuseSidebar && bShowSidebar)
         {
             const int nPad = std::max(nFrame, detail::ScaleForDpi(theme::kServerSidebarPadding, nDpi));
             int nListTop = nNavHeight + nPad;
@@ -2034,7 +2163,7 @@ struct MainWindow::Impl
             ShowWindow(m_hServerList,
                        m_nVisibleServerCount != 0 && nListWidth > 0 && nListHeight > 0 ? SW_SHOWNOACTIVATE : SW_HIDE);
         }
-        else
+        else if (!bReuseSidebar)
         {
             m_tServerSearchFrame = {};
             m_tServerManagerButton = {};

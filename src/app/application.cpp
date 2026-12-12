@@ -47,7 +47,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -278,62 +277,6 @@ private:
     HRESULT m_tResult{E_UNEXPECTED};
     bool m_bInitialized{};
 };
-
-std::wstring FormatFileSize(const std::uint64_t nBytes)
-{
-    constexpr std::uint64_t nKKilobyte = 1024;
-    constexpr std::uint64_t nKMegabyte = 1024 * nKKilobyte;
-    constexpr std::uint64_t nKGigabyte = 1024 * nKMegabyte;
-    if (nBytes >= nKGigabyte)
-    {
-        return std::to_wstring(nBytes / nKGigabyte) + L" GB";
-    }
-    if (nBytes >= nKMegabyte)
-    {
-        return std::to_wstring(nBytes / nKMegabyte) + L" MB";
-    }
-    if (nBytes >= nKKilobyte)
-    {
-        return std::to_wstring(nBytes / nKKilobyte) + L" KB";
-    }
-    return std::to_wstring(nBytes) + L" B";
-}
-
-std::wstring FormatModifiedTime(const std::chrono::system_clock::time_point tValue)
-{
-    const std::time_t tRaw = std::chrono::system_clock::to_time_t(tValue);
-    std::tm tLocal{};
-    if (localtime_s(&tLocal, &tRaw) != 0)
-    {
-        return {};
-    }
-    wchar_t chBuffer[32]{};
-    if (wcsftime(chBuffer, std::size(chBuffer), L"%Y-%m-%d %H:%M", &tLocal) == 0)
-    {
-        return {};
-    }
-    return chBuffer;
-}
-
-std::wstring FormatPermissions(const std::uint32_t nPermissions)
-{
-    if (nPermissions == 0)
-    {
-        return L"—";
-    }
-    const std::uint32_t nMode = nPermissions & 0777U;
-    std::wstring sText(9, L'-');
-    static constexpr std::array<wchar_t, 3> arSymbols{L'r', L'w', L'x'};
-    for (std::size_t nIndex = 0; nIndex < sText.size(); ++nIndex)
-    {
-        const std::uint32_t nBit = 1U << (8U - static_cast<unsigned>(nIndex));
-        if ((nMode & nBit) != 0)
-        {
-            sText[nIndex] = arSymbols[nIndex % arSymbols.size()];
-        }
-    }
-    return sText;
-}
 
 transfer::ConflictPolicy FromRecoveryConflict(const storage::TransferRecoveryConflictPolicy tValue)
 {
@@ -1510,53 +1453,29 @@ struct Application::Impl
             return;
         }
         std::vector<ui::EditorFileEntry> arEntries;
+        arEntries.reserve(arDirectoryEntries.size() + 1);
         if (tDirectory.parent() != tDirectory)
         {
             ui::EditorFileEntry tParent;
             tParent.name = L"..";
-            tParent.status = L"上级目录";
             tParent.directory = true;
             arEntries.push_back(std::move(tParent));
         }
-        arEntries.reserve(arEntries.size() + arDirectoryEntries.size());
+        // 编辑页只展示文件名，打开时按当前路径和名称定位；不为隐藏列逐个转换时间、权限等字符串。
         for (const auto &tItem : arDirectoryEntries)
         {
             if (tItem.name.empty() || tItem.name.front() == '.')
             {
                 continue;
             }
-            const bool bIsDirectory = tItem.stat.kind == transfer::FileKind::Directory;
             ui::EditorFileEntry tEntry;
             tEntry.name = Utf8ToWide(tItem.name);
-            tEntry.size = bIsDirectory ? std::wstring{} : FormatFileSize(tItem.stat.size);
-            tEntry.modified = FormatModifiedTime(tItem.stat.modified);
-            tEntry.directory = bIsDirectory;
+            tEntry.directory = tItem.stat.kind == transfer::FileKind::Directory;
             tEntry.local_shortcut = tDirectory.is_local() && ui::local_shortcut::IsShortcutName(tEntry.name);
             if (tEntry.local_shortcut)
             {
-                tEntry.status = L"快捷方式";
                 tEntry.icon_path = Utf8ToWide(tItem.uri.path());
             }
-            else
-            {
-                switch (tItem.stat.kind)
-                {
-                case transfer::FileKind::Directory:
-                    tEntry.status = L"文件夹";
-                    break;
-                case transfer::FileKind::Regular:
-                    tEntry.status = L"文件";
-                    break;
-                case transfer::FileKind::Symlink:
-                    tEntry.status = L"符号链接";
-                    break;
-                case transfer::FileKind::Other:
-                    tEntry.status = L"其他";
-                    break;
-                }
-            }
-            tEntry.permissions = FormatPermissions(tItem.stat.permissions);
-            tEntry.owner = Utf8ToWide(tItem.stat.owner);
             arEntries.push_back(std::move(tEntry));
         }
         m_pMainWindow->editor_page().SetRemotePath(Utf8ToWide(tDirectory.path()));
